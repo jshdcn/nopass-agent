@@ -57,9 +57,14 @@ PA_SRC=./src python3 packaging/build_debs.py
 
 ## Agent 参与系统管理
 
-- `/sys cron add|del|on|off|list|run` — 配置定时任务（写 crontab，条目带
-  `# pa-agent:<名>` 标记）。写操作需要 `.env` 白名单
-  `AGENT_CRON_ALLOWED_USERS`；`list/run` 开放。
+- `/sys <任意 shell 命令>` — shell 通道：接入层剥前缀，以 ubuntu 身份执行
+  （sudo 可用），超时 60s/输出截断/stdin 关闭。**仅个人助理渠道开放**
+  （wxbot 等对外渠道一律关闭），白名单 `AGENT_SYS_ALLOWED_USERS` 按 sender
+  实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
+  每个字都是用户自己输入/复制发送的，优于看不到全文的审批流。
+- `/sys pa-cron list|add|del|on|off|run` — 定时任务管理 CLI（DB + crontab
+  双写一致性，条目带 `# pa-agent:<名>` 标记，`PA_CHANNEL`/`PA_CHAT_ID`
+  会话上下文由接入层注入）。
 - `/sys help` / `/sys status` — 带外命令通道自描述。
 
 ## 依赖的 apt 包

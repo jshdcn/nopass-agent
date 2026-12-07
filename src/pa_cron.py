@@ -37,11 +37,11 @@ CHANNEL_KEYS = {
 HELP = (
     "用法: pa-cron <子命令>\n"
     "  list                                    列出任务\n"
-    "  add <名> <分 时 日 月 周> <提示词>       新增\n"
+    "  add <名> \"<分 时 日 月 周>\" <提示词>   新增（表达式必须加引号防 shell 展开）\n"
     "  del <名>                                删除\n"
     "  on|off <名>                             启用/停用\n"
     "  run <名>                                立即试跑（只在本会话回显）\n"
-    "例: pa-cron add 早报 0 9 * * * 汇总今天反作弊行业动态"
+    "例: pa-cron add 早报 \"0 9 * * *\" 汇总今天反作弊行业动态"
 )
 
 
@@ -158,7 +158,7 @@ def main(argv):
     if not argv or argv[0] in ("help", "-h", "--help"):
         return HELP
     action = argv[0].lower()
-    rest = argv[1] if len(argv) > 1 else ""
+    rest = " ".join(argv[1:]) if len(argv) > 1 else ""
 
     if action == "list":
         return cmd_list()
@@ -176,4 +176,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    print(main(sys.argv[1:]))

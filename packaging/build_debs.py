@@ -46,7 +46,7 @@ JOBS = [
             "import sys\n"
             "sys.path.insert(0, \"/opt/personal-agent\")\n"
             "from pa_cron import main\n"
-            "sys.exit(main(sys.argv[1:]))\n"
+            "print(main(sys.argv[1:]))\n"
         )},
     },
     {

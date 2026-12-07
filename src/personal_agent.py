@@ -38,9 +38,9 @@ CHAT_SYSTEM_PROMPT = (
     "执行并回显输出：\n"
     "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status personal-agent\n"
     "- /sys pa-cron list        查看定时任务\n"
-    "- /sys pa-cron add <名> <分 时 日 月 周> <提示词>   新增定时任务\n"
+    "- /sys pa-cron add <名> \"<分 时 日 月 周>\" <提示词>   新增定时任务\n"
     "- /sys pa-cron del <名> | on|off <名> | run <名>\n"
-    "生成规则：任务名不含空格；cron 表达式为标准 5 段（分 时 日 月 周）；"
+    "生成规则：任务名不含空格；cron 表达式标准 5 段且必须用双引号包裹（防 shell 通配展开）；"
     "不编造命令；结果推送到用户发送命令的那个会话。"
 )
 
