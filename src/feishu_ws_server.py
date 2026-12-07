@@ -30,7 +30,7 @@ from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
 from dotenv import load_dotenv
 
 from config import load_config
-from personal_agent import build_system_prompt, chat, match_super_command
+from personal_agent import build_system_prompt, chat, match_command
 
 MAX_HISTORY_TURNS = 20
 CHANNEL = "飞书"
@@ -111,7 +111,7 @@ def handle_message(data):
         if sender_id is not None:
             sender = getattr(sender_id, "open_id", "") or ""
 
-        out = match_super_command(text, {"cfg": cfg, "mock": False, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
+        out = match_command(text, {"cfg": cfg, "mock": False, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
         if out is None:
             history = session_history(chat_id, sender)
             history.append({"role": "user", "content": text})

@@ -40,6 +40,9 @@ CHAT_SYSTEM_PROMPT = (
     "- /sys pa-cron list        查看定时任务\n"
     "- /sys pa-cron add <名> \"<分 时 日 月 周>\" <提示词>   新增定时任务\n"
     "- /sys pa-cron del <名> | on|off <名> | run <名>\n"
+    "- /sethome       把当前会话设为推送/运维主渠道\n"
+    "- /update        从 GitHub 拉最新代码，重打包 deb 并安装\n"
+    "- /status        查看服务运行状态\n"
     "生成规则：任务名不含空格；cron 表达式标准 5 段且必须用双引号包裹（防 shell 通配展开）；"
     "不编造命令；结果推送到用户发送命令的那个会话。"
 )
@@ -131,6 +134,154 @@ def match_super_command(text, ctx):
     if not cmd:
         return "用法：/sys <shell 命令>；定时任务管理见 /sys pa-cron（无参数可看用法）。"
     return _sys_shell(cmd, ctx)
+
+
+# ---------------- 接入层命令（/sethome /update /status）----------------
+
+HOME_FILE = "/var/lib/personal-agent/home.json"
+UPDATE_DIR = "/var/lib/personal-agent/repo"
+DEB_PKGS = (
+    "python3-personal-agent",
+    "python3-personal-agent-connector-wecom",
+    "python3-personal-agent-connector-dingtalk",
+    "python3-personal-agent-connector-feishu",
+)
+
+
+def _load_home():
+    try:
+        with open(HOME_FILE) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def cmd_sethome(ctx):
+    """把当前会话登记为推送/运维主渠道。"""
+    chat_id = ctx.get("chat_id", "")
+    if not chat_id:
+        return "拿不到当前会话 ID，无法设置主渠道。"
+    name = ctx.get("channel", "飞书")
+    key = CHANNEL_KEYS.get(name, "feishu")
+    os.makedirs(os.path.dirname(HOME_FILE), exist_ok=True)
+    import json as _json
+    with open(HOME_FILE, "w") as fh:
+        _json.dump(
+            {
+                "channel": key,
+                "name": name,
+                "chat_id": chat_id,
+                "set_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            fh,
+            ensure_ascii=False,
+            indent=2,
+        )
+    return f"已把「{name}」设为主渠道：定时任务推送与运维消息将发到这里。"
+
+
+def cmd_status():
+    lines = ["【运行状态】"]
+    for cn, name in (("企微", "personal-agent"), ("钉钉", "personal-agent-dingtalk"),
+                     ("飞书", "personal-agent-feishu")):
+        r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
+        lines.append(f"- {cn}服务: {r.stdout.strip()}")
+    r = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Version}", "python3-personal-agent"],
+        capture_output=True, text=True,
+    )
+    lines.append(f"- 主体 deb 版本: {r.stdout.strip()}")
+    home = _load_home()
+    if home:
+        lines.append(f"- 主渠道: {home.get('name')}（设置于 {home.get('set_at')}）")
+    else:
+        lines.append("- 主渠道: 未设置（发 /sethome 登记当前会话）")
+    try:
+        sys.path.insert(0, SYS_CWD)
+        import cron_store
+        lines.append(f"- 定时任务: {len(cron_store.list_all())} 个")
+    except Exception:
+        pass
+    r = subprocess.run(["df", "-h", "/"], capture_output=True, text=True)
+    lines.append("- 磁盘: " + r.stdout.strip().splitlines()[-1])
+    r = subprocess.run(["free", "-m"], capture_output=True, text=True)
+    mem = [l for l in r.stdout.splitlines() if l.startswith("Mem")]
+    if mem:
+        parts = mem[0].split()
+        lines.append(f"- 内存: 已用 {parts[2]}M / 可用 {parts[6]}M")
+    return "\n".join(lines)
+
+
+def _run_cmd(cmd, timeout=300):
+    return subprocess.run(
+        cmd, shell=True, capture_output=True, text=True,
+        timeout=timeout, stdin=subprocess.DEVNULL, cwd=SYS_CWD,
+    )
+
+
+def cmd_update():
+    """从 GitHub 拉最新代码 -> 重打 deb -> 安装 -> 延迟重启（让回复先送达）。"""
+    out = []
+    if not os.path.isdir(f"{UPDATE_DIR}/.git"):
+        token = os.getenv("GITHUB_TOKEN", "")
+        if not token:
+            return (
+                "首次 /update 需要仓库凭据。请在 /etc/personal-agent/env 配置：\n"
+                "GITHUB_TOKEN=<GitHub PAT，需可读 jshdcn/RiskAgent>\n"
+                "之后重新发 /update 即可自动 clone → 打包 → 安装。"
+            )
+        r = _run(f"git clone --depth 1 --single-branch "
+                 f"https://x-access-token:{token}@github.com/jshdcn/RiskAgent.git {UPDATE_DIR}")
+        if r.returncode != 0:
+            return "clone 失败：\n" + (r.stderr or r.stdout)[-800:]
+        out.append("已 clone 最新仓库")
+    else:
+        r = _run(f"git -C {UPDATE_DIR} pull --ff-only")
+        if r.returncode != 0:
+            return "pull 失败：\n" + (r.stderr or r.stdout)[-800:]
+        out.append("git pull: " + (r.stdout.strip() or "已是最新"))
+
+    r = _run(f"PA_SRC={UPDATE_DIR}/personal-agent/src "
+             f"/usr/bin/python3 {UPDATE_DIR}/personal-agent/packaging/build_debs.py")
+    if "installed" not in r.stdout:
+        return "打包失败：\n" + (r.stderr or r.stdout)[-800:]
+    out.append("四包已重打包并安装")
+
+    # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
+    # 让本条回复先送达，5 秒后服务再重启。
+    _run("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
+         "personal-agent personal-agent-dingtalk personal-agent-feishu) >/dev/null 2>&1 &")
+    out.append("服务将在 5 秒后重启（本条消息先送达）")
+    return "\n".join(out)
+
+
+def match_command(text, ctx):
+    """运维命令统一入口：/sys shell + /sethome + /update + /status。
+
+    全部不进 LLM；除 /status 的只读性外，均需渠道开放（allow_shell）且
+    发送者在白名单。返回结果文本；非命令消息返回 None（走聊天）。
+    """
+    text = (text or "").strip()
+    if text.startswith(COMMAND_PREFIX):
+        return match_super_command(text, ctx)
+
+    known = ("/sethome", "/update", "/status")
+    if not any(text == k or text.startswith(k + " ") for k in known):
+        return None
+    if not ctx.get("allow_shell"):
+        return "运维命令未在此渠道开放（仅个人助理开放，对外渠道一律关闭）。"
+    if not _sys_allowed(ctx):
+        return (
+            "命令通道需要授权。请管理员在 /etc/personal-agent/env 配置：\n"
+            "AGENT_SYS_ALLOWED_USERS=<你的用户ID，多个用逗号分隔>"
+        )
+    if text == "/sethome":
+        return cmd_sethome(ctx)
+    if text == "/update":
+        return cmd_update()
+    if text == "/status":
+        return cmd_status()
+    return None
 
 
 # ---------------- 聊天通道（只有文本，无工具）----------------

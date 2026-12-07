@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
 
 from config import load_config
-from personal_agent import build_system_prompt, chat, match_super_command
+from personal_agent import build_system_prompt, chat, match_command
 
 # 每个会话保留的最大对话轮数（防上下文无限膨胀）
 MAX_HISTORY_TURNS = 20
@@ -95,7 +95,7 @@ def main():
         sender = (body.get("from", {}) or {}).get("userid", "")
 
         # 先硬编码匹配超级命令：命中绝不进 LLM。
-        out = match_super_command(content, {**ctx, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
+        out = match_command(content, {**ctx, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
         if out is None:
             history = session_history(chat_id, sender)
             history.append({"role": "user", "content": content})

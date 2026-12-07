@@ -26,7 +26,7 @@ import dingtalk_stream
 from dingtalk_stream import AckMessage
 
 from config import load_config
-from personal_agent import build_system_prompt, chat, match_super_command
+from personal_agent import build_system_prompt, chat, match_command
 
 # 每个会话保留的最大对话轮数（防上下文无限膨胀）
 MAX_HISTORY_TURNS = 20
@@ -67,7 +67,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         sender = incoming.sender_nick or incoming.sender_id or ""
 
         # 关键顺序：先硬编码匹配超级命令，命中绝不进 LLM。
-        out = match_super_command(text, {**self.ctx, "channel": CHANNEL, "chat_id": conv_id, "sender": sender, "allow_shell": True})
+        out = match_command(text, {**self.ctx, "channel": CHANNEL, "chat_id": conv_id, "sender": sender, "allow_shell": True})
         if out is None:
             history = self.session_history(conv_id, sender)
             history.append({"role": "user", "content": text})

@@ -78,6 +78,17 @@ def main():
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     cron_store.mark_run(name, stamp)
 
+    # 主渠道优先接收所有推送（/sethome 登记到 home.json）
+    home = None
+    try:
+        with open("/var/lib/personal-agent/home.json") as fh:
+            home = json.load(fh)
+    except Exception:
+        pass
+    if home and home.get("channel") == "feishu" and home.get("chat_id"):
+        ok = send_feishu(home["chat_id"], out)
+        print(f"[{stamp}] {name}: 已推送主渠道")
+        return 0
     channel = (job.get("channel") or "feishu").lower()
     if channel == "feishu":
         ok = send_feishu(job["chat_id"], out)
