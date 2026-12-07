@@ -1,0 +1,6 @@
+[Install]
+WantedBy=multi-user.target
+[Unit]
+Description=Personal agent (DingTalk Stream bot)
+After=network-online.target
+Wants=network-online.target

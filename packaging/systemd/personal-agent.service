@@ -1,0 +1,4 @@
+[Unit]
+Description=Personal agent (WeCom aibot long connection)
+After=network-online.target
+Wants=network-online.target
