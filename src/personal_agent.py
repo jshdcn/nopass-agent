@@ -1,53 +1,59 @@
 #!/usr/bin/env python3
-"""个人 Agent：通用聊天 + 带外超级命令（硬编码，不进 LLM）。
+"""个人 Agent：通用聊天 + /sys 带外 shell 通道。
 
-两条通道严格分离，对应「可改不可用 / 可用不可改」：
+设计（2026-12-07 定稿，取代旧版自造 DSL）：
 
-  聊天：   用户输入 -> LLM -> 文本回复。
-           LLM 侧不传任何 tools，既看不到命令，也没有执行能力。（可改不可用）
+  聊天：  用户输入 -> LLM -> 文本回复。LLM 零工具零执行能力。（可改不可用）
 
-  超级命令：用户输入 /sys ... -> 入口硬编码匹配 -> 直接调 handler。
-           完全不构造 LLM 请求，模型无从干预。（可用不可改）
+  /sys：  用户消息以 "/sys " 开头 -> 接入层剥掉前缀 -> 以服务运行身份
+          (ubuntu，sudo 可用) 执行剩余部分的 shell 命令 -> 输出回显聊天。
+          等价于一个简化版 ssh：命令的每个字都由用户本人输入或复制发送，
+          作者、审批者、执行者三者同一，不设审批流。
 
-安全要点：
-- 命令只在【用户原始输入的开头】硬编码匹配；嵌在句子里的 "/sys deploy"
-  或模型自己生成的命令文本，一律当普通文本，不会被执行。
-- handler 表在代码里，LLM 上下文里没有它，prompt injection 改不到。
-- deploy 等管理动作先做白名单校验，接通真实部署器前只打印将走的流程，不真执行。
+  边界：  仅个人助理渠道开放（ctx["allow_shell"]=True）；wxbot 等对外渠道
+          不开放。按 sender 白名单 AGENT_SYS_ALLOWED_USERS 硬编码校验，
+          白名单外一律拒绝。
+
+  状态化操作：cron 的 DB+crontab 双写封装为 /usr/bin/pa-cron CLI（见
+  pa_cron.py），/sys 直接调用；本文件不再自造任何 DSL。
 
 用法：
-  python3 personal_agent.py --mock          # 无 key 也能跑，验证骨架与命令通道
-  python3 personal_agent.py                 # 真实 LLM（需 .env 配好 AI_*）
-  printf '你好\n/sys help\n' | python3 personal_agent.py --mock   # 非交互测试
+  python3 personal_agent.py --mock
+  printf '你好\n/sys df -h\n' | python3 personal_agent.py --mock
 """
-import json
 import os
 import re
+import subprocess
 import sys
 import time
 
 import requests
 
-import cron_store
 from config import load_config
 
-# 基础人设：只描述说话风格，不写任何品牌/名字/渠道（那些由 adapter 运行时注入）。
-# /sys 口子写进提示词是为了让模型能"编命令给用户复制"——它生成的只是文本，
-# 执行权仍在入口硬编码匹配（用户原文以 /sys 开头才执行），模型始终无执行能力。
 CHAT_SYSTEM_PROMPT = (
     "你是一个自然、友好、简洁的通用聊天助手。\n"
-    "你有一个 /sys 带外命令通道：当用户需要下列能力时，生成完整的命令文本让用户"
-    "复制发送（由系统硬编码通道执行，不经过你）：\n"
-    "- /sys help        查看命令列表\n"
-    "- /sys status      查看运行状态\n"
-    "- /sys cron list   列出定时任务\n"
-    "- /sys cron add <名> <分 时 日 月 周> <提示词>   新增定时任务\n"
-    "- /sys cron del <名>                            删除任务\n"
-    "- /sys cron on|off <名>                         启用/停用任务\n"
-    "- /sys cron run <名>                            立即试跑\n"
-    "生成命令时：任务名不含空格；cron 表达式为标准 5 段（分 时 日 月 周）；"
-    "结果会推送到用户发送命令的那个会话；不要编造列表之外的命令。"
+    "你有一个 /sys 带外命令通道：当用户需要执行服务器操作（查状态、看日志、"
+    "管理定时任务等）时，生成完整的 /sys 命令让用户复制发送，系统会以用户身份"
+    "执行并回显输出：\n"
+    "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status personal-agent\n"
+    "- /sys pa-cron list        查看定时任务\n"
+    "- /sys pa-cron add <名> <分 时 日 月 周> <提示词>   新增定时任务\n"
+    "- /sys pa-cron del <名> | on|off <名> | run <名>\n"
+    "生成规则：任务名不含空格；cron 表达式为标准 5 段（分 时 日 月 周）；"
+    "不编造命令；结果推送到用户发送命令的那个会话。"
 )
+
+COMMAND_PREFIX = "/sys"
+SYS_TIMEOUT = 60
+SYS_MAX_OUTPUT = 4096
+SYS_CWD = "/opt/personal-agent"
+
+CHANNEL_KEYS = {
+    "飞书": "feishu",
+    "企业微信": "wecom",
+    "钉钉": "dingtalk",
+}
 
 
 def build_system_prompt(agent_name=None, channel=None, sender=None):
@@ -65,237 +71,66 @@ def build_system_prompt(agent_name=None, channel=None, sender=None):
         parts.append(f"对方标识：{sender}。")
     return "".join(parts)
 
-COMMAND_PREFIX = "/sys"
+
+def _sys_allowed(ctx):
+    """/sys 授权：本机交互模式天然可信；其余按白名单实时读取（改 env 即生效）。"""
+    if ctx.get("local_trust"):
+        return True
+    for name in ("AGENT_SYS_ALLOWED_USERS", "AGENT_CRON_ALLOWED_USERS"):
+        allowed = [u.strip() for u in os.getenv(name, "").split(",") if u.strip()]
+        if allowed:
+            return (ctx.get("sender") or "") in allowed
+    return False
 
 
-# ---------------- 带外超级命令 handler（硬编码，不进 LLM）----------------
-
-def cmd_help(args, ctx):
-    lines = ["【超级命令｜带外通道，不经过模型】"]
-    for name, (desc, _) in SUPER_COMMANDS.items():
-        lines.append(f"  /sys {name:<8} {desc}")
-    lines.append("格式：/sys <命令> [参数]；命令必须在消息开头。")
-    return "\n".join(lines)
-
-
-def cmd_status(args, ctx):
-    cfg = ctx["cfg"]
-    configured = [k for k in ("AI_BASE_URL", "AI_API_KEY", "AI_MODEL") if cfg.get(k)]
-    chain = " → ".join(m or "未配置" for _, m, _ in _targets(cfg))
-    lines = [
-        "【运行状态】",
-        f"- 通道：{'mock（本地回声）' if ctx['mock'] else '真实 LLM'}",
-        f"- 模型链路：{chain}",
-        f"- LLM 凭据：已配置 {len(configured)}/3 项（不显示明文）",
-        f"- 工具暴露给 LLM：无（0 个）",
-        f"- 带外命令数：{len(SUPER_COMMANDS)}（硬编码，模型不可见）",
-    ]
-    return "\n".join(lines)
-
-
-# 部署 stub 阶段允许的包名白名单；接通真实部署器后由 CI 签名的 Release 决定，不接受任意参数。
-DEPLOY_WHITELIST = ("wxbot", "rag-mcp")
-
-
-def cmd_deploy(args, ctx):
-    pkg = args.strip().split()[0] if args.strip() else ""
-    if not pkg:
-        return "用法：/sys deploy <包名>。可选：" + ", ".join(DEPLOY_WHITELIST)
-    if pkg not in DEPLOY_WHITELIST:
-        return f"拒绝：包「{pkg}」不在白名单。仅允许：{', '.join(DEPLOY_WHITELIST)}"
-    # 真实架构：接入层 -> 部署器拉签名制品 -> GPG 验签 -> dpkg -i。
-    # 部署器接通前只展示将走的流程，不执行任何安装。
-    return (
-        f"[stub] 已受理部署 {pkg}。\n"
-        "将走带外流程：CI 签名制品 -> 接入层硬编码识别 -> 验签 -> sudo 安装。\n"
-        "当前部署器未接通，不执行安装；Agent 不参与、也无 sudo 权限。"
-    )
-
-
-# ---------------- 定时任务（系统 crontab）----------------
-
-AGENT_DIR = "/opt/personal-agent"
-CRON_MARKER_PREFIX = "# pa-agent:"
-
-CHANNEL_KEYS = {
-    "飞书": "feishu",
-    "企业微信": "wecom",
-    "钉钉": "dingtalk",
-}
-
-CRON_HELP = (
-    "【定时任务】调度由系统 crontab 负责（时区 CRON_TZ=Asia/Shanghai）\n"
-    "  /sys cron list                                列出任务\n"
-    "  /sys cron add <名> <分 时 日 月 周> <提示词>   新增（需授权）\n"
-    "  /sys cron del <名>                            删除（需授权）\n"
-    "  /sys cron on|off <名>                         启用/停用（需授权）\n"
-    "  /sys cron run <名>                            立即试跑（结果只回当前会话）\n"
-    "例：/sys cron add 早报 0 9 * * * 汇总今天反作弊行业的动态"
-)
-
-
-def _cron_allowed(ctx):
-    allowed = [u.strip() for u in os.getenv("AGENT_CRON_ALLOWED_USERS", "").split(",") if u.strip()]
-    return bool(allowed) and (ctx.get("sender") or "") in allowed
-
-
-def _cron_denied():
-    return (
-        "定时任务管理需要授权。请由管理员在服务器 .env 里配置：\n"
-        "AGENT_CRON_ALLOWED_USERS=<你的用户ID，多个用逗号分隔>"
-    )
-
-
-def _read_crontab():
-    import subprocess
-    r = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else ""
-
-
-def _write_crontab(text):
-    import subprocess
-    subprocess.run(["crontab", "-"], input=text, text=True, check=True)
-
-
-def _crontab_set(name, expr, enabled):
-    """把任务同步进 crontab：启用则写入执行行，停用/删除则移除行。
-
-    条目格式：
-      <expr> /usr/bin/python3 .../cron_run.py <名> >> .../cron.log 2>&1  # pa-agent:<名>
-    行尾 marker 用于按任务名精确增删；CRON_TZ 保证表达式按北京时间解析。
-    """
-    marker = f"{CRON_MARKER_PREFIX}{name}"
-    lines = [l for l in _read_crontab().splitlines() if not l.rstrip().endswith(marker)]
-    if enabled:
-        cmd = (
-            f"/usr/bin/python3 {AGENT_DIR}/cron_run.py {name} "
-            f">> /var/lib/personal-agent/cron.log 2>&1"
+def _sys_shell(cmd, ctx):
+    """以服务运行身份执行 shell，超时/截断/stdin 关闭三道护栏。"""
+    env = dict(os.environ)
+    # 会话上下文注入：pa-cron 等结构化工具由此得知"推送目标是谁"
+    channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
+    env["PA_CHANNEL"] = channel_key
+    env["PA_CHAT_ID"] = ctx.get("chat_id", "")
+    try:
+        r = subprocess.run(
+            cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=SYS_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+            cwd=SYS_CWD,
+            env=env,
         )
-        lines.append(f"{expr} {cmd} {marker}")
-    if not any(l.startswith("CRON_TZ=") for l in lines):
-        lines.insert(0, "CRON_TZ=Asia/Shanghai")
-    _write_crontab("\n".join(lines) + "\n")
-
-
-def cmd_cron(args, ctx):
-    """定时任务管理：调度交给系统 crontab，本命令只负责配置。
-
-    权限模型：list/run 任何会话可用；add/del/on/off 需要在
-    .env 的 AGENT_CRON_ALLOWED_USERS 白名单内（带外硬编码校验）。
-    """
-    sub = (args or "").strip()
-    if not sub or sub.lower() in ("help", "?"):
-        return CRON_HELP
-
-    head = sub.split(None, 1)
-    action = head[0].lower()
-    rest = head[1] if len(head) > 1 else ""
-
-    if action == "list":
-        jobs = cron_store.list_all()
-        if not jobs:
-            return "暂无定时任务。"
-        lines = ["【定时任务】"]
-        for j in jobs:
-            flag = "✓" if j["enabled"] else "✗"
-            lines.append(
-                f"{flag} {j['name']}  [{j['expr']}]  → {j['channel']}  上次 {j['last_run'] or '从未'}"
-            )
-            lines.append(f"   {j['prompt'][:50]}")
-        lines.append("")
-        lines.append("调度：系统 crontab（CRON_TZ=Asia/Shanghai）")
-        return "\n".join(lines)
-
-    if action == "run":
-        name = rest.strip()
-        job = {j["name"]: j for j in cron_store.list_all()}.get(name)
-        if not job:
-            return f"没有任务「{name}」。"
-        history = [
-            {"role": "system", "content": build_system_prompt(channel="定时任务")},
-            {"role": "user", "content": job["prompt"]},
-        ]
-        return chat(history, ctx["cfg"], ctx["mock"])
-
-    # 以下为写操作，需要白名单授权
-    if not _cron_allowed(ctx):
-        return _cron_denied()
-
-    if action == "add":
-        parts = rest.split(None, 7)
-        if len(parts) < 7:
-            return "格式：/sys cron add <名> <分 时 日 月 周> <提示词>\n" + CRON_HELP
-        name, expr, prompt = parts[0], " ".join(parts[1:6]), parts[6].strip()
-        if not name or " " in name:
-            return "任务名不能为空，且不能含空格。"
-        ok, err = cron_store.validate_expr(expr)
-        if not ok:
-            return f"cron 表达式非法：{err}"
-        if not prompt:
-            return "提示词不能为空。"
-        chat_id = ctx.get("chat_id") or ""
-        if not chat_id:
-            return "拿不到当前会话 ID，无法确定推送目标。"
-        channel = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
-        if not cron_store.add(name, expr, prompt, channel, chat_id):
-            return f"任务「{name}」已存在。先 /sys cron del {name}。"
-        try:
-            _crontab_set(name, expr, True)
-        except Exception as exc:
-            cron_store.remove(name)
-            return f"写入 crontab 失败，已回滚：{exc}"
-        return f"已添加：{name}  [{expr}]  到点推送当前会话。"
-
-    if action in ("del", "delete", "rm"):
-        name = rest.strip()
-        if not name:
-            return "用法：/sys cron del <名>"
-        try:
-            _crontab_set(name, "", False)
-        except Exception as exc:
-            return f"清理 crontab 失败：{exc}"
-        cron_store.remove(name)
-        return f"已删除：{name}"
-
-    if action in ("on", "off", "enable", "disable"):
-        name = rest.strip()
-        if not name:
-            return f"用法：/sys cron {action} <名>"
-        job = {j["name"]: j for j in cron_store.list_all()}.get(name)
-        if not job:
-            return f"没有任务「{name}」。"
-        want = action in ("on", "enable")
-        cron_store.set_enabled(name, want)
-        try:
-            _crontab_set(name, job["expr"], want)
-        except Exception as exc:
-            return f"crontab 更新失败：{exc}"
-        return f"{name} 已{'启用' if want else '停用'}。"
-
-    return f"未知子命令：{action}\n" + CRON_HELP
-
-
-SUPER_COMMANDS = {
-    "help": ("列出超级命令", cmd_help),
-    "status": ("查看自身状态（不显示密钥）", cmd_status),
-    "deploy": ("部署白名单包（部署器未接通，不真执行）", cmd_deploy),
-    "cron": ("配置定时任务（list/add/del/on/off/run）", cmd_cron),
-}
+    except subprocess.TimeoutExpired:
+        return f"命令超时（>{SYS_TIMEOUT}s），已终止。"
+    out = r.stdout
+    if r.stderr:
+        out += "\n[stderr]\n" + r.stderr
+    out = out.strip() or "(无输出)"
+    if len(out) > SYS_MAX_OUTPUT:
+        out = out[:SYS_MAX_OUTPUT] + f"\n…（输出超过 {SYS_MAX_OUTPUT} 字节，已截断）"
+    if r.returncode != 0:
+        out += f"\n[exit={r.returncode}]"
+    return out
 
 
 def match_super_command(text, ctx):
-    """入口硬编码识别。命中返回执行结果字符串；未命中返回 None。"""
+    """/sys 通道。返回执行结果文本；非 /sys 消息返回 None（走聊天）。"""
     text = (text or "").strip()
     if not text.startswith(COMMAND_PREFIX):
         return None
-    rest = text[len(COMMAND_PREFIX):].strip()
-    parts = rest.split(None, 1)
-    name = parts[0].lower() if parts else ""
-    args = parts[1] if len(parts) > 1 else ""
-    entry = SUPER_COMMANDS.get(name)
-    if entry is None:
-        return f"未知超级命令：{name or '(空)'}。输入 /sys help 查看列表。"
-    return entry[1](args, ctx)
+    if not ctx.get("allow_shell"):
+        return "/sys 命令通道未在此渠道开放（仅个人助理开放，对外渠道一律关闭）。"
+    if not _sys_allowed(ctx):
+        return (
+            "命令通道需要授权。请管理员在 /etc/personal-agent/env 配置：\n"
+            "AGENT_SYS_ALLOWED_USERS=<你的用户ID，多个用逗号分隔>\n"
+            "每次执行实时读取，改完即生效。"
+        )
+    cmd = text[len(COMMAND_PREFIX):].strip()
+    if not cmd:
+        return "用法：/sys <shell 命令>；定时任务管理见 /sys pa-cron（无参数可看用法）。"
+    return _sys_shell(cmd, ctx)
 
 
 # ---------------- 聊天通道（只有文本，无工具）----------------
@@ -397,12 +232,14 @@ def chat(history, cfg, mock):
 def main():
     mock = "--mock" in sys.argv
     cfg = load_config()
-    ctx = {"cfg": cfg, "mock": mock}
+    # 本机交互模式：终端里的人就是服务器本人，/sys 免白名单
+    ctx = {"cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True}
+
     history = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
 
-    print("个人 Agent 已启动。输入 /sys help 查看超级命令；输入 quit 退出。")
+    print("个人 Agent 已启动。/sys <shell 命令> 走带外通道；输入 quit 退出。")
     if mock:
-        print("[mock 模式] 聊天用本地回声，命令通道为真实逻辑。")
+        print("[mock 模式] 聊天用本地回声，/sys 为真实执行。")
 
     interactive = sys.stdin.isatty()
     while True:
@@ -417,7 +254,7 @@ def main():
             print("已退出。")
             break
 
-        # 关键顺序：先硬编码匹配超级命令，命中就绝不进 LLM。
+        # 关键顺序：/sys 命令绝不进 LLM。
         out = match_super_command(text, ctx)
         if out is None:
             history.append({"role": "user", "content": text})

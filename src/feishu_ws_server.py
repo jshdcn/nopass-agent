@@ -111,7 +111,7 @@ def handle_message(data):
         if sender_id is not None:
             sender = getattr(sender_id, "open_id", "") or ""
 
-        out = match_super_command(text, {"cfg": cfg, "mock": False, "channel": CHANNEL, "chat_id": chat_id, "sender": sender})
+        out = match_super_command(text, {"cfg": cfg, "mock": False, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
         if out is None:
             history = session_history(chat_id, sender)
             history.append({"role": "user", "content": text})

@@ -39,8 +39,15 @@ JOBS = [
         "ver": "0.1.0-1",
         "deps": "python3, python3-dotenv, python3-requests",
         "desc": "personal-agent core (chat + /sys commands + cron runner)",
-        "files": ["personal_agent.py", "config.py", "cron_store.py", "cron_run.py"],
+        "files": ["personal_agent.py", "config.py", "cron_store.py", "cron_run.py", "pa_cron.py"],
         "units": {},
+        "bins": {"/usr/bin/pa-cron": (
+            "#!/usr/bin/python3\n"
+            "import sys\n"
+            "sys.path.insert(0, \"/opt/personal-agent\")\n"
+            "from pa_cron import main\n"
+            "sys.exit(main(sys.argv[1:]))\n"
+        )},
     },
     {
         "name": "python3-personal-agent-connector-wecom",
@@ -81,6 +88,12 @@ def build(job):
     os.makedirs(f"{root}{OPT}")
     for f in job["files"]:
         shutil.copy2(f"{SRC}/{f}", f"{root}{OPT}/{f}")
+    for dest, content in job.get("bins", {}).items():
+        full = root + dest
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write(content)
+        os.chmod(full, 0o755)
     for u_name, u_content in job["units"].items():
         os.makedirs(f"{root}{SYS}", exist_ok=True)
         with open(f"{root}{SYS}/{u_name}", "w") as fh:

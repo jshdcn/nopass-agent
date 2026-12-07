@@ -67,7 +67,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         sender = incoming.sender_nick or incoming.sender_id or ""
 
         # 关键顺序：先硬编码匹配超级命令，命中绝不进 LLM。
-        out = match_super_command(text, {**self.ctx, "channel": CHANNEL, "chat_id": conv_id, "sender": sender})
+        out = match_super_command(text, {**self.ctx, "channel": CHANNEL, "chat_id": conv_id, "sender": sender, "allow_shell": True})
         if out is None:
             history = self.session_history(conv_id, sender)
             history.append({"role": "user", "content": text})

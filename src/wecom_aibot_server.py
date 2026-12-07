@@ -95,7 +95,7 @@ def main():
         sender = (body.get("from", {}) or {}).get("userid", "")
 
         # 先硬编码匹配超级命令：命中绝不进 LLM。
-        out = match_super_command(content, {**ctx, "channel": CHANNEL, "chat_id": chat_id, "sender": sender})
+        out = match_super_command(content, {**ctx, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
         if out is None:
             history = session_history(chat_id, sender)
             history.append({"role": "user", "content": content})
