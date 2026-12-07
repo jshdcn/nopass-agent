@@ -31,8 +31,23 @@ import requests
 import cron_store
 from config import load_config
 
-# 基础人设：只描述说话风格，不写任何品牌/名字/渠道（那些由 adapter 运行时注入）
-CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手。"
+# 基础人设：只描述说话风格，不写任何品牌/名字/渠道（那些由 adapter 运行时注入）。
+# /sys 口子写进提示词是为了让模型能"编命令给用户复制"——它生成的只是文本，
+# 执行权仍在入口硬编码匹配（用户原文以 /sys 开头才执行），模型始终无执行能力。
+CHAT_SYSTEM_PROMPT = (
+    "你是一个自然、友好、简洁的通用聊天助手。\n"
+    "你有一个 /sys 带外命令通道：当用户需要下列能力时，生成完整的命令文本让用户"
+    "复制发送（由系统硬编码通道执行，不经过你）：\n"
+    "- /sys help        查看命令列表\n"
+    "- /sys status      查看运行状态\n"
+    "- /sys cron list   列出定时任务\n"
+    "- /sys cron add <名> <分 时 日 月 周> <提示词>   新增定时任务\n"
+    "- /sys cron del <名>                            删除任务\n"
+    "- /sys cron on|off <名>                         启用/停用任务\n"
+    "- /sys cron run <名>                            立即试跑\n"
+    "生成命令时：任务名不含空格；cron 表达式为标准 5 段（分 时 日 月 周）；"
+    "结果会推送到用户发送命令的那个会话；不要编造列表之外的命令。"
+)
 
 
 def build_system_prompt(agent_name=None, channel=None, sender=None):
