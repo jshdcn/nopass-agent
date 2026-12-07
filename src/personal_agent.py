@@ -21,6 +21,7 @@
   python3 personal_agent.py --mock
   printf '你好\n/sys df -h\n' | python3 personal_agent.py --mock
 """
+import json
 import os
 import re
 import subprocess
