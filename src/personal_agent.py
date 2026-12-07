@@ -77,9 +77,18 @@ def build_system_prompt(agent_name=None, channel=None, sender=None):
 
 
 def _sys_allowed(ctx):
-    """/sys 授权：本机交互模式天然可信；其余按白名单实时读取（改 env 即生效）。"""
+    """/sys 授权：本机交互模式天然可信；其余按白名单校验。
+
+    每次执行前重读 /etc/personal-agent/env（override 刷新进程环境），
+    改配置文件立即生效，无需重启服务。
+    """
     if ctx.get("local_trust"):
         return True
+    try:
+        from dotenv import load_dotenv
+        load_dotenv("/etc/personal-agent/env", override=True)
+    except Exception:
+        pass
     for name in ("AGENT_SYS_ALLOWED_USERS", "AGENT_CRON_ALLOWED_USERS"):
         allowed = [u.strip() for u in os.getenv(name, "").split(",") if u.strip()]
         if allowed:
