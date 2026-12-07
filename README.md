@@ -16,7 +16,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 | deb | 内容 |
 |---|---|
-| `python3-personal-agent` | 主体：chat 核心、`/sys` 命令、cron 存储/执行器 |
+| `python3-personal-agent` | 主体：chat 核心、`/sys` 命令、cron 存储与执行入口（pa-cron） |
 | `python3-personal-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-personal-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-personal-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |

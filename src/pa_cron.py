@@ -41,6 +41,7 @@ HELP = (
     "  del <名>                                删除\n"
     "  on|off <名>                             启用/停用\n"
     "  run <名>                                立即试跑（只在本会话回显）\n"
+    "  fire <名>                               正式执行并推送主渠道（cron 调用）\n"
     "例: pa-cron add 早报 \"0 9 * * *\" 汇总今天反作弊行业动态"
 )
 
@@ -61,7 +62,7 @@ def _crontab_set(name, expr, enabled):
     marker = f"{CRON_MARKER_PREFIX}{name}"
     lines = [l for l in _read_crontab().splitlines() if not l.rstrip().endswith(marker)]
     if enabled:
-        cmd = f"/usr/bin/python3 {AGENT_DIR}/cron_run.py {name} >> {CRON_LOG} 2>&1"
+        cmd = f"/usr/bin/pa-cron fire {name} >> {CRON_LOG} 2>&1"
         lines.append(f"{expr} {cmd} {marker}")
     if not any(l.startswith("CRON_TZ=") for l in lines):
         lines.insert(0, "CRON_TZ=Asia/Shanghai")
@@ -131,6 +132,80 @@ def cmd_toggle(name, want):
     return f"{name} 已{'启用' if want else '停用'}。"
 
 
+def send_feishu(chat_id, text):
+    import requests as _r
+    import lark_oapi as lark
+    from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+    app_id = os.getenv("FEISHU_APP_ID", "").strip()
+    app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
+    if not (app_id and app_secret):
+        print("缺少飞书凭据，无法推送")
+        return False
+    client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
+    req = (
+        CreateMessageRequest.builder()
+        .receive_id_type("chat_id")
+        .request_body(
+            CreateMessageRequestBody.builder()
+            .receive_id(chat_id)
+            .msg_type("text")
+            .content(json.dumps({"text": text}, ensure_ascii=False))
+            .build()
+        )
+        .build()
+    )
+    resp = client.im.v1.message.create(req)
+    if not resp.success():
+        print(f"飞书发送失败 code={resp.code} msg={resp.msg}")
+        return False
+    return True
+
+
+def _load_home():
+    try:
+        with open("/var/lib/personal-agent/home.json") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def cmd_fire(name):
+    """正式执行：调 LLM -> 推送主渠道（回退任务会话）-> 记 last_run。"""
+    from dotenv import load_dotenv
+    load_dotenv(ENV_PATH)
+    from config import load_config
+    from personal_agent import build_system_prompt, chat
+
+    job = {j["name"]: j for j in cron_store.list_all()}.get(name)
+    if not job:
+        return f"任务不存在: {name}"
+    if not job["enabled"]:
+        return f"任务已停用，跳过: {name}"
+    cfg = load_config()
+    agent_name = os.getenv("AI_NAME", "").strip()
+    history = [
+        {
+            "role": "system",
+            "content": build_system_prompt(agent_name=agent_name, channel="定时任务"),
+        },
+        {"role": "user", "content": job["prompt"]},
+    ]
+    out = chat(history, cfg, False)
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    cron_store.mark_run(name, stamp)
+
+    home = _load_home()
+    if home and home.get("channel") == "feishu" and home.get("chat_id"):
+        ok = send_feishu(home["chat_id"], out)
+        print(f"[{stamp}] {name}: 已推送主渠道（{'成功' if ok else '失败'}）")
+    elif (job.get("channel") or "").lower() == "feishu":
+        ok = send_feishu(job["chat_id"], out)
+        print(f"[{stamp}] {name}: 推送{'成功' if ok else '失败'}")
+    else:
+        print(f"[{stamp}] {name}: 渠道「{job['channel']}」暂不支持主动推送，结果如下\n{out}")
+    return 0
+
+
 def cmd_run(name):
     from dotenv import load_dotenv
     load_dotenv(ENV_PATH)
@@ -172,6 +247,8 @@ def main(argv):
         return cmd_toggle(rest, action in ("on", "enable"))
     if action == "run":
         return cmd_run(rest)
+    if action == "fire":
+        return cmd_fire(rest)
     return f"未知子命令：{action}\n" + HELP
 
 
