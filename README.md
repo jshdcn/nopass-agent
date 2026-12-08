@@ -10,13 +10,13 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 2. **LLM 零工具、零执行能力**：聊天通道只产文本；一切管理动作走 `/sys` 带外命令，
    在入口处硬编码匹配，模型看不到也调不到。
 3. **全部出站长连接**：企微 WS / 钉钉 Stream / 飞书 WebSocket，无公网入口、无回调加解密。
-4. **调度用系统 crontab**（`CRON_TZ=Asia/Shanghai`），不自造调度器。
+4. **调度用系统 cron**（`/etc/cron.d/` + `CRON_TZ=Asia/Shanghai`），不自造调度器。
 
 ## 包结构
 
 | deb | 内容 |
 |---|---|
-| `python3-personal-agent` | 主体：chat 核心、`/sys` 命令、cron 存储与执行入口（pa-cron） |
+| `python3-personal-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `pa-run` |
 | `python3-personal-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-personal-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-personal-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
@@ -29,7 +29,8 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 ```
 /opt/personal-agent/            代码（root 所有，来自 deb）
 /etc/personal-agent/env         配置与凭据（root:ubuntu 640，不进 deb）
-/var/lib/personal-agent/        状态：cron.db、cron.log、maintenance.log
+/var/lib/personal-agent/        状态：jobs/（任务提示词）、cron.log、maintenance.log
+/etc/cron.d/personal-agent-*    定时任务调度（一行一个任务）
 /usr/lib/systemd/system/        连接器 unit（来自 deb）
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
 ```
@@ -46,14 +47,19 @@ python3 packaging/build_debs.py
 PA_SRC=./src python3 packaging/build_debs.py
 ```
 
-产物：`/tmp/python3-personal-agent*.deb`，`dpkg -i` 安装即可。
+产物写在 `PA_OUT`（默认 `/tmp`；`/update` 用 `/var/lib/personal-agent/debs`）。
+本工具**只打包、不安装**，安装是调用方的事。
 
 ## 升级 / 回滚
 
 ```bash
-升级：改代码 → 重新打包 → dpkg -i → systemctl daemon-reload → restart
-回滚：dpkg -i <旧版本 deb>
+升级：改代码 → 重新打包 → apt-get install -y --reinstall ./产物/*.deb
+      → systemctl daemon-reload → restart
+回滚：apt-get install -y --reinstall ./<旧版本 deb>
 ```
+
+版本号目前写死在打包器里（`0.1.0-1`），所以升级必须带 `--reinstall`，
+否则 apt 会判为「已是最新」直接跳过。
 
 ## Agent 参与系统管理
 
@@ -62,9 +68,11 @@ PA_SRC=./src python3 packaging/build_debs.py
   （wxbot 等对外渠道一律关闭），白名单 `AGENT_SYS_ALLOWED_USERS` 按 sender
   实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
   每个字都是用户自己输入/复制发送的，优于看不到全文的审批流。
-- `/sys pa-cron list|add|del|on|off|run` — 定时任务管理 CLI（DB + crontab
-  双写一致性，条目带 `# pa-agent:<名>` 标记，`PA_CHANNEL`/`PA_CHAT_ID`
-  会话上下文由接入层注入）。
+- 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
+  `/etc/cron.d/personal-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
+  和 `/var/lib/personal-agent/jobs/<名>.txt`（提示词）。执行器 `/usr/bin/pa-run <名>`
+  只做「读提示词 → 问 LLM → 推主渠道」，不存任务、不解析 cron 表达式。
+  任务名只能用小写字母、数字、连字符——cron.d 会忽略含点号的文件名。
 - `/sys help` / `/sys status` — 带外命令通道自描述。
 
 ## 依赖的 apt 包
