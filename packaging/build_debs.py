@@ -90,7 +90,8 @@ JOBS = [
         "ver": "0.1.0-1",
         "deps": "python3, python3-dotenv, python3-requests",
         "desc": "personal-agent core (chat + /sys commands + cron runner)",
-        "files": ["personal_agent.py", "config.py", "pa_run.py", "deliver.py"],
+        "files": ["personal_agent.py", "config.py", "pa_run.py", "deliver.py",
+                  "orchestrator.py"],
         "units": {},
         "bins": {"/usr/bin/pa-run": (
             "#!/usr/bin/python3\n"
