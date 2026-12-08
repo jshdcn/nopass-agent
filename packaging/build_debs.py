@@ -90,14 +90,14 @@ JOBS = [
         "ver": "0.1.0-1",
         "deps": "python3, python3-dotenv, python3-requests",
         "desc": "personal-agent core (chat + /sys commands + cron runner)",
-        "files": ["personal_agent.py", "config.py", "cron_store.py", "pa_cron.py"],
+        "files": ["personal_agent.py", "config.py", "pa_run.py"],
         "units": {},
-        "bins": {"/usr/bin/pa-cron": (
+        "bins": {"/usr/bin/pa-run": (
             "#!/usr/bin/python3\n"
             "import sys\n"
             "sys.path.insert(0, \"/opt/personal-agent\")\n"
-            "from pa_cron import main\n"
-            "print(main(sys.argv[1:]))\n"
+            "from pa_run import main\n"
+            "sys.exit(main(sys.argv[1:]))\n"
         )},
     },
     {
