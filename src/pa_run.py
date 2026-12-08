@@ -3,7 +3,7 @@
 
 调度完全交给系统 cron，本文件不解析 cron 表达式、不存任务、不做增删改。
 
-  ／etc/cron.d/personal-agent-<名>   一行，即调度定义
+  /etc/cron.d/personal-agent-<名>   一行，即调度定义
   /var/lib/personal-agent/jobs/<名>.txt   即提示词
 
 cron 行示例（注意 cron.d 比用户 crontab 多一个 user 字段）：
