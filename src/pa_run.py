@@ -23,16 +23,7 @@ import requests
 
 ENV_PATH = "/etc/personal-agent/env"
 JOBS_DIR = "/var/lib/personal-agent/jobs"
-HOME_FILE = "/var/lib/personal-agent/home.json"
 FEISHU_BASE = "https://open.feishu.cn/open-apis"
-
-
-def _load_home():
-    try:
-        with open(HOME_FILE) as fh:
-            return json.load(fh)
-    except Exception:
-        return None
 
 
 def send_feishu(chat_id, text):
@@ -91,7 +82,7 @@ def main(argv):
     from dotenv import load_dotenv
     load_dotenv(ENV_PATH)
     from config import load_config
-    from personal_agent import build_system_prompt, chat
+    from personal_agent import _load_home, build_system_prompt, chat
 
     cfg = load_config()
     agent_name = os.getenv("AI_NAME", "").strip()
