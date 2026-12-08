@@ -14,8 +14,9 @@
           不开放。按 sender 白名单 AGENT_SYS_ALLOWED_USERS 硬编码校验，
           白名单外一律拒绝。
 
-  状态化操作：cron 的 DB+crontab 双写封装为 /usr/bin/pa-cron CLI（见
-  pa_cron.py），/sys 直接调用；本文件不再自造任何 DSL。
+  定时任务：调度全交给系统 cron（/etc/cron.d/personal-agent-<名>），提示词存
+  /var/lib/personal-agent/jobs/<名>.txt，执行器是 /usr/bin/pa-run。
+  本文件不解析 cron 表达式、不存任务、不做增删改。
 
 用法：
   python3 personal_agent.py --mock
@@ -39,14 +40,15 @@ CHAT_SYSTEM_PROMPT = (
     "管理定时任务等）时，生成完整的 /sys 命令让用户复制发送，系统会以用户身份"
     "执行并回显输出：\n"
     "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status personal-agent\n"
-    "- /sys pa-cron list        查看定时任务\n"
-    "- /sys pa-cron add <名> \"<分 时 日 月 周>\" <提示词>   新增定时任务\n"
-    "- /sys pa-cron del <名> | on|off <名> | run <名>\n"
+    "- 定时任务直接用系统 cron，没有专用子命令：提示词写到 "
+    "/var/lib/personal-agent/jobs/<名>.txt，调度写成一行到 "
+    "/etc/cron.d/personal-agent-<名>（格式：分 时 日 月 周 ubuntu /usr/bin/pa-run <名> "
+    ">> /var/lib/personal-agent/cron.log 2>&1），删任务就是删这个文件\n"
     "- /sethome       把当前会话设为推送/运维主渠道\n"
     "- /update        从 GitHub 拉最新代码，重打包 deb 并安装\n"
     "- /status        查看服务运行状态\n"
-    "生成规则：任务名不含空格；cron 表达式标准 5 段且必须用双引号包裹（防 shell 通配展开）；"
-    "不编造命令；结果推送到用户发送命令的那个会话。"
+    "生成规则：任务名只用小写字母、数字、连字符（cron.d 会忽略含点号的文件名）；"
+    "cron 表达式标准 5 段；不编造命令；结果推送到用户发送命令的那个会话。"
 )
 
 COMMAND_PREFIX = "/sys"
@@ -100,7 +102,7 @@ def _sys_allowed(ctx):
 def _sys_shell(cmd, ctx):
     """以服务运行身份执行 shell，超时/截断/stdin 关闭三道护栏。"""
     env = dict(os.environ)
-    # 会话上下文注入：pa-cron 等结构化工具由此得知"推送目标是谁"
+    # 会话上下文注入：/sys 里执行的脚本可据此知道"当前是哪个渠道、哪个会话"
     channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
     env["PA_CHANNEL"] = channel_key
     env["PA_CHAT_ID"] = ctx.get("chat_id", "")
@@ -143,7 +145,7 @@ def match_super_command(text, ctx):
         )
     cmd = text[len(COMMAND_PREFIX):].strip()
     if not cmd:
-        return "用法：/sys <shell 命令>；定时任务管理见 /sys pa-cron（无参数可看用法）。"
+        return "用法：/sys <shell 命令>。定时任务见 /status 与 /etc/cron.d/personal-agent-*。"
     return _sys_shell(cmd, ctx)
 
 
@@ -208,12 +210,8 @@ def cmd_status():
         lines.append(f"- 主渠道: {home.get('name')}（设置于 {home.get('set_at')}）")
     else:
         lines.append("- 主渠道: 未设置（发 /sethome 登记当前会话）")
-    try:
-        sys.path.insert(0, SYS_CWD)
-        import cron_store
-        lines.append(f"- 定时任务: {len(cron_store.list_all())} 个")
-    except Exception:
-        pass
+    jobs = glob.glob("/etc/cron.d/personal-agent-*")
+    lines.append(f"- 定时任务: {len(jobs)} 个（/etc/cron.d）")
     r = subprocess.run(["df", "-h", "/"], capture_output=True, text=True)
     lines.append("- 磁盘: " + r.stdout.strip().splitlines()[-1])
     r = subprocess.run(["free", "-m"], capture_output=True, text=True)
