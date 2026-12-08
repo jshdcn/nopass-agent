@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""定时任务执行器：读提示词 -> 喂 LLM -> 推送主渠道。
+"""定时任务执行器：cron 的入口，不属于任何一层。
 
 调度完全交给系统 cron，本文件不解析 cron 表达式、不存任务、不做增删改。
 
@@ -12,7 +12,7 @@ cron 行示例（注意 cron.d 比用户 crontab 多一个 user 字段）：
 
 任务名只能用小写字母、数字、连字符：cron.d 会忽略含点号的文件名。
 
-推送统一走 deliver()，与各渠道 adapter 共用同一份实现，这里不另写发送逻辑。
+做的事只有三件：读提示词 -> 编排层产出动作 -> 接入层发出去。
 """
 import os
 import sys
@@ -44,18 +44,12 @@ def main(argv):
     load_dotenv(ENV_PATH)
     from config import load_config
     from deliver import deliver
-    from personal_agent import _load_home, build_system_prompt, chat
+    from orchestrator import push, texts
+    from personal_agent import _load_home
 
     cfg = load_config()
-    agent_name = os.getenv("AI_NAME", "").strip()
-    history = [
-        {
-            "role": "system",
-            "content": build_system_prompt(agent_name=agent_name, channel="定时任务"),
-        },
-        {"role": "user", "content": prompt},
-    ]
-    out = chat(history, cfg, False)
+    actions = push(prompt, cfg, os.getenv("AI_NAME", "").strip())
+    out = texts(actions)
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     home = _load_home() or {}

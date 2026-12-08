@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
 """飞书智能机器人 - 长连接（WebSocket）模式入口。
 
-与 wecom_aibot_server.py / dingtalk_stream_server.py 同构，复用同一套核心：
-
-  聊天：    用户输入 -> LLM -> 文本回复（无 tools，无执行能力）。可改不可用。
-  超级命令：/sys 开头 -> 入口硬编码匹配 -> 直接执行，不进 LLM。可用不可改。
+接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
+决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
 为什么用长连接而不是回调：
 - 出站 wss，无需公网入口、无需 nginx 反代、无需 Encrypt Key 解密。
 - 与钉钉渠道保持一致的部署形态。
-
-发送统一走 deliver()：飞书的「回复」和「主动推送」是同一条 API，没必要两份实现。
-
-凭据（.env）：
-  FEISHU_APP_ID / FEISHU_APP_SECRET   飞书自建应用凭据（长连接模式）
-  AI_BASE_URL / AI_MODEL / AI_API_KEY 聊天模型配置
-  AI_NAME                             机器人自称（可选）
 
 注意：飞书长连接同一应用可多客户端并存，消息会分发。
       本进程上线前，Hermes 侧飞书渠道必须已下线。
@@ -32,7 +23,8 @@ from dotenv import load_dotenv
 
 from config import load_config
 from deliver import deliver
-from personal_agent import build_system_prompt, chat, match_command
+from orchestrator import respond
+from personal_agent import build_system_prompt
 
 MAX_HISTORY_TURNS = 20
 CHANNEL = "飞书"
@@ -62,8 +54,17 @@ def send_text(chat_id, text):
         print(f"[飞书] 发送失败: {detail}", flush=True)
 
 
+def run_actions(chat_id, actions):
+    """执行编排层的动作。目前只有 text；menu 由这个渠道渲染，尚未实现。"""
+    for action in actions:
+        if action.get("type") == "text":
+            send_text(chat_id, action["text"])
+        else:
+            print(f"[飞书] 暂不支持的动作：{action.get('type')}", flush=True)
+
+
 def handle_message(data):
-    """真正的消息处理（在独立线程里跑）。"""
+    """解报文 -> 交给编排层 -> 执行动作。（在独立线程里跑）"""
     try:
         event = getattr(data, "event", None)
         message = getattr(event, "message", None)
@@ -97,17 +98,17 @@ def handle_message(data):
         if sender_id is not None:
             sender = getattr(sender_id, "open_id", "") or ""
 
-        out = match_command(text, {"cfg": cfg, "mock": False, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
-        if out is None:
-            history = session_history(chat_id, sender)
-            history.append({"role": "user", "content": text})
-            out = chat(history, cfg, False)
-            history.append({"role": "assistant", "content": out})
-            keep = 1 + MAX_HISTORY_TURNS * 2
-            if len(history) > keep:
-                del history[1:len(history) - MAX_HISTORY_TURNS * 2]
+        history = session_history(chat_id, sender)
+        actions = respond(text, {
+            "cfg": cfg, "mock": False, "channel": CHANNEL,
+            "chat_id": chat_id, "sender": sender, "allow_shell": True,
+        }, history)
+        run_actions(chat_id, actions)
 
-        send_text(chat_id, out)
+        # 防膨胀：保留 system + 最近 N 轮
+        keep = 1 + MAX_HISTORY_TURNS * 2
+        if len(history) > keep:
+            del history[1:len(history) - MAX_HISTORY_TURNS * 2]
     except Exception as exc:
         print(f"[飞书] 处理异常: {exc}", flush=True)
 
