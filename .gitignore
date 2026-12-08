@@ -5,3 +5,5 @@ __pycache__/
 data/
 *.log
 .DS_Store
+third_party/*.whl
+third_party/*.part
