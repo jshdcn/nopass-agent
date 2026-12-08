@@ -11,56 +11,17 @@ cron 行示例（注意 cron.d 比用户 crontab 多一个 user 字段）：
   0 9 * * * ubuntu /usr/bin/pa-run morning >> /var/lib/personal-agent/cron.log 2>&1
 
 任务名只能用小写字母、数字、连字符：cron.d 会忽略含点号的文件名。
+
+推送统一走 deliver()，与各渠道 adapter 共用同一份实现，这里不另写发送逻辑。
 """
-import json
 import os
 import sys
 from datetime import datetime
 
 sys.path.insert(0, "/opt/personal-agent")
 
-import requests
-
 ENV_PATH = "/etc/personal-agent/env"
 JOBS_DIR = "/var/lib/personal-agent/jobs"
-FEISHU_BASE = "https://open.feishu.cn/open-apis"
-
-
-def send_feishu(chat_id, text):
-    """用 requests 直调飞书，不依赖 lark_oapi——主包不该反向依赖连接器包。"""
-    app_id = os.getenv("FEISHU_APP_ID", "").strip()
-    app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
-    if not (app_id and app_secret and chat_id):
-        print("缺少飞书凭据或 chat_id，无法推送")
-        return False
-    try:
-        r = requests.post(
-            f"{FEISHU_BASE}/auth/v3/tenant_access_token/internal",
-            json={"app_id": app_id, "app_secret": app_secret}, timeout=15,
-        )
-        token = (r.json() or {}).get("tenant_access_token", "")
-        if not token:
-            print(f"取 tenant_access_token 失败：HTTP {r.status_code} {r.text[:200]}")
-            return False
-        r = requests.post(
-            f"{FEISHU_BASE}/im/v1/messages",
-            params={"receive_id_type": "chat_id"},
-            headers={"Authorization": f"Bearer {token}"},
-            json={
-                "receive_id": chat_id,
-                "msg_type": "text",
-                "content": json.dumps({"text": text}, ensure_ascii=False),
-            },
-            timeout=15,
-        )
-        data = r.json() or {}
-        if data.get("code") != 0:
-            print(f"飞书发送失败：HTTP {r.status_code} {str(data)[:200]}")
-            return False
-        return True
-    except Exception as exc:
-        print(f"飞书推送异常：{exc}")
-        return False
 
 
 def main(argv):
@@ -82,6 +43,7 @@ def main(argv):
     from dotenv import load_dotenv
     load_dotenv(ENV_PATH)
     from config import load_config
+    from deliver import deliver
     from personal_agent import _load_home, build_system_prompt, chat
 
     cfg = load_config()
@@ -97,17 +59,17 @@ def main(argv):
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     home = _load_home() or {}
-    channel = (home.get("channel") or "").lower()
+    channel = home.get("channel") or ""
     chat_id = home.get("chat_id") or ""
-
-    if channel == "feishu" and chat_id:
-        ok = send_feishu(chat_id, out)
-        print(f"[{stamp}] {name}: 推送主渠道（{'成功' if ok else '失败'}）")
-        return 0 if ok else 1
-    if not home:
+    if not (channel and chat_id):
         print(f"[{stamp}] {name}: 未设置主渠道（发 /sethome），结果仅落日志\n{out}")
         return 1
-    print(f"[{stamp}] {name}: 渠道「{home.get('name') or channel}」暂不支持主动推送，结果如下\n{out}")
+
+    ok, detail = deliver(channel, chat_id, out)
+    if ok:
+        print(f"[{stamp}] {name}: 已推送{home.get('name') or channel}")
+        return 0
+    print(f"[{stamp}] {name}: 推送{home.get('name') or channel}失败：{detail}\n{out}")
     return 1
 
 

@@ -10,6 +10,8 @@
 - 出站 wss，无需公网入口、无需 nginx 反代、无需 Encrypt Key 解密。
 - 与钉钉渠道保持一致的部署形态。
 
+发送统一走 deliver()：飞书的「回复」和「主动推送」是同一条 API，没必要两份实现。
+
 凭据（.env）：
   FEISHU_APP_ID / FEISHU_APP_SECRET   飞书自建应用凭据（长连接模式）
   AI_BASE_URL / AI_MODEL / AI_API_KEY 聊天模型配置
@@ -26,16 +28,15 @@ import sys
 import threading
 
 import lark_oapi as lark
-from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
 from dotenv import load_dotenv
 
 from config import load_config
+from deliver import deliver
 from personal_agent import build_system_prompt, chat, match_command
 
 MAX_HISTORY_TURNS = 20
 CHANNEL = "飞书"
 
-api_client = None
 cfg = {}
 agent_name = ""
 histories = {}
@@ -56,24 +57,9 @@ def session_history(chat_id, sender):
 
 def send_text(chat_id, text):
     """用应用身份往会话发一条文本。失败只记日志，不抛。"""
-    try:
-        req = (
-            CreateMessageRequest.builder()
-            .receive_id_type("chat_id")
-            .request_body(
-                CreateMessageRequestBody.builder()
-                .receive_id(chat_id)
-                .msg_type("text")
-                .content(json.dumps({"text": text}, ensure_ascii=False))
-                .build()
-            )
-            .build()
-        )
-        resp = api_client.im.v1.message.create(req)
-        if not resp.success():
-            print(f"[飞书] 发送失败 code={resp.code} msg={resp.msg}", flush=True)
-    except Exception as exc:
-        print(f"[飞书] 发送异常: {exc}", flush=True)
+    ok, detail = deliver(CHANNEL, chat_id, text)
+    if not ok:
+        print(f"[飞书] 发送失败: {detail}", flush=True)
 
 
 def handle_message(data):
@@ -132,7 +118,7 @@ def on_message(data):
 
 
 def main():
-    global api_client, cfg, agent_name
+    global cfg, agent_name
     load_dotenv("/etc/personal-agent/env")
 
     app_id = os.getenv("FEISHU_APP_ID", "").strip()
@@ -143,8 +129,6 @@ def main():
 
     cfg = load_config()
     agent_name = os.getenv("AI_NAME", "").strip()
-
-    api_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
 
     event_handler = (
         lark.EventDispatcherHandler.builder("", "")
