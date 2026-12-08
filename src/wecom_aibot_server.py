@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """企业微信智能机器人 - 长连接（WebSocket）版入口。
 
+接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
+决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
+
 与 wecom_server.py（回调 URL 版）的区别：
 - 主动出站 wss://openws.work.weixin.qq.com，无需公网 IP、nginx、回调加解密。
 - 消息明文传输（通道自带加密），无 Token/EncodingAESKey。
 - 每个机器人同一时间只允许一条长连接；新连接会踢掉旧连接。
-
-分流逻辑与 personal_agent 完全一致，两条通道严格分离：
-  聊天：    用户输入 -> LLM -> 文本回复（无 tools，无执行能力）。
-  超级命令：/sys 开头 -> 入口硬编码匹配 -> 直接执行，不进 LLM。
 
 主动推送端点：
   企微 SDK 的 send_message 必须在已认证的连接上发帧，而机器人只允许一条长连接，
@@ -30,7 +29,8 @@ from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
 
 from config import load_config
-from personal_agent import build_system_prompt, chat, match_command
+from orchestrator import respond, texts
+from personal_agent import build_system_prompt
 
 # 每个会话保留的最大对话轮数（防上下文无限膨胀）
 MAX_HISTORY_TURNS = 20
@@ -138,18 +138,24 @@ def main():
         sender = (body.get("from", {}) or {}).get("userid", "")
         chat_id = sender or "default"
 
-        # 先硬编码匹配超级命令：命中绝不进 LLM。
-        out = match_command(content, {**ctx, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})
-        if out is None:
-            history = session_history(chat_id, sender)
-            history.append({"role": "user", "content": content})
-            out = await asyncio.to_thread(chat, history, cfg, False)
-            history.append({"role": "assistant", "content": out})
-            # 防膨胀：保留 system + 最近 N 轮
-            keep = 1 + MAX_HISTORY_TURNS * 2
-            if len(history) > keep:
-                del history[1:len(history) - MAX_HISTORY_TURNS * 2]
+        history = session_history(chat_id, sender)
+        # respond() 内部同步调模型，丢线程避免卡住事件循环
+        actions = await asyncio.to_thread(respond, content, {
+            **ctx, "channel": CHANNEL, "chat_id": chat_id,
+            "sender": sender, "allow_shell": True,
+        }, history)
 
+        # 防膨胀：保留 system + 最近 N 轮
+        keep = 1 + MAX_HISTORY_TURNS * 2
+        if len(history) > keep:
+            del history[1:len(history) - MAX_HISTORY_TURNS * 2]
+
+        out = texts(actions)
+        if sum(1 for a in actions if a.get("type") == "text") != len(actions):
+            print("[企业微信] 有未支持的动作，已跳过", flush=True)
+        if not out:
+            return
+        # 长连接上游按 req_id 流式回复，整段一次发完
         await ws_client.reply_stream(frame, generate_req_id("stream"), out, True)
 
     # 自己管事件循环：SDK 的 run() 不方便在同一条 loop 上再挂一个本地服务

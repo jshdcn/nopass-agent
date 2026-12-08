@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """钉钉智能机器人 - Stream 模式（长连接）入口。
 
-与 wecom_aibot_server.py 同构：出站长连接，无需公网 IP / nginx / 回调加解密。
-分流逻辑与 personal_agent 完全一致，两条通道严格分离：
+接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
+决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-  聊天：    用户输入 -> LLM -> 文本回复（无 tools，无执行能力）。可改不可用。
-  超级命令：/sys 开头 -> 入口硬编码匹配 -> 直接执行，不进 LLM。可用不可改。
+与 wecom_aibot_server.py 同构：出站长连接，无需公网 IP / nginx / 回调加解密。
 
 凭据（.env）：
   DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET   钉钉开放平台应用凭据
@@ -26,7 +25,8 @@ import dingtalk_stream
 from dingtalk_stream import AckMessage
 
 from config import load_config
-from personal_agent import build_system_prompt, chat, match_command
+from orchestrator import respond, texts
+from personal_agent import build_system_prompt
 
 # 每个会话保留的最大对话轮数（防上下文无限膨胀）
 MAX_HISTORY_TURNS = 20
@@ -66,21 +66,24 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         conv_id = incoming.conversation_id or incoming.sender_id or "default"
         sender = incoming.sender_nick or incoming.sender_id or ""
 
-        # 关键顺序：先硬编码匹配超级命令，命中绝不进 LLM。
-        out = match_command(text, {**self.ctx, "channel": CHANNEL, "chat_id": conv_id, "sender": sender, "allow_shell": True})
-        if out is None:
-            history = self.session_history(conv_id, sender)
-            history.append({"role": "user", "content": text})
-            # chat() 是同步阻塞（requests），放到线程池避免卡住事件循环
-            out = await asyncio.to_thread(chat, history, self.cfg, False)
-            history.append({"role": "assistant", "content": out})
-            # 防膨胀：保留 system + 最近 N 轮
-            keep = 1 + MAX_HISTORY_TURNS * 2
-            if len(history) > keep:
-                del history[1:len(history) - MAX_HISTORY_TURNS * 2]
+        history = self.session_history(conv_id, sender)
+        # respond() 内部同步调模型（requests），丢线程避免卡住事件循环
+        actions = await asyncio.to_thread(respond, text, {
+            **self.ctx, "channel": CHANNEL, "chat_id": conv_id,
+            "sender": sender, "allow_shell": True,
+        }, history)
 
-        # 走 session_webhook 直接回复，无需 access_token，最省事
-        self.reply_text(out, incoming)
+        # 防膨胀：保留 system + 最近 N 轮
+        keep = 1 + MAX_HISTORY_TURNS * 2
+        if len(history) > keep:
+            del history[1:len(history) - MAX_HISTORY_TURNS * 2]
+
+        out = texts(actions)
+        if sum(1 for a in actions if a.get("type") == "text") != len(actions):
+            print("[钉钉] 有未支持的动作，已跳过", flush=True)
+        if out:
+            # 走 session_webhook 直接回复，无需 access_token，最省事
+            self.reply_text(out, incoming)
         return AckMessage.STATUS_OK, "OK"
 
 
