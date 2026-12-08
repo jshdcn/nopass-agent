@@ -1,26 +1,72 @@
 #!/usr/bin/env python3
 """personal-agent 四包打包器：主体 1 + 连接器 3。
 
-只负责打包，不负责安装——产物交给部署脚本或 `dpkg -i` 手工装。
-（CI 里跑这个脚本，因此绝不能依赖 sudo 安装、也不能依赖目标机才有的依赖包。）
+只打包，不安装，全程不调用 pip / apt install：
+  - 三个上游 SDK 以其官方发布物（wheel）原样取用：按 sha256 校验后解包，
+    直接铺进对应连接器的 /usr/lib/python3/dist-packages，包体自带、部署机
+    不需要联网也不需要 pip。
+  - Depends 只写 Ubuntu 仓库里真实存在的 python3-* 包名，不再出现自造包名。
 
-布局：
-  /opt/personal-agent/            主体与连接器代码（root:root）
-  /usr/lib/systemd/system/        连接器的 unit
-  /etc/personal-agent/env         配置（不进 deb，部署时迁移）
-  /var/lib/personal-agent/        状态库与日志（不进 deb）
+上游 SDK 的版本、来源 URL 与 sha256 记在 personal-agent/third_party/README.md；
+换版本时同步改下面的 THIRD_PARTY 表，校验不通过会直接失败。
+
+环境变量：
+  PA_SRC     源码目录，默认 /opt/personal-agent；从仓库打包时指到 personal-agent/src
+  PA_OUT     产物目录，默认 /tmp
+  PA_WHEELS  上游 wheel 缓存目录，默认 <本脚本>/../third_party
+
+已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
+16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
+WebSocketClientProtocol 仍在、仅抛 DeprecationWarning；真实握手与重连未验证。
 """
+import glob
+import hashlib
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
 
-# 源码目录：部署态默认 /opt/personal-agent；从仓库打包时用环境变量覆盖，如
-#   PA_SRC=/path/to/personal-agent/src python3 build_debs.py
 SRC = os.environ.get("PA_SRC", "/opt/personal-agent")
 OPT = "/opt/personal-agent"
 SYS = "/usr/lib/systemd/system"
-# 产物目录：默认 /tmp，CI 里可指到 dist/
+DIST = "/usr/lib/python3/dist-packages"
 OUT = os.environ.get("PA_OUT", "/tmp")
+WHEELS = os.path.abspath(os.environ.get(
+    "PA_WHEELS",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "third_party"),
+))
+WORK = tempfile.mkdtemp(prefix="pa-build-")
+
+# 上游 SDK：官方发布物原样取用，只校验、不改代码
+THIRD_PARTY = {
+    "lark_oapi": {
+        "wheel": "lark_oapi-1.7.1-py3-none-any.whl",
+        "sha256": "16945576a8c783a10e50911c00e421c1212fde3a76b2c2a6a4879b8606c1af8f",
+        "url": ("https://files.pythonhosted.org/packages/a5/32/"
+                "3650ba9230ade1245fa8d6021c9fe8febd27c9b5fdec78ffa465dbbc962e/"
+                "lark_oapi-1.7.1-py3-none-any.whl"),
+        "upstream": "lark-oapi 1.7.1 (飞书官方 larksuite/oapi-sdk-python, MIT)",
+    },
+    "dingtalk_stream": {
+        "wheel": "dingtalk_stream-0.24.3-py3-none-any.whl",
+        "sha256": "2160403656985962878bf60cdf5adf41619f21067348e06f07a7c7eebf5943ad",
+        "url": ("https://files.pythonhosted.org/packages/4c/44/"
+                "102dede3f371277598df6aa9725b82e3add068c729333c7a5dbc12764579/"
+                "dingtalk_stream-0.24.3-py3-none-any.whl"),
+        "upstream": "dingtalk-stream 0.24.3 (钉钉官方 open-dingtalk/dingtalk-stream-sdk-python, MIT)",
+    },
+    "wecom_aibot": {
+        "wheel": "wecom_aibot_python_sdk-1.0.2-py3-none-any.whl",
+        "sha256": "03df207c72021157506647cd9f4ee51b865a7f37d3b5df7f7af1b1c7e677db84",
+        "url": ("https://files.pythonhosted.org/packages/ee/39/"
+                "f2fab475f15d5bf596c4fa998ddd321b1400bcc6ae2e73d3e935db939379/"
+                "wecom_aibot_python_sdk-1.0.2-py3-none-any.whl"),
+        "upstream": "wecom-aibot-python-sdk 1.0.2 (企业微信智能机器人长连接 SDK, MIT)",
+    },
+}
 
 UNIT_TEMPLATE = """[Unit]
 Description=Personal agent ({desc})
@@ -58,55 +104,179 @@ JOBS = [
         "name": "python3-personal-agent-connector-wecom",
         "ver": "0.1.0-1",
         "deps": ("python3-personal-agent (= 0.1.0-1), python3-aiohttp, "
-                 "python3-wecom-aibot, python3-cryptography, python3-dotenv"),
-        "desc": "WeCom AIBot long-connection adapter",
+                 "python3-websockets, python3-pyee, python3-cryptography, "
+                 "python3-certifi, python3-dotenv"),
+        "desc": "WeCom AIBot long-connection adapter (vendored aibot)",
         "files": ["wecom_aibot_server.py"],
         "units": {"personal-agent.service": UNIT_TEMPLATE.format(
             desc="WeCom aibot long connection", opt=OPT, script="wecom_aibot_server.py")},
+        "vendor": ["wecom_aibot"],
     },
     {
         "name": "python3-personal-agent-connector-dingtalk",
         "ver": "0.1.0-1",
         "deps": ("python3-personal-agent (= 0.1.0-1), python3-aiohttp, "
-                 "python3-dingtalk-stream, python3-requests, python3-dotenv"),
-        "desc": "DingTalk Stream adapter",
+                 "python3-websockets, python3-requests, python3-dotenv"),
+        "desc": "DingTalk Stream adapter (vendored dingtalk_stream)",
         "files": ["dingtalk_stream_server.py"],
         "units": {"personal-agent-dingtalk.service": UNIT_TEMPLATE.format(
             desc="DingTalk Stream bot", opt=OPT, script="dingtalk_stream_server.py")},
+        "vendor": ["dingtalk_stream"],
     },
     {
         "name": "python3-personal-agent-connector-feishu",
         "ver": "0.1.0-1",
-        "deps": "python3-personal-agent (= 0.1.0-1), python3-lark-oapi, python3-dotenv",
-        "desc": "Feishu websocket adapter",
+        "deps": ("python3-personal-agent (= 0.1.0-1), python3-httpx, "
+                 "python3-requests, python3-requests-toolbelt, "
+                 "python3-pycryptodome, python3-websockets, python3-dotenv"),
+        "desc": "Feishu websocket adapter (vendored lark_oapi)",
         "files": ["feishu_ws_server.py"],
         "units": {"personal-agent-feishu.service": UNIT_TEMPLATE.format(
             desc="Feishu long connection", opt=OPT, script="feishu_ws_server.py")},
+        "vendor": ["lark_oapi"],
+        # lark_oapi/core/utils/decryptor.py 硬写 from Crypto.Cipher import AES，
+        # 而 Debian/Ubuntu 的 python3-pycryptodome 只提供 Cryptodome 命名空间。
+        # 一个相对符号链接即可，不改上游一行代码。
+        "symlinks": {f"{DIST}/Crypto": "Cryptodome"},
     },
 ]
 
+_UNPACKED = {}
+
+
+def fetch_wheel(key):
+    """取上游 wheel：本地缓存优先，缺失则下载并校验 sha256。不调用 pip。"""
+    spec = THIRD_PARTY[key]
+    os.makedirs(WHEELS, exist_ok=True)
+    path = os.path.join(WHEELS, spec["wheel"])
+
+    def digest(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    if not os.path.exists(path):
+        print(f"fetch: {spec['wheel']}")
+        part = path + ".part"
+        urllib.request.urlretrieve(spec["url"], part)
+        got = digest(part)
+        if got != spec["sha256"]:
+            os.remove(part)
+            raise SystemExit(f"{spec['wheel']}: sha256 不符，期望 {spec['sha256']}，实际 {got}")
+        os.replace(part, path)
+
+    got = digest(path)
+    if got != spec["sha256"]:
+        raise SystemExit(f"{spec['wheel']}: 缓存文件 sha256 不符，实际 {got}；删掉重下")
+    return path
+
+
+def vendor_dir(key):
+    if key in _UNPACKED:
+        return _UNPACKED[key]
+    dest = os.path.join(WORK, "wheels", THIRD_PARTY[key]["wheel"][:-4])
+    with zipfile.ZipFile(fetch_wheel(key)) as zf:
+        zf.extractall(dest)
+    _UNPACKED[key] = dest
+    return dest
+
+
+def find_license(root):
+    for pattern in ("LICENSE*", "COPYING*", "*/LICENSE*", "*/*/LICENSE*"):
+        for hit in sorted(glob.glob(os.path.join(root, pattern))):
+            if os.path.isfile(hit):
+                return hit
+    return None
+
+
+def copyright_text(job):
+    lines = [
+        f"{job['name']} {job['ver']}",
+        "Maintained-by: personal-agent <root@localhost>",
+        "",
+        "本包内含以下上游开源组件，原样打包，未修改源码：",
+        "",
+    ]
+    for key in job.get("vendor", []):
+        spec = THIRD_PARTY[key]
+        lines += [
+            f"  {spec['upstream']}",
+            f"    wheel:   {spec['wheel']}",
+            f"    sha256:  {spec['sha256']}",
+            f"    source:  {spec['url']}",
+            "    license: MIT",
+            "",
+        ]
+    body = []
+    for key in job.get("vendor", []):
+        lic = find_license(vendor_dir(key))
+        if lic:
+            with open(lic, encoding="utf-8", errors="replace") as fh:
+                body.append(f"----- {os.path.basename(lic)} ({THIRD_PARTY[key]['wheel']}) -----")
+                body.append(fh.read().strip())
+                body.append("")
+    return "\n".join(lines) + "\n" + "\n".join(body)
+
 
 def build(job):
-    root = "/tmp/pkg"
-    subprocess.run(["sudo", "rm", "-rf", root], check=True)
-    os.makedirs(f"{root}/DEBIAN")
-    os.makedirs(f"{root}{OPT}")
+    root = os.path.join(WORK, "pkg-" + job["name"])
+    if os.path.isdir(root):
+        shutil.rmtree(root)
+    os.makedirs(os.path.join(root, "DEBIAN"))
+
     for f in job["files"]:
-        shutil.copy2(f"{SRC}/{f}", f"{root}{OPT}/{f}")
+        src = os.path.join(SRC, f)
+        if not os.path.exists(src):
+            raise SystemExit(f"缺少源文件：{src}")
+        dst = os.path.join(root + OPT, f)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+
     for dest, content in job.get("bins", {}).items():
         full = root + dest
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w") as fh:
             fh.write(content)
         os.chmod(full, 0o755)
-    for u_name, u_content in job["units"].items():
-        os.makedirs(f"{root}{SYS}", exist_ok=True)
-        with open(f"{root}{SYS}/{u_name}", "w") as fh:
+
+    for u_name, u_content in job.get("units", {}).items():
+        os.makedirs(root + SYS, exist_ok=True)
+        with open(os.path.join(root + SYS, u_name), "w") as fh:
             fh.write(u_content)
+
+    # 上游 SDK 载荷：整个 wheel 解包后铺进 dist-packages（含 .dist-info，保留版本元数据）
+    for key in job.get("vendor", []):
+        src_dir = vendor_dir(key)
+        dst_dir = os.path.join(root + DIST)
+        os.makedirs(dst_dir, exist_ok=True)
+        for entry in sorted(os.listdir(src_dir)):
+            if entry.endswith(".data"):
+                continue
+            s = os.path.join(src_dir, entry)
+            d = os.path.join(dst_dir, entry)
+            if os.path.isdir(s):
+                shutil.copytree(s, d, dirs_exist_ok=True)
+            else:
+                shutil.copy2(s, d)
+
+    for link, target in job.get("symlinks", {}).items():
+        full = root + link
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        os.symlink(target, full)
+
+    if job.get("vendor"):
+        doc = os.path.join(root, "usr/share/doc", job["name"])
+        os.makedirs(doc, exist_ok=True)
+        with open(os.path.join(doc, "copyright"), "w") as fh:
+            fh.write(copyright_text(job))
+
     for dirpath, dirs, _ in os.walk(root):
         for d in list(dirs):
             if d == "__pycache__":
                 shutil.rmtree(os.path.join(dirpath, d))
+
     ctrl = (
         f"Package: {job['name']}\n"
         f"Version: {job['ver']}\n"
@@ -115,16 +285,17 @@ def build(job):
         f"Depends: {job['deps']}\n"
         f"Description: {job['desc']}\n"
     )
-    with open(f"{root}/DEBIAN/control", "w") as fh:
+    with open(os.path.join(root, "DEBIAN/control"), "w") as fh:
         fh.write(ctrl)
-    subprocess.run(["sudo", "chown", "-R", "root:root", root], check=True)
+
+    os.makedirs(OUT, exist_ok=True)
     deb = os.path.join(OUT, f"{job['name']}_{job['ver']}_all.deb")
-    subprocess.run(["sudo", "dpkg-deb", "-b", root, deb], check=True, capture_output=True)
+    subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", root, deb], check=True)
     print(f"built: {deb} ({os.path.getsize(deb)} bytes)")
 
 
 if __name__ == "__main__":
-    build(JOBS[0])
-    for job in JOBS[1:]:
-        build(job)
+    for item in JOBS:
+        build(item)
     print("四包全部完成")
+    sys.exit(0)
