@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """personal-agent 四包打包器：主体 1 + 连接器 3。
 
+只负责打包，不负责安装——产物交给部署脚本或 `dpkg -i` 手工装。
+（CI 里跑这个脚本，因此绝不能依赖 sudo 安装、也不能依赖目标机才有的依赖包。）
+
 布局：
   /opt/personal-agent/            主体与连接器代码（root:root）
   /usr/lib/systemd/system/        连接器的 unit
@@ -16,6 +19,8 @@ import subprocess
 SRC = os.environ.get("PA_SRC", "/opt/personal-agent")
 OPT = "/opt/personal-agent"
 SYS = "/usr/lib/systemd/system"
+# 产物目录：默认 /tmp，CI 里可指到 dist/
+OUT = os.environ.get("PA_OUT", "/tmp")
 
 UNIT_TEMPLATE = """[Unit]
 Description=Personal agent ({desc})
@@ -113,14 +118,12 @@ def build(job):
     with open(f"{root}/DEBIAN/control", "w") as fh:
         fh.write(ctrl)
     subprocess.run(["sudo", "chown", "-R", "root:root", root], check=True)
-    deb = f"/tmp/{job['name']}_{job['ver']}_all.deb"
+    deb = os.path.join(OUT, f"{job['name']}_{job['ver']}_all.deb")
     subprocess.run(["sudo", "dpkg-deb", "-b", root, deb], check=True, capture_output=True)
-    subprocess.run(["sudo", "dpkg", "-i", deb], check=True, capture_output=True)
-    print(f"installed: {job['name']} {job['ver']}")
+    print(f"built: {deb} ({os.path.getsize(deb)} bytes)")
 
 
 if __name__ == "__main__":
-    # 主体先装，连接器依赖它
     build(JOBS[0])
     for job in JOBS[1:]:
         build(job)
