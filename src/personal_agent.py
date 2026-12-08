@@ -21,6 +21,7 @@
   python3 personal_agent.py --mock
   printf '你好\n/sys df -h\n' | python3 personal_agent.py --mock
 """
+import glob
 import json
 import os
 import re
@@ -150,6 +151,7 @@ def match_super_command(text, ctx):
 
 HOME_FILE = "/var/lib/personal-agent/home.json"
 UPDATE_DIR = "/var/lib/personal-agent/repo"
+DEB_OUT = "/var/lib/personal-agent/debs"
 DEB_PKGS = (
     "python3-personal-agent",
     "python3-personal-agent-connector-wecom",
@@ -229,6 +231,12 @@ def _run_cmd(cmd, timeout=300):
     )
 
 
+def _missing_debs():
+    """打包后核对四包是否齐全，返回缺失的包名列表。"""
+    found = [os.path.basename(p) for p in glob.glob(os.path.join(DEB_OUT, "*.deb"))]
+    return [n for n in DEB_PKGS if not any(f.startswith(n + "_") for f in found)]
+
+
 def cmd_update():
     """从 GitHub 拉最新代码 -> 重打 deb -> 安装 -> 延迟重启（让回复先送达）。"""
     out = []
@@ -240,27 +248,48 @@ def cmd_update():
                 "GITHUB_TOKEN=<GitHub PAT，需可读 jshdcn/RiskAgent>\n"
                 "之后重新发 /update 即可自动 clone → 打包 → 安装。"
             )
-        r = _run(f"git clone --depth 1 --single-branch "
-                 f"https://x-access-token:{token}@github.com/jshdcn/RiskAgent.git {UPDATE_DIR}")
+        r = _run_cmd(f"git clone --depth 1 --single-branch "
+                     f"https://x-access-token:{token}@github.com/jshdcn/RiskAgent.git {UPDATE_DIR}",
+                     timeout=600)
         if r.returncode != 0:
             return "clone 失败：\n" + (r.stderr or r.stdout)[-800:]
         out.append("已 clone 最新仓库")
     else:
-        r = _run(f"git -C {UPDATE_DIR} pull --ff-only")
+        r = _run_cmd(f"git -C {UPDATE_DIR} pull --ff-only")
         if r.returncode != 0:
             return "pull 失败：\n" + (r.stderr or r.stdout)[-800:]
         out.append("git pull: " + (r.stdout.strip() or "已是最新"))
 
-    r = _run(f"PA_SRC={UPDATE_DIR}/personal-agent/src "
-             f"/usr/bin/python3 {UPDATE_DIR}/personal-agent/packaging/build_debs.py")
-    if "installed" not in r.stdout:
+    # 只打包、不安装，用退出码判定，不再 grep 人类可读输出。
+    os.makedirs(DEB_OUT, exist_ok=True)
+    r = _run_cmd(
+        f"PA_SRC={UPDATE_DIR}/personal-agent/src PA_OUT={DEB_OUT} "
+        f"/usr/bin/python3 {UPDATE_DIR}/personal-agent/packaging/build_debs.py",
+        timeout=900,
+    )
+    if r.returncode != 0:
         return "打包失败：\n" + (r.stderr or r.stdout)[-800:]
-    out.append("四包已重打包并安装")
+    missing = _missing_debs()
+    if missing:
+        return "打包不完整，缺少：" + "、".join(missing) + "\n" + (r.stdout or "")[-400:]
+    debs = sorted(glob.glob(os.path.join(DEB_OUT, "*.deb")))
+    out.append(f"已生成 {len(debs)} 个包")
+
+    # 版本号写死 0.1.0-1：同名同版本 apt 会判为「已是最新」直接跳过，
+    # 必须 --reinstall，否则 /update 报成功但机器上什么都没换。
+    r = _run_cmd(
+        "sudo apt-get install -y --reinstall --no-install-recommends "
+        + " ".join(debs),
+        timeout=600,
+    )
+    if r.returncode != 0:
+        return "安装失败：\n" + (r.stderr or r.stdout)[-800:]
+    out.append(f"已安装 {len(debs)} 个包")
 
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。
-    _run("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-         "personal-agent personal-agent-dingtalk personal-agent-feishu) >/dev/null 2>&1 &")
+    _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
+             "personal-agent personal-agent-dingtalk personal-agent-feishu) >/dev/null 2>&1 &")
     out.append("服务将在 5 秒后重启（本条消息先送达）")
     return "\n".join(out)
 
