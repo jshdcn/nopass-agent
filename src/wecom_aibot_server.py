@@ -134,11 +134,9 @@ def main():
         content = content.strip()
         if not content:
             return
-        chat_id = ((body.get("chatinfo", {}) or {}).get("chat_id")
-                   or body.get("chatid")
-                   or (body.get("from", {}) or {}).get("userid")
-                   or "default")
+        # 只做单聊：会话 ID 就是对方 userid，与 deliver 的推送口径一致
         sender = (body.get("from", {}) or {}).get("userid", "")
+        chat_id = sender or "default"
 
         # 先硬编码匹配超级命令：命中绝不进 LLM。
         out = match_command(content, {**ctx, "channel": CHANNEL, "chat_id": chat_id, "sender": sender, "allow_shell": True})

@@ -4,9 +4,12 @@
 调用方是 pa-run（cron 触发的定时任务）和各渠道 adapter。入参只有
 「渠道 + 会话 ID + 文本」，与触发机制无关。
 
+只发单聊：personal-agent 是私人助理，不进群。因此各渠道的会话 ID 一律按
+「单聊对端」解释——飞书 chat_id、钉钉 userid、企微 userid。
+
 三家能不能由任意进程直接发，取决于平台本身：
   飞书  im/v1/messages 只要应用身份 + chat_id，任何进程都能发
-  钉钉  /v1.0/robot/{groupMessages,oToMessages} 只要 access token，任何进程都能发
+  钉钉  /v1.0/robot/oToMessages/batchSend 只要 access token，任何进程都能发
   企微  SDK 的 send_message 必须在已认证的 WebSocket 连接上发帧，且一个机器人
         同时只允许一条连接。所以只能由 adapter 进程代发，本模块通过
         /var/lib/personal-agent/wecom.sock 把请求递进去。
@@ -121,51 +124,34 @@ def _dingtalk_token():
 
 
 def _send_dingtalk(chat_id, text):
+    """只发单聊：personal-agent 是私人助理，不进群。
+
+    钉钉单聊推送接口按 userid 投递，接口本身最多支持 20 个 userid 批量，
+    这里只发一个。
+    """
+    if (chat_id or "").startswith("cid"):
+        return False, f"这是群会话 ID（{chat_id}）；本助理只支持单聊，需要 userid"
     token = _cached("dingtalk", _dingtalk_token)
     robot_code = _env("DINGTALK_ROBOT_CODE") or _env("DINGTALK_CLIENT_ID")
     if not robot_code:
         return False, "缺少 DINGTALK_ROBOT_CODE / DINGTALK_CLIENT_ID"
-    headers = {
-        "x-acs-dingtalk-access-token": token,
-        "Content-Type": "application/json",
-    }
-    msg_param = json.dumps({"content": text}, ensure_ascii=False)
-
-    # 群会话 ID 形如 cidXXXX==，走群消息；否则按单聊 userid 处理。
-    # 先按群发试一次，失败再退到单聊，避免 /sethome 存的 ID 类型判断错。
-    if chat_id.startswith("cid"):
-        r = requests.post(
-            f"{DINGTALK_BASE}/v1.0/robot/groupMessages/send",
-            headers=headers,
-            json={
-                "robotCode": robot_code,
-                "openConversationId": chat_id,
-                "msgKey": "sampleText",
-                "msgParam": msg_param,
-            },
-            timeout=15,
-        )
-        if r.status_code == 200:
-            return True, ""
-        first = f"群消息 HTTP {r.status_code} {r.text[:160]}"
-    else:
-        first = ""
-
     r = requests.post(
         f"{DINGTALK_BASE}/v1.0/robot/oToMessages/batchSend",
-        headers=headers,
+        headers={
+            "x-acs-dingtalk-access-token": token,
+            "Content-Type": "application/json",
+        },
         json={
             "robotCode": robot_code,
             "userIds": [chat_id],
             "msgKey": "sampleText",
-            "msgParam": msg_param,
+            "msgParam": json.dumps({"content": text}, ensure_ascii=False),
         },
         timeout=15,
     )
     if r.status_code == 200:
         return True, ""
-    detail = f"单聊 HTTP {r.status_code} {r.text[:160]}"
-    return False, (first + " / " + detail) if first else detail
+    return False, f"钉钉 HTTP {r.status_code} {r.text[:200]}"
 
 
 # ---------------- 企业微信 ----------------
