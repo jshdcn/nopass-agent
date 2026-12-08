@@ -10,6 +10,12 @@
   聊天：    用户输入 -> LLM -> 文本回复（无 tools，无执行能力）。
   超级命令：/sys 开头 -> 入口硬编码匹配 -> 直接执行，不进 LLM。
 
+主动推送端点：
+  企微 SDK 的 send_message 必须在已认证的连接上发帧，而机器人只允许一条长连接，
+  cron 起的进程既拿不到这条连接、也不能自己再连一条（会把这台服务的连接踢掉）。
+  所以本进程在 /var/lib/personal-agent/wecom.sock 上开一个极小的本地端点，
+  由 deliver() 把「会话 ID + 文本」递进来，这里转成长连接上的帧发出去。
+
 凭据（.env）：
   WECHAT_BOT_ID / WECHAT_BOT_SECRET   长连接专用（Secret 与回调版 Token/AESKey 不同）
   AI_BASE_URL / AI_MODEL / AI_API_KEY 聊天模型配置
@@ -17,6 +23,7 @@
 用法：python3 wecom_aibot_server.py
 """
 import asyncio
+import json
 import os
 
 from dotenv import load_dotenv
@@ -31,6 +38,45 @@ MAX_HISTORY_TURNS = 20
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
 
+# 给 deliver() 用的本地推送端点
+PUSH_SOCK = "/var/lib/personal-agent/wecom.sock"
+
+
+async def _handle_push(reader, writer, client):
+    """一次请求：一行 JSON 进，一行 JSON 出。"""
+    try:
+        line = await asyncio.wait_for(reader.readline(), timeout=15)
+        data = json.loads(line.decode() or "{}")
+        chatid = data.get("chatid", "")
+        text = data.get("text", "")
+        if not (chatid and text):
+            raise ValueError("缺少 chatid 或 text")
+        await client.send_message(
+            chatid, {"msgtype": "markdown", "markdown": {"content": text}}
+        )
+        reply = {"ok": True}
+    except Exception as exc:
+        reply = {"ok": False, "error": str(exc)}
+    try:
+        writer.write(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
+        await writer.drain()
+    finally:
+        writer.close()
+
+
+async def start_push_server(client):
+    os.makedirs(os.path.dirname(PUSH_SOCK), exist_ok=True)
+    try:
+        os.unlink(PUSH_SOCK)
+    except FileNotFoundError:
+        pass
+    server = await asyncio.start_unix_server(
+        lambda r, w: _handle_push(r, w, client), path=PUSH_SOCK
+    )
+    os.chmod(PUSH_SOCK, 0o600)
+    print(f"主动推送端点就绪：{PUSH_SOCK}", flush=True)
+    return server
+
 
 def main():
     load_dotenv("/etc/personal-agent/env")
@@ -38,7 +84,7 @@ def main():
     secret = os.getenv("WECHAT_BOT_SECRET", "")
     if not (bot_id and secret):
         print("缺少 WECHAT_BOT_ID / WECHAT_BOT_SECRET，无法建立长连接。")
-        return
+        return 1
 
     cfg = load_config()
     ctx = {"cfg": cfg, "mock": False}
@@ -108,8 +154,23 @@ def main():
 
         await ws_client.reply_stream(frame, generate_req_id("stream"), out, True)
 
-    ws_client.run()
+    # 自己管事件循环：SDK 的 run() 不方便在同一条 loop 上再挂一个本地服务
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(ws_client.connect())
+        loop.run_until_complete(start_push_server(ws_client))
+        loop.run_forever()
+    except KeyboardInterrupt:
+        ws_client.disconnect()
+    finally:
+        try:
+            os.unlink(PUSH_SOCK)
+        except OSError:
+            pass
+        loop.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
