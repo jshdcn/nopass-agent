@@ -30,7 +30,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: 离线回归（不碰任何真实渠道）
-        run: python3 tests/test_orchestrator.py
+        run: |
+          python3 tests/test_orchestrator.py
+          python3 tests/test_feishu_card.py
 
       - name: 打包 deb（只打包，不安装，不调用 pip）
         run: |

@@ -23,12 +23,20 @@ import sys
 import threading
 
 import lark_oapi as lark
-from lark_oapi.api.im.v1 import GetMessageRequest
+from lark_oapi.api.im.v1 import (
+    CreateMessageRequest,
+    CreateMessageRequestBody,
+    GetMessageRequest,
+)
+from lark_oapi.event.callback.model.p2_card_action_trigger import (
+    P2CardActionTriggerResponse,
+)
 from dotenv import load_dotenv
 
 from config import load_config
 from deliver import deliver
-from orchestrator import respond
+from feishu_card import build_confirm_card, parse_card_action
+from orchestrator import on_choice, respond
 
 CHANNEL = "飞书"
 
@@ -44,13 +52,44 @@ def send_text(chat_id, text):
         print(f"[飞书] 发送失败: {detail}", flush=True)
 
 
-def run_actions(chat_id, actions):
-    """执行编排层的动作。目前只有 text；menu 由这个渠道渲染，尚未实现。"""
+def _send_card(chat_id, card_json):
+    """用应用身份发一条交互卡片。与 deliver 同进程、共用凭据，失败只记日志。"""
+    if _lark_client is None:
+        print("[飞书] 发卡片失败：客户端未初始化", flush=True)
+        return
+    try:
+        body = (
+            CreateMessageRequestBody.builder()
+            .receive_id(chat_id)
+            .msg_type("interactive")
+            .content(card_json)
+            .build()
+        )
+        req = (
+            CreateMessageRequest.builder()
+            .receive_id_type("chat_id")
+            .request_body(body)
+            .build()
+        )
+        resp = _lark_client.im.v1.message.create(req)
+        if not resp.success():
+            print(
+                f"[飞书] 发卡片失败: code={resp.code} msg={resp.msg}", flush=True
+            )
+    except Exception as exc:
+        print(f"[飞书] 发卡片异常: {exc}", flush=True)
+
+
+def run_actions(chat_id, actions, sender=""):
+    """执行编排层的动作：text 直发；confirm 渲染成交互卡片；menu 尚未实现。"""
     for action in actions:
-        if action.get("type") == "text":
+        kind = action.get("type")
+        if kind == "text":
             send_text(chat_id, action["text"])
+        elif kind == "confirm":
+            _send_card(chat_id, build_confirm_card(action))
         else:
-            print(f"[飞书] 暂不支持的动作：{action.get('type')}", flush=True)
+            print(f"[飞书] 暂不支持的动作：{kind}", flush=True)
 
 
 def _text_from_content(msg_type, content_raw):
@@ -152,10 +191,10 @@ def handle_message(data):
             "event_id": getattr(message, "message_id", "") or "",
             # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
             "notify": lambda line: send_text(chat_id, line),
-            # 本渠道尚未实现确认件渲染，明确自报不支持，编排层因此不会发来 confirm
-            "confirm_supported": False,
+            # 本渠道已实现确认卡片渲染与回传，自报支持
+            "confirm_supported": True,
         })
-        run_actions(chat_id, actions)
+        run_actions(chat_id, actions, sender)
     except Exception as exc:
         print(f"[飞书] 处理异常: {exc}", flush=True)
 
@@ -163,6 +202,44 @@ def handle_message(data):
 def on_message(data):
     """事件回调：必须立刻返回，重活丢线程，否则阻塞 ws 心跳。"""
     threading.Thread(target=handle_message, args=(data,), daemon=True).start()
+
+
+def _card_ctx(data):
+    """从卡片回传里还原会话上下文，供编排层校验（会话与点的人都要对上）。"""
+    event = getattr(data, "event", None)
+    context = getattr(event, "context", None)
+    operator = getattr(event, "operator", None)
+    chat_id = (getattr(context, "open_chat_id", "") or "") if context is not None else ""
+    sender = (getattr(operator, "open_id", "") or "") if operator is not None else ""
+    return {
+        "cfg": cfg, "mock": False, "channel": CHANNEL,
+        "chat_id": chat_id, "sender": sender, "allow_shell": True,
+        "notify": lambda line: send_text(chat_id, line),
+        "confirm_supported": True,
+    }
+
+
+def _handle_card_action(data):
+    """按钮回传的执行体：解析 pid -> on_choice 按需执行 -> 结果发文本。（独立线程）"""
+    try:
+        pid, accept = parse_card_action(data)
+        if not pid:
+            return
+        ctx = _card_ctx(data)
+        actions = on_choice(ctx, pid, accept)
+        chat_id = ctx.get("chat_id", "")
+        if chat_id:
+            run_actions(chat_id, actions, ctx.get("sender", ""))
+    except Exception as exc:
+        print(f"[飞书] 卡片回传处理异常: {exc}", flush=True)
+
+
+def on_card_action(data):
+    """card.action.trigger 回调：立刻回 toast，重活丢线程。"""
+    threading.Thread(target=_handle_card_action, args=(data,), daemon=True).start()
+    return P2CardActionTriggerResponse(
+        {"toast": {"type": "info", "content": "已收到"}}
+    )
 
 
 def main():
@@ -182,6 +259,7 @@ def main():
     event_handler = (
         lark.EventDispatcherHandler.builder("", "")
         .register_p2_im_message_receive_v1(on_message)
+        .register_p2_card_action_trigger(on_card_action)
         .build()
     )
 
