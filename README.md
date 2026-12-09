@@ -128,6 +128,7 @@ python3-cryptography、python3-websockets、python3-httpx、python3-protobuf、
 python3-pycryptodome、python3-requests-toolbelt、python3-attr、python3-yarl、
 python3-multidict、python3-charset-normalizer、python3-cffi、python3-pycparser
 
-自打包（PyPI → deb）：dingtalk-stream、lark-oapi、wecom-aibot、pyee、
-pycryptodome-crypto-compat（Debian 的 pycryptodome 用 `Cryptodome` 命名空间，
-此包提供 `Crypto` 符号链接别名）。
+自打包（PyPI wheel 原样解包、按 sha256 校验）：dingtalk-stream、lark-oapi、wecom-aibot。
+pyee 走 apt（`python3-pyee`）。飞书 SDK 硬写 `from Crypto.Cipher import AES`，而 Debian 的
+pycryptodome 只提供 `Cryptodome` 命名空间，故在飞书连接器 deb 里放一条
+`dist-packages/Crypto -> Cryptodome` 的符号链接，不另打兼容包。
