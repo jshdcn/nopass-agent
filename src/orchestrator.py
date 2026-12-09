@@ -227,7 +227,14 @@ def respond(content, ctx):
     if not proposed:
         return [text(out)]
     if not _confirm_enabled(ctx):
-        return []       # 渲染不了确认件，也不能把命令当文本发出去
+        # 渠道渲染不了确认件（企微/飞书的按钮卡片尚未实现）。原来这里直接
+        # return []，效果是模型一旦整条回复成一条 /sys 建议，用户就什么都收
+        # 不到，看着像服务挂了。改为原样回显并标注未执行：不执行，也不吞消息。
+        return [text(
+            "这条回复是一条命令建议，当前渠道没有确认按钮可点，所以没有执行：\n"
+            f"```\n{proposed}\n```\n"
+            "要跑的话，把它原样发给我。"
+        )]
     return [confirm(_pend(proposed, ctx), proposed)]
 
 
