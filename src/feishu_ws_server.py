@@ -24,27 +24,11 @@ from dotenv import load_dotenv
 from config import load_config
 from deliver import deliver
 from orchestrator import respond
-from personal_agent import build_system_prompt
 
-MAX_HISTORY_TURNS = 20
 CHANNEL = "飞书"
 
 cfg = {}
 agent_name = ""
-histories = {}
-hist_lock = threading.Lock()
-
-
-def session_history(chat_id, sender):
-    with hist_lock:
-        if chat_id not in histories:
-            histories[chat_id] = [{
-                "role": "system",
-                "content": build_system_prompt(
-                    agent_name=agent_name, channel=CHANNEL, sender=sender
-                ),
-            }]
-        return histories[chat_id]
 
 
 def send_text(chat_id, text):
@@ -98,17 +82,16 @@ def handle_message(data):
         if sender_id is not None:
             sender = getattr(sender_id, "open_id", "") or ""
 
-        history = session_history(chat_id, sender)
         actions = respond(text, {
             "cfg": cfg, "mock": False, "channel": CHANNEL,
             "chat_id": chat_id, "sender": sender, "allow_shell": True,
-        }, history)
+            "event_id": getattr(message, "message_id", "") or "",
+            # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
+            "notify": lambda line: send_text(chat_id, line),
+            # 本渠道尚未实现确认件渲染，明确自报不支持，编排层因此不会发来 confirm
+            "confirm_supported": False,
+        })
         run_actions(chat_id, actions)
-
-        # 防膨胀：保留 system + 最近 N 轮
-        keep = 1 + MAX_HISTORY_TURNS * 2
-        if len(history) > keep:
-            del history[1:len(history) - MAX_HISTORY_TURNS * 2]
     except Exception as exc:
         print(f"[飞书] 处理异常: {exc}", flush=True)
 

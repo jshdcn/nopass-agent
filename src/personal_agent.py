@@ -45,7 +45,7 @@ CHAT_SYSTEM_PROMPT = (
     "cron 表达式标准 5 段；不编造命令；结果推送到用户发送命令的那个会话。"
 )
 
-SYS_TIMEOUT = 60
+SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
 SYS_CWD = "/opt/personal-agent"
 
@@ -225,9 +225,11 @@ def main():
     mock = "--mock" in sys.argv
     cfg = load_config()
     # 本机交互模式：终端里的人就是服务器本人，/sys 免白名单
-    ctx = {"cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True}
-
-    history = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
+    ctx = {
+        "cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True,
+        # 长命令进度直接印在终端，与 IM 渠道走同一个上报口径
+        "notify": lambda line: print("bot> " + line, flush=True),
+    }
 
     print("个人 Agent 已启动。/sys <shell 命令> 走带外通道；输入 quit 退出。")
     if mock:
@@ -246,7 +248,7 @@ def main():
             print("已退出。")
             break
 
-        print("bot> " + texts(respond(text, ctx, history)))
+        print("bot> " + texts(respond(text, ctx)))
 
 
 if __name__ == "__main__":

@@ -30,10 +30,6 @@ from aibot import WSClient, WSClientOptions, generate_req_id
 
 from config import load_config
 from orchestrator import respond, texts
-from personal_agent import build_system_prompt
-
-# 每个会话保留的最大对话轮数（防上下文无限膨胀）
-MAX_HISTORY_TURNS = 20
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
@@ -100,17 +96,6 @@ def main():
         )
     )
 
-    # 每个会话独立的对话历史（chat_id -> messages）
-    histories = {}
-
-    def session_history(chat_id, sender):
-        if chat_id not in histories:
-            histories[chat_id] = [{
-                "role": "system",
-                "content": build_system_prompt(agent_name=agent_name, channel=CHANNEL),
-            }]
-        return histories[chat_id]
-
     @ws_client.on("authenticated")
     def on_authenticated():
         print("已连接企业微信（长连接认证成功）。")
@@ -138,17 +123,26 @@ def main():
         sender = (body.get("from", {}) or {}).get("userid", "")
         chat_id = sender or "default"
 
-        history = session_history(chat_id, sender)
+        # 进度回报：编排层的心跳跑在别的线程，必须回到本事件循环再发帧
+        loop_now = asyncio.get_running_loop()
+
+        def notify(line):
+            asyncio.run_coroutine_threadsafe(
+                ws_client.send_message(
+                    chat_id, {"msgtype": "markdown", "markdown": {"content": line}}
+                ),
+                loop_now,
+            )
+
         # respond() 内部同步调模型，丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, content, {
             **ctx, "channel": CHANNEL, "chat_id": chat_id,
             "sender": sender, "allow_shell": True,
-        }, history)
-
-        # 防膨胀：保留 system + 最近 N 轮
-        keep = 1 + MAX_HISTORY_TURNS * 2
-        if len(history) > keep:
-            del history[1:len(history) - MAX_HISTORY_TURNS * 2]
+            "event_id": str(body.get("msgid") or ""),
+            "notify": notify,
+            # 本渠道尚未实现确认件渲染，自报不支持，编排层因此不会发来 confirm
+            "confirm_supported": False,
+        })
 
         out = texts(actions)
         if sum(1 for a in actions if a.get("type") == "text") != len(actions):

@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
 """编排层：决定说什么。
 
-只产出渠道中立的动作，不认识任何渠道的报文结构。
-接入层负责把动作变成按钮/文字/卡片，并执行发送。
+三种模式各归一处：
+  被动回复  respond(content, ctx)             命令优先，其次扩展，最后模型
+  按钮确认  on_choice(ctx, id, accept=True)   只认本层登记过的待确认命令
+  主动推送  push(prompt, cfg, agent_name="")  单轮，不碰会话历史
 
-动作：
+动作渠道中立，本层不认识任何渠道报文：
   {"type": "text", "text": "..."}
   {"type": "menu", "options": [{"id": "...", "label": "..."}]}
+  {"type": "confirm", "id": "...", "text": "...", "yes": "接受", "no": "拒绝"}
+接入层负责渲染，并把点击归一化成 {"type": "choice", "id": "..."} 送回来。
 
-菜单只带 id 与文案；按钮长什么样、点了之后回传什么，都是接入层的事。
-接入层把点击归一化成 {"type": "choice", "id": "..."} 再送回来。
+两个挂载点，都不挂时本体照常独立运行：
+  存储  PA_STORE=<模块名>     模块需提供 open_store()，返回对象含 append/history/seen
+                              未配置或加载失败则用进程内存（默认）
+  扩展  PA_EXTENSION=<模块名> 模块需提供 handle(content, ctx) -> 动作列表或 None，
+                              以及可选 context(key, ctx) -> 追加进 system prompt 的文本
 
-命令路由也在这里：/sys、/sethome、/status、/update 全部不进模型。
-执行原语（调模型 chat、跑 shell、读写 home）在 personal_agent 里，本层只管决策。
+确认按钮 PA_CONFIRM_CHANNELS=feishu,wecom,dingtalk，默认全关。配置开关与接入层
+自报的能力必须同时成立；渲染不了就不发，绝不降级成文本，否则文本就成了关键字。
+
+执行原语（调模型、跑 shell、读写 home）在 personal_agent 里，本层只管决策。
 """
 import glob
 import json
 import os
 import subprocess
+import threading
 import time
+import uuid
 
 from personal_agent import (
     CHANNEL_KEYS,
@@ -31,6 +42,9 @@ from personal_agent import (
 )
 
 COMMAND_PREFIX = "/sys"
+HEARTBEAT_SEC = 20      # 长命令进度回报间隔
+PENDING_TTL = 600       # 待确认命令的有效期
+PENDING_LIMIT = 64      # 未点掉的条数上限
 
 UPDATE_DIR = "/var/lib/personal-agent/repo"
 DEB_OUT = "/var/lib/personal-agent/debs"
@@ -54,34 +68,167 @@ def menu(options):
     return {"type": "menu", "options": list(options)}
 
 
+def confirm(pid, cmd):
+    """待确认命令：id 只是取件凭据，命令正文留在本层，不由渠道回传。"""
+    return {"type": "confirm", "id": pid, "text": cmd, "yes": "接受", "no": "拒绝"}
+
+
 def texts(actions):
     """接入层的便利函数：把一批 text 动作合成一条消息。"""
     return "\n".join(a["text"] for a in actions if a.get("type") == "text")
 
 
+# ---------------------------------------------------------------- 存储
+
+
+class MemoryStore:
+    """默认后端：进程内存，随进程结束消失。
+
+    history() 返回副本而不是内部列表——SQLite 一类外部后端做不到「改返回值就等于
+    改存储」，两个实现的行为必须一致，否则换个后端就换了语义。
+    """
+
+    name = "memory"
+
+    def __init__(self, max_turns=20, seen_ttl=600):
+        self._dialogue = {}
+        self._seen = {}
+        self._max_turns = max_turns
+        self._seen_ttl = seen_ttl
+
+    def append(self, key, role, content):
+        turns = self._dialogue.setdefault(key, [])
+        turns.append({"role": role, "content": content})
+        if len(turns) > self._max_turns * 2:
+            del turns[:len(turns) - self._max_turns * 2]
+
+    def history(self, key):
+        return [dict(m) for m in self._dialogue.get(key, [])]
+
+    def seen(self, token):
+        """首次见到返回 False，重复投递返回 True。"""
+        now = time.time()
+        if len(self._seen) > 1024:
+            self._seen = {k: v for k, v in self._seen.items() if now - v < self._seen_ttl}
+        if token in self._seen and now - self._seen[token] < self._seen_ttl:
+            return True
+        self._seen[token] = now
+        return False
+
+
+_STORE = None
+
+
+def store():
+    """惰性打开：adapter 是先 import 后 load_dotenv，配置要等真正用到时再读。"""
+    global _STORE
+    if _STORE is None:
+        _STORE = _open_store()
+    return _STORE
+
+
+def _open_store():
+    name = (os.getenv("PA_STORE") or "").strip()
+    if not name:
+        return MemoryStore()
+    try:
+        module = __import__(name, fromlist=["open_store"])
+        impl = module.open_store()
+        for method in ("append", "history", "seen"):
+            if not callable(getattr(impl, method, None)):
+                raise TypeError(f"缺少方法 {method}()")
+        print(f"[编排层] 已挂载存储：{name}", flush=True)
+        return impl
+    except Exception as exc:
+        print(f"[编排层] 存储 {name} 不可用，回退内存：{exc}", flush=True)
+        return MemoryStore()
+
+
+# ---------------------------------------------------------------- 扩展
+
+
+_EXT = False    # False = 尚未尝试加载；None = 没有扩展
+
+
+def extension():
+    global _EXT
+    if _EXT is False:
+        _EXT = None
+        name = (os.getenv("PA_EXTENSION") or "").strip()
+        if name:
+            try:
+                _EXT = __import__(name, fromlist=["handle"])
+                print(f"[编排层] 已挂载扩展：{name}", flush=True)
+            except Exception as exc:
+                print(f"[编排层] 扩展 {name} 不可用，按无扩展运行：{exc}", flush=True)
+    return _EXT
+
+
 # ---------------------------------------------------------------- 入口
 
 
-def respond(content, ctx, history=None):
-    """被动回复：命令优先，其次聊天。返回动作列表。
+def _session_key(ctx):
+    return f"{ctx.get('channel') or 'local'}:{ctx.get('chat_id') or 'local'}"
 
-    history 由接入层持有（会话存储是它的事），这里只往里追加。
-    命令命中时不动 history——那不是对话。
-    """
+
+def _system_prompt(key, ctx):
+    prompt = build_system_prompt(
+        agent_name=(os.getenv("AI_NAME") or "").strip() or None,
+        channel=ctx.get("channel"),
+        sender=ctx.get("sender"),
+    )
+    ext = extension()
+    hook = getattr(ext, "context", None) if ext is not None else None
+    if callable(hook):
+        try:
+            extra = hook(key, ctx)
+        except Exception as exc:
+            print(f"[编排层] 扩展 context() 异常：{exc}", flush=True)
+            extra = ""
+        if extra:
+            prompt = prompt + "\n\n" + str(extra)
+    return prompt
+
+
+def respond(content, ctx):
+    """被动回复。返回动作列表；空列表表示本层决定什么都不发。"""
+    content = (content or "").strip()
+    if not content:
+        return []
+    key = _session_key(ctx)
+
+    event_id = ctx.get("event_id")
+    if event_id and store().seen(f"{key}:{event_id}"):
+        return []
+
     command_out = match_command(content, ctx)
     if command_out is not None:
         return [text(command_out)]
 
-    messages = history if history is not None else []
-    if not messages:
-        messages.append({
-            "role": "system",
-            "content": build_system_prompt(channel=ctx.get("channel")),
-        })
+    ext = extension()
+    handler = getattr(ext, "handle", None) if ext is not None else None
+    if callable(handler):
+        try:
+            acted = handler(content, ctx)
+        except Exception as exc:
+            print(f"[编排层] 扩展 handle() 异常：{exc}", flush=True)
+            acted = None
+        if acted:
+            return list(acted)
+
+    messages = [{"role": "system", "content": _system_prompt(key, ctx)}]
+    messages.extend(store().history(key))
     messages.append({"role": "user", "content": content})
     out = chat(messages, ctx["cfg"], ctx.get("mock", False))
-    messages.append({"role": "assistant", "content": out})
-    return [text(out)]
+    store().append(key, "user", content)
+    store().append(key, "assistant", out)
+
+    proposed = _proposed_command(out)
+    if not proposed:
+        return [text(out)]
+    if not _confirm_enabled(ctx):
+        return []       # 渲染不了确认件，也不能把命令当文本发出去
+    return [confirm(_pend(proposed, ctx), proposed)]
 
 
 def push(prompt, cfg, agent_name=""):
@@ -94,6 +241,101 @@ def push(prompt, cfg, agent_name=""):
         {"role": "user", "content": prompt},
     ]
     return [text(chat(messages, cfg, False))]
+
+
+# ---------------------------------------------------------------- 确认
+
+
+_PENDING = {}
+_PENDING_LOCK = threading.Lock()
+
+
+def _prune_pending():
+    now = time.time()
+    for pid, item in list(_PENDING.items()):
+        if now - item[1] > PENDING_TTL:
+            del _PENDING[pid]
+    while len(_PENDING) > PENDING_LIMIT:
+        oldest = min(_PENDING, key=lambda p: _PENDING[p][1])
+        del _PENDING[oldest]
+
+
+def _pend(cmd, ctx):
+    """登记一条待确认命令，返回取件 id。只应在能力检查通过后调用。"""
+    with _PENDING_LOCK:
+        _prune_pending()
+        pid = uuid.uuid4().hex[:8]
+        _PENDING[pid] = (
+            cmd, time.time(), ctx.get("channel", ""),
+            ctx.get("chat_id", ""), ctx.get("sender", ""),
+        )
+    return pid
+
+
+def _confirm_enabled(ctx):
+    """配置开关与接入层自报能力必须同时成立。"""
+    if not ctx.get("confirm_supported"):
+        return False
+    keys = {
+        k.strip().lower()
+        for k in (os.getenv("PA_CONFIRM_CHANNELS") or "").split(",")
+        if k.strip()
+    }
+    return CHANNEL_KEYS.get(ctx.get("channel", ""), "") in keys
+
+
+def on_choice(ctx, choice_id, accept=True):
+    """按钮回传。只执行本会话登记过的那条命令，不接受任何渠道回传的命令正文。"""
+    with _PENDING_LOCK:
+        item = _PENDING.pop(choice_id, None)
+    if item is None or not accept:
+        return []
+    cmd, ts, channel, chat_id, sender = item
+    if time.time() - ts > PENDING_TTL:
+        return []
+    if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
+        print("[编排层] 丢弃跨会话的确认请求", flush=True)
+        return []
+    if sender and ctx.get("sender") and sender != ctx.get("sender"):
+        print("[编排层] 丢弃他人代点的确认请求", flush=True)
+        return []
+    # 走 match_shell 而不是直接跑 shell：确认件不能绕过授权与渠道开关
+    return [text(match_shell(cmd, ctx) or "")]
+
+
+def _proposed_command(out):
+    """模型整条回复就是一条 /sys 命令时返回该命令，否则空串。
+
+    只认整条，不做子串抓取——聊天里顺口提到的命令不该变成待执行项。
+    """
+    line = (out or "").strip()
+    return line if line.startswith(COMMAND_PREFIX + " ") else ""
+
+
+# ---------------------------------------------------------------- 执行
+
+
+def _exec_shell(cmd, ctx):
+    """执行 /sys 命令。长命令每 HEARTBEAT_SEC 秒回报一次，文案不含命令内容。"""
+    notify = ctx.get("notify")
+    if not callable(notify):
+        return _sys_shell(cmd, ctx)
+    stop = threading.Event()
+    started = time.time()
+
+    def tick():
+        while not stop.wait(HEARTBEAT_SEC):
+            try:
+                notify(f"仍在执行，已 {int(time.time() - started)} 秒")
+            except Exception as exc:
+                print(f"[编排层] 进度回报失败：{exc}", flush=True)
+
+    worker = threading.Thread(target=tick, daemon=True)
+    worker.start()
+    try:
+        return _sys_shell(cmd, ctx)
+    finally:
+        stop.set()
 
 
 # ---------------------------------------------------------------- 授权
@@ -142,7 +384,7 @@ def match_shell(text, ctx):
     cmd = text[len(COMMAND_PREFIX):].strip()
     if not cmd:
         return "用法：/sys <shell 命令>。定时任务见 /status 与 /etc/cron.d/personal-agent-*。"
-    return _sys_shell(cmd, ctx)
+    return _exec_shell(cmd, ctx)
 
 
 def cmd_sethome(ctx):
@@ -186,6 +428,19 @@ def cmd_status():
         lines.append("- 主渠道: 未设置（发 /sethome 登记当前会话）")
     jobs = glob.glob("/etc/cron.d/personal-agent-*")
     lines.append(f"- 定时任务: {len(jobs)} 个（/etc/cron.d）")
+
+    backend = store()
+    lines.append(f"- 会话存储: {getattr(backend, 'name', type(backend).__name__)}")
+    ext = extension()
+    lines.append(f"- 扩展: {getattr(ext, '__name__', '') or '未挂载'}")
+    with _PENDING_LOCK:
+        _prune_pending()
+        waiting = len(_PENDING)
+    lines.append(
+        f"- 确认按钮: {(os.getenv('PA_CONFIRM_CHANNELS') or '').strip() or '全关'}"
+        f"（待确认 {waiting} 条）"
+    )
+
     r = subprocess.run(["df", "-h", "/"], capture_output=True, text=True)
     lines.append("- 磁盘: " + r.stdout.strip().splitlines()[-1])
     r = subprocess.run(["free", "-m"], capture_output=True, text=True)

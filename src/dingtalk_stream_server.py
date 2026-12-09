@@ -25,13 +25,17 @@ import dingtalk_stream
 from dingtalk_stream import AckMessage
 
 from config import load_config
+from deliver import deliver
 from orchestrator import respond, texts
-from personal_agent import build_system_prompt
-
-# 每个会话保留的最大对话轮数（防上下文无限膨胀）
-MAX_HISTORY_TURNS = 20
 
 CHANNEL = "钉钉"
+
+
+def send_text(chat_id, text):
+    """主动发一条文本。进度回报在后台线程里跑，只能走这条路。"""
+    ok, detail = deliver(CHANNEL, chat_id, text)
+    if not ok:
+        print(f"[钉钉] 发送失败: {detail}", flush=True)
 
 
 class BotHandler(dingtalk_stream.ChatbotHandler):
@@ -40,18 +44,6 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         self.cfg = cfg
         self.agent_name = agent_name
         self.ctx = {"cfg": cfg, "mock": False}
-        # 每个会话独立的对话历史（conversation_id -> messages）
-        self.histories = {}
-
-    def session_history(self, conv_id, sender):
-        if conv_id not in self.histories:
-            self.histories[conv_id] = [{
-                "role": "system",
-                "content": build_system_prompt(
-                    agent_name=self.agent_name, channel=CHANNEL, sender=sender
-                ),
-            }]
-        return self.histories[conv_id]
 
     async def process(self, callback):
         incoming = dingtalk_stream.ChatbotMessage.from_dict(callback.data)
@@ -66,17 +58,17 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         conv_id = incoming.conversation_id or incoming.sender_id or "default"
         sender = incoming.sender_nick or incoming.sender_id or ""
 
-        history = self.session_history(conv_id, sender)
         # respond() 内部同步调模型（requests），丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, text, {
             **self.ctx, "channel": CHANNEL, "chat_id": conv_id,
             "sender": sender, "allow_shell": True,
-        }, history)
-
-        # 防膨胀：保留 system + 最近 N 轮
-        keep = 1 + MAX_HISTORY_TURNS * 2
-        if len(history) > keep:
-            del history[1:len(history) - MAX_HISTORY_TURNS * 2]
+            "event_id": getattr(incoming, "message_id", "") or "",
+            # 进度回报只能走 deliver：后台线程拿不到 session_webhook
+            "notify": lambda line: send_text(
+                getattr(incoming, "sender_id", "") or conv_id, line),
+            # 本渠道尚未实现确认件渲染，自报不支持，编排层因此不会发来 confirm
+            "confirm_supported": False,
+        })
 
         out = texts(actions)
         if sum(1 for a in actions if a.get("type") == "text") != len(actions):
