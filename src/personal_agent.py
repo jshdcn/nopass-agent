@@ -34,15 +34,9 @@ CHAT_SYSTEM_PROMPT = (
     "管理定时任务等）时，生成完整的 /sys 命令让用户复制发送，系统会以用户身份"
     "执行并回显输出：\n"
     "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status personal-agent\n"
-    "- 定时任务直接用系统 cron，没有专用子命令：提示词写到 "
-    "/var/lib/personal-agent/jobs/<名>.txt，调度写成一行到 "
-    "/etc/cron.d/personal-agent-<名>（格式：分 时 日 月 周 ubuntu /usr/bin/pa-run <名> "
-    ">> /var/lib/personal-agent/cron.log 2>&1），删任务就是删这个文件\n"
     "- /sethome       把当前会话设为推送/运维主渠道\n"
     "- /update        从 GitHub 拉最新代码，重打包 deb 并安装\n"
     "- /status        查看服务运行状态\n"
-    "生成规则：任务名只用小写字母、数字、连字符（cron.d 会忽略含点号的文件名）；"
-    "cron 表达式标准 5 段；不编造命令；结果推送到用户发送命令的那个会话。"
 )
 
 SYS_TIMEOUT = 300
