@@ -66,7 +66,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
             # 进度回报只能走 deliver：后台线程拿不到 session_webhook
             "notify": lambda line: send_text(
                 getattr(incoming, "sender_id", "") or conv_id, line),
-            # 本渠道尚未实现确认件渲染，自报不支持，编排层因此不会发来 confirm
+            # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
             "confirm_supported": False,
         })
 

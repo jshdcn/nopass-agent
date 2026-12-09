@@ -44,7 +44,7 @@ def reset():
     O._STORE = None
     O._EXT = False
     O._PENDING.clear()
-    for k in ("PA_STORE", "PA_EXTENSION", "PA_CONFIRM_CHANNELS"):
+    for k in ("PA_STORE", "PA_EXTENSION"):
         os.environ.pop(k, None)
 
 
@@ -73,18 +73,17 @@ check("两轮累积四條", len(h) == 4, len(h))
 check("首条是 user", h[0]["role"] == "user")
 check("system prompt 不进存储", all(m["role"] != "system" for m in h))
 
-print("== 确认：能力未开 ==")
+print("== 确认：渠道不支持 ==")
 reset()
 STATE["out"] = "/sys rm -rf /tmp/pa-noop"
 r = O.respond("帮我清一下", ctx(confirm_supported=False))
-check("不支持确认时降级成文本发出", len(r) == 1 and r[0]["type"] == "text"
+check("不支持确认时回普通文本", len(r) == 1 and r[0]["type"] == "text"
       and "/sys rm -rf /tmp/pa-noop" in r[0]["text"], r)
-check("降级文本明确未执行", "没有执行" in r[0]["text"], r)
+check("不附命令注解", "没有执行" not in r[0]["text"], r)
 check("不支持时不登记 pending", len(O._PENDING) == 0)
 
-print("== 确认：能力开启 ==")
+print("== 确认：渠道支持 ==")
 reset()
-os.environ["PA_CONFIRM_CHANNELS"] = "feishu"
 STATE["out"] = "/sys rm -rf /tmp/pa-noop"
 r = O.respond("帮我清一下", ctx(confirm_supported=True))
 check("返回 confirm 动作", len(r) == 1 and r[0]["type"] == "confirm", r)
@@ -98,7 +97,6 @@ check("pending 一次性消费", pid not in O._PENDING)
 
 print("== 确认：接受执行 ==")
 reset()
-os.environ["PA_CONFIRM_CHANNELS"] = "feishu"
 STATE["out"] = "/sys echo confirm-ok"
 r = O.respond("x", ctx(confirm_supported=True))
 res = O.on_choice(ctx(), r[0]["id"])
@@ -106,7 +104,6 @@ check("接受后真正执行", len(res) == 1 and "confirm-ok" in res[0]["text"],
 
 print("== 确认：拒绝 ==")
 reset()
-os.environ["PA_CONFIRM_CHANNELS"] = "feishu"
 STATE["out"] = "/sys echo nope"
 r = O.respond("x", ctx(confirm_supported=True))
 res = O.on_choice(ctx(), r[0]["id"], accept=False)
