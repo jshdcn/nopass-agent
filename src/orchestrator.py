@@ -460,21 +460,22 @@ def _missing_debs():
 def cmd_update():
     """从 GitHub 拉最新代码 -> 重打 deb -> 安装 -> 延迟重启（让回复先送达）。"""
     out = []
+    # nopass-agent 已是公开仓库，默认匿名 HTTPS 即可 clone / pull；只有配置了
+    # GITHUB_TOKEN 才带凭据（留作切回私有仓库的开关），不再强制要求 token。
+    token = (os.getenv("GITHUB_TOKEN") or "").strip()
+    repo_url = "https://github.com/jshdcn/nopass-agent.git"
+    if token:
+        repo_url = f"https://x-access-token:{token}@github.com/jshdcn/nopass-agent.git"
     if not os.path.isdir(f"{UPDATE_DIR}/.git"):
-        token = os.getenv("GITHUB_TOKEN", "")
-        if not token:
-            return (
-                "首次 /update 需要仓库凭据。请在 /etc/personal-agent/env 配置：\n"
-                "GITHUB_TOKEN=<GitHub PAT，需可读 jshdcn/nopass-agent>\n"
-                "之后重新发 /update 即可自动 clone → 打包 → 安装。"
-            )
-        r = _run_cmd(f"git clone --depth 1 --single-branch "
-                     f"https://x-access-token:{token}@github.com/jshdcn/nopass-agent.git {UPDATE_DIR}",
+        r = _run_cmd(f"git clone --depth 1 --single-branch {repo_url} {UPDATE_DIR}",
                      timeout=600)
         if r.returncode != 0:
             return "clone 失败：\n" + (r.stderr or r.stdout)[-800:]
         out.append("已 clone 最新仓库")
     else:
+        # 旧包 clone 时可能把过期 PAT 内嵌进 origin URL，pull 会直接 401/403；
+        # 每次更新前按当前策略重设 origin，避免卡在旧凭据上。
+        _run_cmd(f"git -C {UPDATE_DIR} remote set-url origin {repo_url}", timeout=60)
         r = _run_cmd(f"git -C {UPDATE_DIR} pull --ff-only")
         if r.returncode != 0:
             return "pull 失败：\n" + (r.stderr or r.stdout)[-800:]
