@@ -43,6 +43,8 @@ from personal_agent import (
 )
 
 COMMAND_PREFIX = "/sys"
+# 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令。
+OP_COMMANDS = ("/sethome", "/update", "/status")
 HEARTBEAT_SEC = 20      # 长命令进度回报间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
@@ -309,7 +311,9 @@ def on_choice(ctx, choice_id, accept=True):
 
 
 _FENCE_WHOLE = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)\n?```", re.S)
-_CMD_LINE = re.compile(r"^" + re.escape(COMMAND_PREFIX) + r"(?:\s|$)")
+_CMD_LINE = re.compile(
+    r"^(?:" + "|".join(re.escape(c) for c in (COMMAND_PREFIX,) + OP_COMMANDS) + r")(?:\s|$)"
+)
 
 
 def _command_lines(out):
@@ -331,8 +335,8 @@ def _proposed_command(out):
     lines = [l.strip() for l in body.splitlines() if l.strip()]
     if not lines or not all(_CMD_LINE.match(l) for l in lines):
         return ""
-    if not any(len(l) > len(COMMAND_PREFIX) for l in lines):
-        return ""
+    if all(l == COMMAND_PREFIX for l in lines):
+        return ""       # 只写了 /sys 没跟命令，不算提议
     return "\n".join(lines)
 
 
@@ -549,7 +553,7 @@ def match_command(content, ctx):
     if content.startswith(COMMAND_PREFIX):
         return match_shell(content, ctx)
 
-    known = ("/sethome", "/update", "/status")
+    known = OP_COMMANDS
     if not any(content == k or content.startswith(k + " ") for k in known):
         return None
     if not ctx.get("allow_shell"):
