@@ -1,0 +1,62 @@
+# 只在明确的发布动作下发 Release：推 v* tag，或手动指定一个已存在的 tag。
+# 日常 push / PR 走 build-debs.yml，只出 artifact，不进 Release。
+name: release-debs
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布到哪个 tag（必须已存在，如 v0.1.0）"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: 离线回归（不碰任何真实渠道）
+        run: python3 tests/test_orchestrator.py
+
+      - name: 打包 deb（只打包，不安装，不调用 pip）
+        run: |
+          mkdir -p dist
+          PA_SRC="$GITHUB_WORKSPACE/src" \
+          PA_OUT="$GITHUB_WORKSPACE/dist" \
+          PA_WHEELS="$RUNNER_TEMP/wheels" \
+            python3 packaging/build_debs.py
+
+      - name: 生成固定名副本与校验文件
+        run: |
+          ls -la dist/
+          for f in dist/*.deb; do
+            base=$(basename "$f")
+            pkg=${base%%_*}
+            mkdir -p "dist/install"
+            cp -f "$f" "dist/install/${pkg}_all.deb"
+          done
+          (cd dist && sha256sum *.deb > SHA256SUMS)
+          (cd dist/install && sha256sum *.deb >> ../SHA256SUMS)
+          sort -k2 dist/SHA256SUMS -o dist/SHA256SUMS
+          cat dist/SHA256SUMS
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag 已存在，追加资产"
+          else
+            gh release create "$tag" --title "$tag" --generate-notes
+          fi
+          gh release upload "$tag" dist/*.deb dist/install/*.deb dist/SHA256SUMS --clobber
+          echo "已发布：https://github.com/${{ github.repository }}/releases/tag/$tag"

@@ -54,6 +54,28 @@ PA_SRC=./src python3 packaging/build_debs.py
 产物写在 `PA_OUT`（默认 `/tmp`；`/update` 用 `/var/lib/personal-agent/debs`）。
 本工具**只打包、不安装**，安装是调用方的事。
 
+## CI 与发布
+
+两个工作流都跑在 GitHub Actions 的 `ubuntu-latest` 上，只用镜像自带的 `python3` 与
+`dpkg-deb`，不装 pip、不需要任何密钥。
+
+- `build-debs.yml` — push main 或 PR 触发（限 `src/`、`packaging/`、`third_party/`、`tests/`
+  下的改动）：跑 26 项离线回归 → 打包 → `dpkg-deb` 只读校验（三个连接器的上游载荷、
+  飞书的 `Crypto -> Cryptodome` 符号链接、三个 systemd unit 是否随包就位）→ 上传
+  artifact `debs`，内含四个 deb 与 `SHA256SUMS`。
+- `release-debs.yml` — 只认 `v*` tag 或手动指定一个已存在的 tag：同样的打包步骤，另加
+  去掉版本号的固定名副本（`dist/install/<包名>_all.deb`）与 `SHA256SUMS`，发布到
+  Release 资产；同名 release 已存在时追加覆盖。
+
+发版：
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+版本号仍写死在 `packaging/build_debs.py` 的 `ver` 字段，tag 只决定 Release 的名字，
+不会改变产物版本，两者要手工保持一致。
+
 ## 升级 / 回滚
 
 ```bash

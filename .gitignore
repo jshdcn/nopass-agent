@@ -7,3 +7,4 @@ data/
 .DS_Store
 third_party/*.whl
 third_party/*.part
+dist/
