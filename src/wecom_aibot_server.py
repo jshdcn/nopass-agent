@@ -140,7 +140,7 @@ def main():
             "sender": sender, "allow_shell": True,
             "event_id": str(body.get("msgid") or ""),
             "notify": notify,
-            # 本渠道尚未实现确认件渲染，自报不支持，编排层因此不会发来 confirm
+            # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
             "confirm_supported": False,
         })
 

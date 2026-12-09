@@ -192,8 +192,7 @@ def handle_message(data):
             # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
             "notify": lambda line: send_text(chat_id, line),
             # 本渠道已实现确认卡片渲染与回传，自报支持
-            "confirm_supported": True,
-        })
+            "confirm_supported": True,        })
         run_actions(chat_id, actions, sender)
     except Exception as exc:
         print(f"[飞书] 处理异常: {exc}", flush=True)

@@ -18,8 +18,8 @@
   扩展  PA_EXTENSION=<模块名> 模块需提供 handle(content, ctx) -> 动作列表或 None，
                               以及可选 context(key, ctx) -> 追加进 system prompt 的文本
 
-确认按钮 PA_CONFIRM_CHANNELS=feishu,wecom,dingtalk，默认全关。配置开关与接入层
-自报的能力必须同时成立；渲染不了就不发，绝不降级成文本，否则文本就成了关键字。
+出口只有两种：整条回复就是命令 → 确认卡片；其余 → 裸聊文本。
+接入层自报支持确认卡片才发卡片；不支持的渠道不发确认件，也不附任何命令注解。
 
 执行原语（调模型、跑 shell、读写 home）在 personal_agent 里，本层只管决策。
 """
@@ -33,7 +33,6 @@ import time
 import uuid
 
 from personal_agent import (
-    CHANNEL_KEYS,
     HOME_FILE,
     build_system_prompt,
     chat,
@@ -227,14 +226,10 @@ def respond(content, ctx):
     store().append(key, "assistant", out)
 
     proposed = _proposed_command(out)
-    if proposed and _confirm_enabled(ctx):
+    if proposed and ctx.get("confirm_supported"):
         return [confirm(_pend(proposed, ctx), proposed)]
 
-    # 走到这里说明没有可点的确认件（企微/飞书的按钮卡片都没实现）。此时命令
-    # 一定不执行，但回复必须发出去：原先无确认能力就 return []，模型一旦吐命令
-    # 用户就彻底收不到消息，看起来像服务挂了。识别只用于追加一句注解。
-    if _command_lines(out):
-        return [text(out.rstrip() + "\n\n（以上是命令建议，没有执行；要跑请单独发给我。）")]
+    # 非命令的普通聊天，原样发出；命令在不支持确认件的渠道不附注解、不降级成文本。
     return [text(out)]
 
 
@@ -279,16 +274,9 @@ def _pend(cmd, ctx):
     return pid
 
 
-def _confirm_enabled(ctx):
-    """配置开关与接入层自报能力必须同时成立。"""
-    if not ctx.get("confirm_supported"):
-        return False
-    keys = {
-        k.strip().lower()
-        for k in (os.getenv("PA_CONFIRM_CHANNELS") or "").split(",")
-        if k.strip()
-    }
-    return CHANNEL_KEYS.get(ctx.get("channel", ""), "") in keys
+def _confirm_supported(ctx):
+    """接入层自报是否已实现确认卡片渲染与回传。"""
+    return bool(ctx.get("confirm_supported"))
 
 
 def on_choice(ctx, choice_id, accept=True):
@@ -314,11 +302,6 @@ _FENCE_WHOLE = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)\n?```", re.S)
 _CMD_LINE = re.compile(
     r"^(?:" + "|".join(re.escape(c) for c in (COMMAND_PREFIX,) + OP_COMMANDS) + r")(?:\s|$)"
 )
-
-
-def _command_lines(out):
-    """回复里所有像命令的行（含代码块内）。只用于提示，不用于执行。"""
-    return [l.strip() for l in (out or "").splitlines() if _CMD_LINE.match(l.strip())]
 
 
 def _proposed_command(out):
@@ -438,7 +421,7 @@ def cmd_sethome(ctx):
     return f"已把「{name}」设为主渠道：定时任务推送与运维消息将发到这里。"
 
 
-def cmd_status():
+def cmd_status(ctx=None):
     lines = ["【运行状态】"]
     for cn, name in (("企微", "personal-agent"), ("钉钉", "personal-agent-dingtalk"),
                      ("飞书", "personal-agent-feishu")):
@@ -465,7 +448,7 @@ def cmd_status():
         _prune_pending()
         waiting = len(_PENDING)
     lines.append(
-        f"- 确认按钮: {(os.getenv('PA_CONFIRM_CHANNELS') or '').strip() or '全关'}"
+        f"- 确认卡片: {'支持' if ctx and _confirm_supported(ctx) else '不支持'}"
         f"（待确认 {waiting} 条）"
     )
 
@@ -565,5 +548,5 @@ def match_command(content, ctx):
     if content == "/update":
         return cmd_update()
     if content == "/status":
-        return cmd_status()
+        return cmd_status(ctx)
     return None

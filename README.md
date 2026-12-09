@@ -110,7 +110,8 @@ git tag v0.1.0 && git push origin v0.1.0
 |---|---|---|
 | `PA_EXTENSION` | `handle(content, ctx)` 返回动作列表或 `None`；可选 `context(key, ctx)` 返回追加进 system prompt 的文本 | 没有扩展钩子，只有命令与聊天 |
 | `PA_STORE` | `open_store()`，返回对象需有 `append` / `history` / `seen` | 进程内存，重启即清 |
-| `PA_CONFIRM_CHANNELS` | — | 全关：模型提出的 `/sys` 命令不渲染按钮，也不发文本 |
+
+出口只有两种：模型整条回复就是命令 → 确认卡片（仅实现了卡片渲染的渠道发出）；其余 → 普通文本。不支持确认卡片的渠道不发确认件，也不附命令注解。
 
 挂载失败一律回退并打日志，`/status` 会显示当前存储后端、扩展名与待确认条数。
 依赖方向是单向的：扩展依赖本体，本体不认识扩展。
