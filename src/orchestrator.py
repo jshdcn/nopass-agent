@@ -26,6 +26,7 @@
 import glob
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -224,18 +225,15 @@ def respond(content, ctx):
     store().append(key, "assistant", out)
 
     proposed = _proposed_command(out)
-    if not proposed:
-        return [text(out)]
-    if not _confirm_enabled(ctx):
-        # 渠道渲染不了确认件（企微/飞书的按钮卡片尚未实现）。原来这里直接
-        # return []，效果是模型一旦整条回复成一条 /sys 建议，用户就什么都收
-        # 不到，看着像服务挂了。改为原样回显并标注未执行：不执行，也不吞消息。
-        return [text(
-            "这条回复是一条命令建议，当前渠道没有确认按钮可点，所以没有执行：\n"
-            f"```\n{proposed}\n```\n"
-            "要跑的话，把它原样发给我。"
-        )]
-    return [confirm(_pend(proposed, ctx), proposed)]
+    if proposed and _confirm_enabled(ctx):
+        return [confirm(_pend(proposed, ctx), proposed)]
+
+    # 走到这里说明没有可点的确认件（企微/飞书的按钮卡片都没实现）。此时命令
+    # 一定不执行，但回复必须发出去：原先无确认能力就 return []，模型一旦吐命令
+    # 用户就彻底收不到消息，看起来像服务挂了。识别只用于追加一句注解。
+    if _command_lines(out):
+        return [text(out.rstrip() + "\n\n（以上是命令建议，没有执行；要跑请单独发给我。）")]
+    return [text(out)]
 
 
 def push(prompt, cfg, agent_name=""):
@@ -310,13 +308,32 @@ def on_choice(ctx, choice_id, accept=True):
     return [text(match_shell(cmd, ctx) or "")]
 
 
-def _proposed_command(out):
-    """模型整条回复就是一条 /sys 命令时返回该命令，否则空串。
+_FENCE_WHOLE = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)\n?```", re.S)
+_CMD_LINE = re.compile(r"^" + re.escape(COMMAND_PREFIX) + r"(?:\s|$)")
 
-    只认整条，不做子串抓取——聊天里顺口提到的命令不该变成待执行项。
+
+def _command_lines(out):
+    """回复里所有像命令的行（含代码块内）。只用于提示，不用于执行。"""
+    return [l.strip() for l in (out or "").splitlines() if _CMD_LINE.match(l.strip())]
+
+
+def _proposed_command(out):
+    """整条回复就是命令时返回命令文本，否则空串。
+
+    认两种形态：整条是裸命令（可多行）、整条被一个代码块包裹（块内全是命令）。
+    真正的判断依据是「整条」，不是「以什么开头」——夹杂解释文字的不算提议。
     """
-    line = (out or "").strip()
-    return line if line.startswith(COMMAND_PREFIX + " ") else ""
+    text = (out or "").strip()
+    if not text:
+        return ""
+    m = _FENCE_WHOLE.fullmatch(text)
+    body = m.group(1).strip() if m else text
+    lines = [l.strip() for l in body.splitlines() if l.strip()]
+    if not lines or not all(_CMD_LINE.match(l) for l in lines):
+        return ""
+    if not any(len(l) > len(COMMAND_PREFIX) for l in lines):
+        return ""
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 执行
