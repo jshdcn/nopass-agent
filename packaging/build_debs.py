@@ -131,7 +131,7 @@ JOBS = [
                  "python3-requests, python3-requests-toolbelt, "
                  "python3-pycryptodome, python3-websockets, python3-dotenv"),
         "desc": "Feishu websocket adapter (vendored lark_oapi)",
-        "files": ["feishu_ws_server.py"],
+        "files": ["feishu_ws_server.py", "feishu_card.py"],
         "units": {"personal-agent-feishu.service": UNIT_TEMPLATE.format(
             desc="Feishu long connection", opt=OPT, script="feishu_ws_server.py")},
         "vendor": ["lark_oapi"],

@@ -77,7 +77,9 @@ print("== 确认：能力未开 ==")
 reset()
 STATE["out"] = "/sys rm -rf /tmp/pa-noop"
 r = O.respond("帮我清一下", ctx(confirm_supported=False))
-check("不支持确认时什么都不发", r == [], r)
+check("不支持确认时降级成文本发出", len(r) == 1 and r[0]["type"] == "text"
+      and "/sys rm -rf /tmp/pa-noop" in r[0]["text"], r)
+check("降级文本明确未执行", "没有执行" in r[0]["text"], r)
 check("不支持时不登记 pending", len(O._PENDING) == 0)
 
 print("== 确认：能力开启 ==")
