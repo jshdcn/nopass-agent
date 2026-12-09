@@ -11,6 +11,10 @@
 注意：飞书长连接同一应用可多客户端并存，消息会分发。
       本进程上线前，Hermes 侧飞书渠道必须已下线。
 
+引用回复：飞书把被引用消息的原文放在 parent_id/root_id 指向的消息里，
+不在本条 content.text 中。这里按 parent_id -> upper_message_id -> root_id
+回退取到原消息 ID，反查正文后以 [Replying to: ...] 注入，AI 才看得到原文。
+
 用法：python3 feishu_ws_server.py
 """
 import json
@@ -19,6 +23,7 @@ import sys
 import threading
 
 import lark_oapi as lark
+from lark_oapi.api.im.v1 import GetMessageRequest
 from dotenv import load_dotenv
 
 from config import load_config
@@ -29,6 +34,7 @@ CHANNEL = "飞书"
 
 cfg = {}
 agent_name = ""
+_lark_client = None
 
 
 def send_text(chat_id, text):
@@ -45,6 +51,59 @@ def run_actions(chat_id, actions):
             send_text(chat_id, action["text"])
         else:
             print(f"[飞书] 暂不支持的动作：{action.get('type')}", flush=True)
+
+
+def _text_from_content(msg_type, content_raw):
+    """从消息 content（JSON 字符串）抽纯文本；text 与 post 都支持。"""
+    try:
+        c = json.loads(content_raw or "{}")
+    except Exception:
+        return ""
+    if msg_type == "text":
+        return (c.get("text") or "").strip()
+    if msg_type == "post":
+        parts = []
+        for para in (c.get("content") or []):
+            for node in para or []:
+                if not isinstance(node, dict):
+                    continue
+                if node.get("tag") in ("text", "a"):
+                    t = (node.get("text") or "").strip()
+                    if t:
+                        parts.append(t)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def _reply_target(message):
+    """引用回复的父消息 ID：parent_id -> upper_message_id -> root_id。
+
+    自引用（parent 指回自身）不算引用，避免把话题根消息误当引用原文。
+    """
+    mid = getattr(message, "message_id", "") or ""
+    for field in ("parent_id", "upper_message_id", "root_id"):
+        val = getattr(message, field, "") or ""
+        if val and val != mid:
+            return val
+    return ""
+
+
+def _fetch_message_text(message_id):
+    """按 message_id 拉原消息正文；失败返回空串，绝不影响主流程。"""
+    if not message_id or _lark_client is None:
+        return ""
+    try:
+        req = GetMessageRequest.builder().message_id(message_id).build()
+        resp = _lark_client.im.v1.message.get(req)
+        data = getattr(resp, "data", None)
+        items = getattr(data, "items", None) if data is not None else None
+        if not items:
+            return ""
+        m = items[0]
+        return _text_from_content(getattr(m, "msg_type", ""), getattr(m, "content", ""))
+    except Exception as exc:
+        print(f"[飞书] 取引用原消息失败: {exc}", flush=True)
+        return ""
 
 
 def handle_message(data):
@@ -71,6 +130,11 @@ def handle_message(data):
         text = text.strip()
         if not text:
             return
+
+        # 引用回复：原文不在本条正文里，反查后注入给编排层
+        quoted = _fetch_message_text(_reply_target(message))
+        if quoted:
+            text = f"[Replying to: {quoted}]\n{text}"
 
         chat_id = getattr(message, "chat_id", "") or ""
         if not chat_id:
@@ -102,7 +166,7 @@ def on_message(data):
 
 
 def main():
-    global cfg, agent_name
+    global cfg, agent_name, _lark_client
     load_dotenv("/etc/personal-agent/env")
 
     app_id = os.getenv("FEISHU_APP_ID", "").strip()
@@ -113,6 +177,7 @@ def main():
 
     cfg = load_config()
     agent_name = os.getenv("AI_NAME", "").strip()
+    _lark_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
 
     event_handler = (
         lark.EventDispatcherHandler.builder("", "")
