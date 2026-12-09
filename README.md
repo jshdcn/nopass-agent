@@ -1,4 +1,8 @@
-# personal-agent
+# nopass-agent
+
+私人驻机助理本体。仓库名 `nopass-agent`；产品名、deb 包名与部署路径沿用
+`personal-agent`，没有跟着改名——改包名会牵动打包器、`/usr/bin/pa-run`、三个
+adapter 的 import 与部署机既有文件，是独立的一次动作。
 
 Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t4g.small / ARM64），
 **不做可移植应用**——因此不需要自带运行时，一切依赖走 apt/snap。
@@ -64,7 +68,8 @@ PA_SRC=./src python3 packaging/build_debs.py
 ## Agent 参与系统管理
 
 - `/sys <任意 shell 命令>` — shell 通道：接入层剥前缀，以 ubuntu 身份执行
-  （sudo 可用），超时 60s/输出截断/stdin 关闭。**仅个人助理渠道开放**
+  （sudo 可用），超时 300s/输出截断/stdin 关闭；超过 20 秒的命令每 20 秒回报一次
+  「仍在执行，已 N 秒」，文案不带命令内容。**仅个人助理渠道开放**
   （wxbot 等对外渠道一律关闭），白名单 `AGENT_SYS_ALLOWED_USERS` 按 sender
   实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
   每个字都是用户自己输入/复制发送的，优于看不到全文的审批流。
@@ -74,6 +79,25 @@ PA_SRC=./src python3 packaging/build_debs.py
   只做「读提示词 → 问 LLM → 推主渠道」，不存任务、不解析 cron 表达式。
   任务名只能用小写字母、数字、连字符——cron.d 会忽略含点号的文件名。
 - `/sys help` / `/sys status` — 带外命令通道自描述。
+
+## 扩展与可选后端
+
+本体不含业务编排与持久化，两者都由外部模块挂进来；不挂时功能完整，照常独立运行。
+
+| 环境变量 | 模块需提供 | 不配时的行为 |
+|---|---|---|
+| `PA_EXTENSION` | `handle(content, ctx)` 返回动作列表或 `None`；可选 `context(key, ctx)` 返回追加进 system prompt 的文本 | 没有扩展钩子，只有命令与聊天 |
+| `PA_STORE` | `open_store()`，返回对象需有 `append` / `history` / `seen` | 进程内存，重启即清 |
+| `PA_CONFIRM_CHANNELS` | — | 全关：模型提出的 `/sys` 命令不渲染按钮，也不发文本 |
+
+挂载失败一律回退并打日志，`/status` 会显示当前存储后端、扩展名与待确认条数。
+依赖方向是单向的：扩展依赖本体，本体不认识扩展。
+
+## 测试
+
+```bash
+python3 tests/test_orchestrator.py     # 26 项，离线，不碰任何真实渠道
+```
 
 ## 依赖的 apt 包
 

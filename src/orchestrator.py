@@ -465,11 +465,11 @@ def cmd_update():
         if not token:
             return (
                 "首次 /update 需要仓库凭据。请在 /etc/personal-agent/env 配置：\n"
-                "GITHUB_TOKEN=<GitHub PAT，需可读 jshdcn/RiskAgent>\n"
+                "GITHUB_TOKEN=<GitHub PAT，需可读 jshdcn/nopass-agent>\n"
                 "之后重新发 /update 即可自动 clone → 打包 → 安装。"
             )
         r = _run_cmd(f"git clone --depth 1 --single-branch "
-                     f"https://x-access-token:{token}@github.com/jshdcn/RiskAgent.git {UPDATE_DIR}",
+                     f"https://x-access-token:{token}@github.com/jshdcn/nopass-agent.git {UPDATE_DIR}",
                      timeout=600)
         if r.returncode != 0:
             return "clone 失败：\n" + (r.stderr or r.stdout)[-800:]
@@ -483,8 +483,8 @@ def cmd_update():
     # 只打包、不安装，用退出码判定，不再 grep 人类可读输出。
     os.makedirs(DEB_OUT, exist_ok=True)
     r = _run_cmd(
-        f"PA_SRC={UPDATE_DIR}/personal-agent/src PA_OUT={DEB_OUT} "
-        f"/usr/bin/python3 {UPDATE_DIR}/personal-agent/packaging/build_debs.py",
+        f"PA_SRC={UPDATE_DIR}/src PA_OUT={DEB_OUT} "
+        f"/usr/bin/python3 {UPDATE_DIR}/packaging/build_debs.py",
         timeout=900,
     )
     if r.returncode != 0:

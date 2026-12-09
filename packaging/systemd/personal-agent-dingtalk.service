@@ -1,6 +1,0 @@
-[Service]
-User=ubuntu
-WorkingDirectory=/opt/personal-agent
-ExecStart=/usr/bin/python3 wecom_aibot_server.py
-Restart=always
-RestartSec=5

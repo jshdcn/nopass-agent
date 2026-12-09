@@ -11,7 +11,7 @@
 换版本时同步改下面的 THIRD_PARTY 表，校验不通过会直接失败。
 
 环境变量：
-  PA_SRC     源码目录，默认 /opt/personal-agent；从仓库打包时指到 personal-agent/src
+  PA_SRC     源码目录，默认 /opt/personal-agent；从仓库打包时指到 ./src
   PA_OUT     产物目录，默认 /tmp
   PA_WHEELS  上游 wheel 缓存目录，默认 <本脚本>/../third_party
 
