@@ -247,6 +247,42 @@ def build(job):
         with open(os.path.join(root + SYS, u_name), "w") as fh:
             fh.write(u_content)
 
+    # maintainer script：随包 unit 在 postinst 里 enable + start，prerm 里 disable。
+    # 这是 systemd 打包的标准做法（debhelper 的 dh_installsystemd 生成同样逻辑），
+    # 避免新装后 unit 处于 disabled、重启不自启。
+    if job.get("units"):
+        units = " ".join(job["units"].keys())
+        postinst = (
+            "#!/bin/sh\n"
+            "set -e\n"
+            "case \"$1\" in\n"
+            "  configure)\n"
+            "    if command -v systemctl >/dev/null 2>&1; then\n"
+            f"      systemctl enable {units}\n"
+            f"      systemctl start {units}\n"
+            "    fi\n"
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        prerm = (
+            "#!/bin/sh\n"
+            "set -e\n"
+            "case \"$1\" in\n"
+            "  remove|deinstall)\n"
+            "    if command -v systemctl >/dev/null 2>&1; then\n"
+            f"      systemctl disable {units} || true\n"
+            "    fi\n"
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        for script, content in (("postinst", postinst), ("prerm", prerm)):
+            path = os.path.join(root, "DEBIAN", script)
+            with open(path, "w") as fh:
+                fh.write(content)
+            os.chmod(path, 0o755)
+
     # 上游 SDK 载荷：整个 wheel 解包后铺进 dist-packages（含 .dist-info，保留版本元数据）
     for key in job.get("vendor", []):
         src_dir = vendor_dir(key)

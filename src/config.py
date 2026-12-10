@@ -13,7 +13,6 @@ DEFAULTS = {
     "FEISHU_ENCRYPT_KEY": "",
     "LISTEN_HOST": "127.0.0.1",
     "LISTEN_PORT": "9000",
-    "DB_PATH": "/opt/wxbot/data/wxbot.db",
     "AI_PRIMARY_NAME": "primary",
     "AI_BASE_URL": "",
     "AI_API_KEY": "",
@@ -27,8 +26,6 @@ DEFAULTS = {
     "AGENT_MAX_ROUNDS": "4",
     "WORKFLOW_ENABLED": "true",
     "RISK_BATCH_WORKERS": "4",
-    "LOCAL_RAG_ENABLED": "true",
-    "LOCAL_RAG_DB_PATH": "/opt/wxbot/data/local_rag_final.db",
     "LOCAL_RAG_TOP_K": "3",
     "GOOGLE_API_KEY": "",
     "RAG_API_KEY": "",
@@ -41,7 +38,6 @@ DEFAULTS = {
     "AI_BACKUP2_BASE_URL": "",
     "AI_BACKUP2_API_KEY": "",
     "AI_BACKUP2_MODEL": "",
-    "AI_SYSTEM_PROMPT_FILE": "/opt/wxbot/prompt.md",
     "AI_SYSTEM_PROMPT": (
         "你是「不过反作弊」公众号的智能助手，专注反作弊与风控领域的知识问答。"
         "回答简洁、准确、克制，不确定时如实说明，不编造事实。"
