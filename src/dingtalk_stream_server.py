@@ -58,11 +58,25 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         conv_id = incoming.conversation_id or incoming.sender_id or "default"
         sender = incoming.sender_nick or incoming.sender_id or ""
 
+        # 被引用消息：SDK 未映射引用字段，回原始报文兜底取。本地索引优先，
+        # 报文若内嵌了引用正文则一并交给编排层；不做远端回捞。
+        reply_id = ""
+        reply_text = ""
+        raw = callback.data
+        if isinstance(raw, dict):
+            ref = raw.get("referenceMessage") or raw.get("referenceMsg") or {}
+            if isinstance(ref, dict):
+                reply_id = ref.get("msgId") or ref.get("messageId") or ""
+                ref_text = ref.get("text") or {}
+                if isinstance(ref_text, dict):
+                    reply_text = (ref_text.get("content") or "").strip()
+
         # respond() 内部同步调模型（requests），丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, text, {
             **self.ctx, "channel": CHANNEL, "chat_id": conv_id,
             "sender": sender, "allow_shell": True,
             "event_id": getattr(incoming, "message_id", "") or "",
+            "reply_id": reply_id, "reply_text": reply_text,
             # 进度回报只能走 deliver：后台线程拿不到 session_webhook
             "notify": lambda line: send_text(
                 getattr(incoming, "sender_id", "") or conv_id, line),
