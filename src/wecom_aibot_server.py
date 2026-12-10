@@ -123,6 +123,13 @@ def main():
         sender = (body.get("from", {}) or {}).get("userid", "")
         chat_id = sender or "default"
 
+        # 引用消息：quote 内嵌被引用正文（文本优先）；无正文时不猜内容
+        quote = body.get("quote", {}) or {}
+        reply_text = ""
+        quote_text = quote.get("text", {}) or {}
+        if isinstance(quote_text, dict):
+            reply_text = (quote_text.get("content") or "").strip()
+
         # 进度回报：编排层的心跳跑在别的线程，必须回到本事件循环再发帧
         loop_now = asyncio.get_running_loop()
 
@@ -139,6 +146,7 @@ def main():
             **ctx, "channel": CHANNEL, "chat_id": chat_id,
             "sender": sender, "allow_shell": True,
             "event_id": str(body.get("msgid") or ""),
+            "reply_text": reply_text,
             "notify": notify,
             # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
             "confirm_supported": False,

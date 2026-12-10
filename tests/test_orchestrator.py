@@ -106,9 +106,12 @@ print("== 确认：拒绝 ==")
 reset()
 STATE["out"] = "/sys echo nope"
 r = O.respond("x", ctx(confirm_supported=True))
+hist_before = len(O.store().history("飞书:oc_1"))
 res = O.on_choice(ctx(), r[0]["id"], accept=False)
 check("拒绝什么都不做", res == [])
 check("拒绝也清掉 pending", len(O._PENDING) == 0)
+hist_after = len(O.store().history("飞书:oc_1"))
+check("拒绝不追加历史", hist_after == hist_before, (hist_before, hist_after))
 
 print("== 心跳 ==")
 reset()
@@ -200,6 +203,93 @@ with open(os.path.join(extdir, "good_store.py"), "w") as fh:
 reset()
 os.environ["NOPASS_STORE"] = "good_store"
 check("外部存储可挂载", O.store().name == "sqlite-stub")
+
+# ---- reply 引用：本地索引 ----
+print("== 引用索引 ==")
+captured = {}
+
+
+def cap_chat(messages, cfg, mock):
+    captured["last_user"] = messages[-1]["content"]
+    return "收到"
+
+
+reset()
+O.chat = cap_chat
+O.respond("先说一句：服务器磁盘满了", ctx(event_id="old-1"))
+O.respond("那这个怎么处理", ctx(event_id="new-1", reply_id="old-1"))
+check("命中本地索引时拼入引用原文", "服务器磁盘满了" in captured["last_user"], captured["last_user"])
+check("引用块带旁白前缀", captured["last_user"].startswith("【引用消息】"), captured["last_user"])
+check("本轮原话保留", "那这个怎么处理" in captured["last_user"], captured["last_user"])
+
+reset()
+O.respond("引用一条查不到的", ctx(event_id="new-2", reply_id="missing-9"))
+check("本地未命中时降级提示", "未留存其原文" in captured["last_user"], captured["last_user"])
+
+reset()
+O.respond("普通聊天", ctx(event_id="new-3"))
+check("非 reply 消息原文不动", captured["last_user"] == "普通聊天", captured["last_user"])
+
+reset()
+O.respond("引用报文内嵌正文", ctx(event_id="new-4", reply_text="上一条是报表没跑出来"))
+check("内嵌引用正文优先使用", "报表没跑出来" in captured["last_user"], captured["last_user"])
+
+# 命令直达与普通聊天入站即登记，可被后续 reply 反查
+reset()
+O.chat = cap_chat
+O.respond("/sys echo old-cmd", ctx(event_id="cmd-1"))
+O.respond("接着上一条", ctx(event_id="cmd-2", reply_id="cmd-1"))
+check("命令消息也进引用索引", "old-cmd" in captured["last_user"], captured["last_user"])
+
+# 索引条数上限：淘汰最旧
+s = O.MemoryStore(index_limit=3)
+for i in range(4):
+    s.remember("k", f"m{i}", f"内容{i}")
+check("索引超条数淘汰最旧", s.recall("k", "m0") is None, s.recall("k", "m0"))
+check("索引保留较新条目", s.recall("k", "m3") == "内容3", s.recall("k", "m3"))
+
+# 索引 TTL 过期：ttl=0 让条目立即过期
+s = O.MemoryStore(index_ttl=0)
+s.remember("k", "t1", "过期内容")
+check("TTL 过期后回查不到", s.recall("k", "t1") is None, s.recall("k", "t1"))
+
+# 外部后端缺 remember/recall 时不报错，reply 走降级
+reset()
+os.environ["NOPASS_STORE"] = "good_store"
+O.respond("无索引后端", ctx(event_id="x1"))
+O.respond("reply 到无索引后端", ctx(event_id="x2", reply_id="x1"))
+check("缺索引后端 reply 走降级", "未留存其原文" in captured["last_user"], captured["last_user"])
+os.environ.pop("NOPASS_STORE")
+
+# 确认接受：命令与结果回写历史，角色为 user/assistant 旁白
+reset()
+STATE["out"] = "/sys echo step-one"
+chat_calls = {"n": 0}
+
+
+def count_chat(m, cfg, mock):
+    chat_calls["n"] += 1
+    return STATE["out"]
+
+
+O.chat = count_chat
+r = O.respond("分步做一下", ctx(confirm_supported=True))
+calls_before = chat_calls["n"]
+res = O.on_choice(ctx(confirm_supported=True), r[0]["id"])
+hist = O.store().history("飞书:oc_1")
+check("命令以 user 旁白入历史", any(x["role"] == "user" and "【已执行命令】/sys echo step-one" in x["content"] for x in hist), hist)
+check("结果以 assistant 旁白入历史", any(x["role"] == "assistant" and "【命令执行结果】" in x["content"] and "step-one" in x["content"] for x in hist), hist)
+check("当条只回显结果", len(res) == 1 and "step-one" in res[0]["text"], res)
+check("确认当下不额外调模型", chat_calls["n"] == calls_before, chat_calls)
+
+# 历史回写异常不阻断命令结果：模拟后端 append 抛错
+reset()
+STATE["out"] = "/sys echo boom"
+boom = O.store()
+boom.append = lambda *a: (_ for _ in ()).throw(RuntimeError("后端抖动"))
+r = O.respond("x", ctx(confirm_supported=True))
+res = O.on_choice(ctx(confirm_supported=True), r[0]["id"])
+check("回写失败仍回显命令结果", len(res) == 1 and "boom" in res[0]["text"], res)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
