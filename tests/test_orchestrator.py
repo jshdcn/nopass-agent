@@ -17,7 +17,7 @@ if "config" not in sys.modules:
     sys.modules["config"] = _stub
 
 import orchestrator as O
-import personal_agent as PA
+import nopass_agent as PA
 
 # 本机没有部署目录，把执行层的 cwd 指到可写位置
 PA.SYS_CWD = "/tmp"
@@ -44,7 +44,7 @@ def reset():
     O._STORE = None
     O._EXT = False
     O._PENDING.clear()
-    for k in ("PA_STORE", "PA_EXTENSION"):
+    for k in ("NOPASS_STORE", "NOPASS_EXTENSION"):
         os.environ.pop(k, None)
 
 
@@ -128,7 +128,7 @@ check("无 notify 也正常执行", "no-notify" in r[0]["text"], r)
 
 print("== 扩展 ==")
 extdir = tempfile.mkdtemp()
-with open(os.path.join(extdir, "pa_ext_demo.py"), "w") as fh:
+with open(os.path.join(extdir, "nopass_ext_demo.py"), "w") as fh:
     fh.write(
         "def handle(content, ctx):\n"
         "    if content.startswith('拦截'):\n"
@@ -139,7 +139,7 @@ with open(os.path.join(extdir, "pa_ext_demo.py"), "w") as fh:
     )
 sys.path.insert(0, extdir)
 reset()
-os.environ["PA_EXTENSION"] = "pa_ext_demo"
+os.environ["NOPASS_EXTENSION"] = "nopass_ext_demo"
 r = O.respond("拦截我", ctx())
 check("扩展可拦截消息", bool(r) and r[0]["text"].startswith("EXT:"), r)
 
@@ -153,12 +153,12 @@ def cap_chat(messages, cfg, mock):
 
 O.chat = cap_chat
 reset()
-os.environ["PA_EXTENSION"] = "pa_ext_demo"
+os.environ["NOPASS_EXTENSION"] = "nopass_ext_demo"
 O.respond("普通聊天", ctx())
 check("扩展可注入上下文", "RAG标记" in captured.get("system", ""), captured.get("system", "")[:80])
 
 reset()
-os.environ["PA_EXTENSION"] = "no_such_module_xyz"
+os.environ["NOPASS_EXTENSION"] = "no_such_module_xyz"
 O.chat = lambda messages, cfg, mock: "ok"
 r = O.respond("普通聊天", ctx())
 check("扩展加载失败不影响本体", bool(r) and r[0]["type"] == "text")
@@ -180,7 +180,7 @@ check("history 返回副本", len(s.history("k")) == 1)
 with open(os.path.join(extdir, "bad_store.py"), "w") as fh:
     fh.write("def open_store():\n    return object()\n")
 reset()
-os.environ["PA_STORE"] = "bad_store"
+os.environ["NOPASS_STORE"] = "bad_store"
 check("坏存储回退内存", O.store().name == "memory")
 
 with open(os.path.join(extdir, "good_store.py"), "w") as fh:
@@ -198,7 +198,7 @@ with open(os.path.join(extdir, "good_store.py"), "w") as fh:
         "    return S()\n"
     )
 reset()
-os.environ["PA_STORE"] = "good_store"
+os.environ["NOPASS_STORE"] = "good_store"
 check("外部存储可挂载", O.store().name == "sqlite-stub")
 
 print()

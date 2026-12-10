@@ -3,12 +3,12 @@
 
 调度完全交给系统 cron，本文件不解析 cron 表达式、不存任务、不做增删改。
 
-  /etc/cron.d/personal-agent-<名>   一行，即调度定义
-  /var/lib/personal-agent/jobs/<名>.txt   即提示词
+  /etc/cron.d/nopass-agent-<名>   一行，即调度定义
+  /var/lib/nopass-agent/jobs/<名>.txt   即提示词
 
 cron 行示例（注意 cron.d 比用户 crontab 多一个 user 字段）：
   CRON_TZ=Asia/Shanghai
-  0 9 * * * ubuntu /usr/bin/pa-run morning >> /var/lib/personal-agent/cron.log 2>&1
+  0 9 * * * ubuntu /usr/bin/nopass-run morning >> /var/lib/nopass-agent/cron.log 2>&1
 
 任务名只能用小写字母、数字、连字符：cron.d 会忽略含点号的文件名。
 
@@ -18,15 +18,15 @@ import os
 import sys
 from datetime import datetime
 
-sys.path.insert(0, "/opt/personal-agent")
+sys.path.insert(0, "/opt/nopass-agent")
 
-ENV_PATH = "/etc/personal-agent/env"
-JOBS_DIR = "/var/lib/personal-agent/jobs"
+ENV_PATH = "/etc/nopass-agent/env"
+JOBS_DIR = "/var/lib/nopass-agent/jobs"
 
 
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
-        print("用法: pa-run <任务名>   （读 jobs/<任务名>.txt 作为提示词）")
+        print("用法: nopass-run <任务名>   （读 jobs/<任务名>.txt 作为提示词）")
         return 2
     name = argv[0].strip()
     job_file = os.path.join(JOBS_DIR, f"{name}.txt")
@@ -45,7 +45,7 @@ def main(argv):
     from config import load_config
     from deliver import deliver
     from orchestrator import push, texts
-    from personal_agent import _load_home
+    from nopass_agent import _load_home
 
     cfg = load_config()
     actions = push(prompt, cfg, os.getenv("AI_NAME", "").strip())

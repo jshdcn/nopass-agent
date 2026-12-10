@@ -80,7 +80,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
 
 
 def main():
-    load_dotenv("/etc/personal-agent/env")
+    load_dotenv("/etc/nopass-agent/env")
 
     client_id = os.getenv("DINGTALK_CLIENT_ID", "").strip()
     client_secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()

@@ -22,7 +22,7 @@ DEFAULTS = {
     # 429 等限流的短退避秒数
     "AI_RETRY_DELAY": "3",
     "AGENT_ENABLED": "true",
-    # anticheat=反作弊模式（默认，不挂 ops 工具）；personal=个人 Agent 模式（挂载自运维工具）
+    # anticheat=反作弊模式（默认，不挂 ops 工具）；personal=个人助理模式（挂载自运维工具）
     "AGENT_MODE": "anticheat",
     "AGENT_MAX_ROUNDS": "4",
     "WORKFLOW_ENABLED": "true",
@@ -72,7 +72,7 @@ def _load_env_file(path):
 
 
 def load_config(env_path=None):
-    env_path = env_path or "/etc/personal-agent/env"
+    env_path = env_path or "/etc/nopass-agent/env"
     if not os.path.exists(env_path):
         env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     _load_env_file(env_path)

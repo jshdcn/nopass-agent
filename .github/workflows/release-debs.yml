@@ -29,9 +29,9 @@ jobs:
       - name: 打包 deb（只打包，不安装，不调用 pip）
         run: |
           mkdir -p dist
-          PA_SRC="$GITHUB_WORKSPACE/src" \
-          PA_OUT="$GITHUB_WORKSPACE/dist" \
-          PA_WHEELS="$RUNNER_TEMP/wheels" \
+          NOPASS_SRC="$GITHUB_WORKSPACE/src" \
+          NOPASS_OUT="$GITHUB_WORKSPACE/dist" \
+          NOPASS_WHEELS="$RUNNER_TEMP/wheels" \
             python3 packaging/build_debs.py
 
       - name: 生成固定名副本与校验文件

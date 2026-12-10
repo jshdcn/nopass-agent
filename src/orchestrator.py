@@ -13,15 +13,15 @@
 接入层负责渲染，并把点击归一化成 {"type": "choice", "id": "..."} 送回来。
 
 两个挂载点，都不挂时本体照常独立运行：
-  存储  PA_STORE=<模块名>     模块需提供 open_store()，返回对象含 append/history/seen
+  存储  NOPASS_STORE=<模块名>     模块需提供 open_store()，返回对象含 append/history/seen
                               未配置或加载失败则用进程内存（默认）
-  扩展  PA_EXTENSION=<模块名> 模块需提供 handle(content, ctx) -> 动作列表或 None，
+  扩展  NOPASS_EXTENSION=<模块名> 模块需提供 handle(content, ctx) -> 动作列表或 None，
                               以及可选 context(key, ctx) -> 追加进 system prompt 的文本
 
 出口只有两种：整条回复就是命令 → 确认卡片；其余 → 裸聊文本。
 接入层自报支持确认卡片才发卡片；不支持的渠道不发确认件，也不附任何命令注解。
 
-执行原语（调模型、跑 shell、读写 home）在 personal_agent 里，本层只管决策。
+执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
 """
 import glob
 import json
@@ -32,7 +32,7 @@ import threading
 import time
 import uuid
 
-from personal_agent import (
+from nopass_agent import (
     HOME_FILE,
     build_system_prompt,
     chat,
@@ -48,13 +48,13 @@ HEARTBEAT_SEC = 20      # 长命令进度回报间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
-UPDATE_DIR = "/var/lib/personal-agent/repo"
-DEB_OUT = "/var/lib/personal-agent/debs"
+UPDATE_DIR = "/var/lib/nopass-agent/repo"
+DEB_OUT = "/var/lib/nopass-agent/debs"
 DEB_PKGS = (
-    "python3-personal-agent",
-    "python3-personal-agent-connector-wecom",
-    "python3-personal-agent-connector-dingtalk",
-    "python3-personal-agent-connector-feishu",
+    "python3-nopass-agent",
+    "python3-nopass-agent-connector-wecom",
+    "python3-nopass-agent-connector-dingtalk",
+    "python3-nopass-agent-connector-feishu",
 )
 
 
@@ -130,7 +130,7 @@ def store():
 
 
 def _open_store():
-    name = (os.getenv("PA_STORE") or "").strip()
+    name = (os.getenv("NOPASS_STORE") or "").strip()
     if not name:
         return MemoryStore()
     try:
@@ -156,7 +156,7 @@ def extension():
     global _EXT
     if _EXT is False:
         _EXT = None
-        name = (os.getenv("PA_EXTENSION") or "").strip()
+        name = (os.getenv("NOPASS_EXTENSION") or "").strip()
         if name:
             try:
                 _EXT = __import__(name, fromlist=["handle"])
@@ -355,14 +355,14 @@ def _exec_shell(cmd, ctx):
 def _sys_allowed(ctx):
     """命令通道授权：本机交互模式天然可信；其余按白名单校验。
 
-    每次执行前重读 /etc/personal-agent/env（override 刷新进程环境），
+    每次执行前重读 /etc/nopass-agent/env（override 刷新进程环境），
     改配置文件立即生效，无需重启服务。
     """
     if ctx.get("local_trust"):
         return True
     try:
         from dotenv import load_dotenv
-        load_dotenv("/etc/personal-agent/env", override=True)
+        load_dotenv("/etc/nopass-agent/env", override=True)
     except Exception:
         pass
     for name in ("AGENT_SYS_ALLOWED_USERS", "AGENT_CRON_ALLOWED_USERS"):
@@ -374,7 +374,7 @@ def _sys_allowed(ctx):
 
 def _deny_message():
     return (
-        "命令通道需要授权。请管理员在 /etc/personal-agent/env 配置：\n"
+        "命令通道需要授权。请管理员在 /etc/nopass-agent/env 配置：\n"
         "AGENT_SYS_ALLOWED_USERS=<你的用户ID，多个用逗号分隔>\n"
         "每次执行实时读取，改完即生效。"
     )
@@ -394,7 +394,7 @@ def match_shell(text, ctx):
         return _deny_message()
     cmd = text[len(COMMAND_PREFIX):].strip()
     if not cmd:
-        return "用法：/sys <shell 命令>。定时任务见 /status 与 /etc/cron.d/personal-agent-*。"
+        return "用法：/sys <shell 命令>。定时任务见 /status 与 /etc/cron.d/nopass-agent-*。"
     return _exec_shell(cmd, ctx)
 
 
@@ -423,12 +423,12 @@ def cmd_sethome(ctx):
 
 def cmd_status(ctx=None):
     lines = ["【运行状态】"]
-    for cn, name in (("企微", "personal-agent"), ("钉钉", "personal-agent-dingtalk"),
-                     ("飞书", "personal-agent-feishu")):
+    for cn, name in (("企微", "nopass-agent"), ("钉钉", "nopass-agent-dingtalk"),
+                     ("飞书", "nopass-agent-feishu")):
         r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
         lines.append(f"- {cn}服务: {r.stdout.strip()}")
     r = subprocess.run(
-        ["dpkg-query", "-W", "-f=${Version}", "python3-personal-agent"],
+        ["dpkg-query", "-W", "-f=${Version}", "python3-nopass-agent"],
         capture_output=True, text=True,
     )
     lines.append(f"- 主体 deb 版本: {r.stdout.strip()}")
@@ -437,7 +437,7 @@ def cmd_status(ctx=None):
         lines.append(f"- 主渠道: {home.get('name')}（设置于 {home.get('set_at')}）")
     else:
         lines.append("- 主渠道: 未设置（发 /sethome 登记当前会话）")
-    jobs = glob.glob("/etc/cron.d/personal-agent-*")
+    jobs = glob.glob("/etc/cron.d/nopass-agent-*")
     lines.append(f"- 定时任务: {len(jobs)} 个（/etc/cron.d）")
 
     backend = store()
@@ -495,7 +495,7 @@ def cmd_update():
     # 只打包、不安装，用退出码判定，不再 grep 人类可读输出。
     os.makedirs(DEB_OUT, exist_ok=True)
     r = _run_cmd(
-        f"PA_SRC={UPDATE_DIR}/src PA_OUT={DEB_OUT} "
+        f"NOPASS_SRC={UPDATE_DIR}/src NOPASS_OUT={DEB_OUT} "
         f"/usr/bin/python3 {UPDATE_DIR}/packaging/build_debs.py",
         timeout=900,
     )
@@ -521,7 +521,7 @@ def cmd_update():
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。
     _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-             "personal-agent personal-agent-dingtalk personal-agent-feishu) >/dev/null 2>&1 &")
+             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu) >/dev/null 2>&1 &")
     out.append("服务将在 5 秒后重启（本条消息先送达）")
     return "\n".join(out)
 

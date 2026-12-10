@@ -12,7 +12,7 @@
 主动推送端点：
   企微 SDK 的 send_message 必须在已认证的连接上发帧，而机器人只允许一条长连接，
   cron 起的进程既拿不到这条连接、也不能自己再连一条（会把这台服务的连接踢掉）。
-  所以本进程在 /var/lib/personal-agent/wecom.sock 上开一个极小的本地端点，
+  所以本进程在 /var/lib/nopass-agent/wecom.sock 上开一个极小的本地端点，
   由 deliver() 把「会话 ID + 文本」递进来，这里转成长连接上的帧发出去。
 
 凭据（.env）：
@@ -35,7 +35,7 @@ from orchestrator import respond, texts
 CHANNEL = "企业微信"
 
 # 给 deliver() 用的本地推送端点
-PUSH_SOCK = "/var/lib/personal-agent/wecom.sock"
+PUSH_SOCK = "/var/lib/nopass-agent/wecom.sock"
 
 
 async def _handle_push(reader, writer, client):
@@ -75,7 +75,7 @@ async def start_push_server(client):
 
 
 def main():
-    load_dotenv("/etc/personal-agent/env")
+    load_dotenv("/etc/nopass-agent/env")
     bot_id = os.getenv("WECHAT_BOT_ID", "")
     secret = os.getenv("WECHAT_BOT_SECRET", "")
     if not (bot_id and secret):

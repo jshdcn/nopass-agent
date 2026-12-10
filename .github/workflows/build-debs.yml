@@ -37,9 +37,9 @@ jobs:
       - name: 打包 deb（只打包，不安装，不调用 pip）
         run: |
           mkdir -p dist
-          PA_SRC="$GITHUB_WORKSPACE/src" \
-          PA_OUT="$GITHUB_WORKSPACE/dist" \
-          PA_WHEELS="$RUNNER_TEMP/wheels" \
+          NOPASS_SRC="$GITHUB_WORKSPACE/src" \
+          NOPASS_OUT="$GITHUB_WORKSPACE/dist" \
+          NOPASS_WHEELS="$RUNNER_TEMP/wheels" \
             python3 packaging/build_debs.py
 
       - name: 校验产物（只读检查，不安装）
@@ -55,9 +55,9 @@ jobs:
       - name: 校验上游载荷已就位
         run: |
           set -e
-          feishu=$(dpkg-deb -c dist/python3-personal-agent-connector-feishu_*.deb)
-          dingtalk=$(dpkg-deb -c dist/python3-personal-agent-connector-dingtalk_*.deb)
-          wecom=$(dpkg-deb -c dist/python3-personal-agent-connector-wecom_*.deb)
+          feishu=$(dpkg-deb -c dist/python3-nopass-agent-connector-feishu_*.deb)
+          dingtalk=$(dpkg-deb -c dist/python3-nopass-agent-connector-dingtalk_*.deb)
+          wecom=$(dpkg-deb -c dist/python3-nopass-agent-connector-wecom_*.deb)
           echo "$feishu"   | grep -q 'lark_oapi/ws/client.py' || { echo "飞书包缺 lark_oapi"; exit 1; }
           echo "$feishu"   | grep -q 'Crypto -> Cryptodome'    || { echo "飞书包缺 Crypto 符号链接"; exit 1; }
           echo "$dingtalk" | grep -q 'dingtalk_stream/stream.py' || { echo "钉钉包缺 dingtalk_stream"; exit 1; }
@@ -71,7 +71,7 @@ jobs:
           for f in dist/*.deb; do
             all="$all$(dpkg-deb -c "$f")"$'\n'
           done
-          for u in personal-agent.service personal-agent-dingtalk.service personal-agent-feishu.service; do
+          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service; do
             echo "$all" | grep -q "lib/systemd/system/$u" || { echo "缺少 unit: $u"; exit 1; }
             echo "ok: $u"
           done

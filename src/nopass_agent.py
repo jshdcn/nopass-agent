@@ -10,12 +10,12 @@
   _load_home()                    读推送主渠道
   build_system_prompt(...)        拼 system prompt
 
-本文件同时保留一个终端 REPL（python3 personal_agent.py），
+本文件同时保留一个终端 REPL（python3 nopass_agent.py），
 它只是众多接入渠道里的一个本地渠道，路由仍走编排层。
 
 用法：
-  python3 personal_agent.py --mock
-  printf '你好\n/sys df -h\n' | python3 personal_agent.py --mock
+  python3 nopass_agent.py --mock
+  printf '你好\n/sys df -h\n' | python3 nopass_agent.py --mock
 """
 import json
 import os
@@ -33,7 +33,7 @@ CHAT_SYSTEM_PROMPT = (
     "你有一个 /sys 带外命令通道：当用户需要执行服务器操作（查状态、看日志、"
     "管理定时任务等）时，生成完整的 /sys 命令让用户复制发送，系统会以用户身份"
     "执行并回显输出：\n"
-    "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status personal-agent\n"
+    "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status nopass-agent\n"
     "- /sethome       把当前会话设为推送/运维主渠道\n"
     "- /update        从 GitHub 拉最新代码，重打包 deb 并安装\n"
     "- /status        查看服务运行状态\n"
@@ -41,9 +41,9 @@ CHAT_SYSTEM_PROMPT = (
 
 SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
-SYS_CWD = "/opt/personal-agent"
+SYS_CWD = "/opt/nopass-agent"
 
-HOME_FILE = "/var/lib/personal-agent/home.json"
+HOME_FILE = "/var/lib/nopass-agent/home.json"
 
 CHANNEL_KEYS = {
     "飞书": "feishu",
@@ -73,8 +73,8 @@ def _sys_shell(cmd, ctx):
     env = dict(os.environ)
     # 会话上下文注入：/sys 里执行的脚本可据此知道"当前是哪个渠道、哪个会话"
     channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
-    env["PA_CHANNEL"] = channel_key
-    env["PA_CHAT_ID"] = ctx.get("chat_id", "")
+    env["NOPASS_CHANNEL"] = channel_key
+    env["NOPASS_CHAT_ID"] = ctx.get("chat_id", "")
     try:
         r = subprocess.run(
             cmd,

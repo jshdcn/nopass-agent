@@ -1,8 +1,6 @@
 # nopass-agent
 
-私人驻机助理本体。仓库名 `nopass-agent`；产品名、deb 包名与部署路径沿用
-`personal-agent`，没有跟着改名——改包名会牵动打包器、`/usr/bin/pa-run`、三个
-adapter 的 import 与部署机既有文件，是独立的一次动作。
+私人驻机助理本体。仓库名、产品名、deb 包名与部署路径统一为 `nopass-agent`。
 
 Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t4g.small / ARM64），
 **不做可移植应用**——因此不需要自带运行时，一切依赖走 apt/snap。
@@ -20,10 +18,10 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 | deb | 内容 |
 |---|---|
-| `python3-personal-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `pa-run` |
-| `python3-personal-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
-| `python3-personal-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
-| `python3-personal-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
+| `python3-nopass-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `nopass-run` |
+| `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
+| `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
+| `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
 
 连接器精确依赖主体版本。依赖的第三方 SDK（dingtalk-stream、lark-oapi、wecom-aibot 等）
 同样以 deb 装进 `/usr/lib/python3/dist-packages`，全部由 dpkg 管理，无 venv、无 pip。
@@ -31,27 +29,27 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 ## 系统布局
 
 ```
-/opt/personal-agent/            代码（root 所有，来自 deb）
-/etc/personal-agent/env         配置与凭据（root:ubuntu 640，不进 deb）
-/var/lib/personal-agent/        状态：jobs/（任务提示词）、cron.log、maintenance.log
-/etc/cron.d/personal-agent-*    定时任务调度（一行一个任务）
+/opt/nopass-agent/            代码（root 所有，来自 deb）
+/etc/nopass-agent/env         配置与凭据（root:ubuntu 640，不进 deb）
+/var/lib/nopass-agent/        状态：jobs/（任务提示词）、cron.log、maintenance.log
+/etc/cron.d/nopass-agent-*    定时任务调度（一行一个任务）
 /usr/lib/systemd/system/        连接器 unit（来自 deb）
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
 ```
 
 ## 构建
 
-在目标服务器上（或在 clone 目录里指定 `PA_SRC`）：
+在目标服务器上（或在 clone 目录里指定 `NOPASS_SRC`）：
 
 ```bash
 # 从部署态源码打包
 python3 packaging/build_debs.py
 
 # 或从仓库源码打包
-PA_SRC=./src python3 packaging/build_debs.py
+NOPASS_SRC=./src python3 packaging/build_debs.py
 ```
 
-产物写在 `PA_OUT`（默认 `/tmp`；`/update` 用 `/var/lib/personal-agent/debs`）。
+产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 用 `/var/lib/nopass-agent/debs`）。
 本工具**只打包、不安装**，安装是调用方的事。
 
 ## CI 与发布
@@ -96,8 +94,8 @@ git tag v0.1.0 && git push origin v0.1.0
   实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
   每个字都是用户自己输入/复制发送的，优于看不到全文的审批流。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
-  `/etc/cron.d/personal-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
-  和 `/var/lib/personal-agent/jobs/<名>.txt`（提示词）。执行器 `/usr/bin/pa-run <名>`
+  `/etc/cron.d/nopass-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
+  和 `/var/lib/nopass-agent/jobs/<名>.txt`（提示词）。执行器 `/usr/bin/nopass-run <名>`
   只做「读提示词 → 问 LLM → 推主渠道」，不存任务、不解析 cron 表达式。
   任务名只能用小写字母、数字、连字符——cron.d 会忽略含点号的文件名。
 - `/sys help` / `/sys status` — 带外命令通道自描述。
@@ -108,8 +106,8 @@ git tag v0.1.0 && git push origin v0.1.0
 
 | 环境变量 | 模块需提供 | 不配时的行为 |
 |---|---|---|
-| `PA_EXTENSION` | `handle(content, ctx)` 返回动作列表或 `None`；可选 `context(key, ctx)` 返回追加进 system prompt 的文本 | 没有扩展钩子，只有命令与聊天 |
-| `PA_STORE` | `open_store()`，返回对象需有 `append` / `history` / `seen` | 进程内存，重启即清 |
+| `NOPASS_EXTENSION` | `handle(content, ctx)` 返回动作列表或 `None`；可选 `context(key, ctx)` 返回追加进 system prompt 的文本 | 没有扩展钩子，只有命令与聊天 |
+| `NOPASS_STORE` | `open_store()`，返回对象需有 `append` / `history` / `seen` | 进程内存，重启即清 |
 
 出口只有两种：模型整条回复就是命令 → 确认卡片（仅实现了卡片渲染的渠道发出）；其余 → 普通文本。不支持确认卡片的渠道不发确认件，也不附命令注解。
 

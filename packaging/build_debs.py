@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""personal-agent 四包打包器：主体 1 + 连接器 3。
+"""nopass-agent 四包打包器：主体 1 + 连接器 3。
 
 只打包，不安装，全程不调用 pip / apt install：
   - 三个上游 SDK 以其官方发布物（wheel）原样取用：按 sha256 校验后解包，
@@ -7,13 +7,13 @@
     不需要联网也不需要 pip。
   - Depends 只写 Ubuntu 仓库里真实存在的 python3-* 包名，不再出现自造包名。
 
-上游 SDK 的版本、来源 URL 与 sha256 记在 personal-agent/third_party/README.md；
+上游 SDK 的版本、来源 URL 与 sha256 记在 nopass-agent/third_party/README.md；
 换版本时同步改下面的 THIRD_PARTY 表，校验不通过会直接失败。
 
 环境变量：
-  PA_SRC     源码目录，默认 /opt/personal-agent；从仓库打包时指到 ./src
-  PA_OUT     产物目录，默认 /tmp
-  PA_WHEELS  上游 wheel 缓存目录，默认 <本脚本>/../third_party
+  NOPASS_SRC     源码目录，默认 /opt/nopass-agent；从仓库打包时指到 ./src
+  NOPASS_OUT     产物目录，默认 /tmp
+  NOPASS_WHEELS  上游 wheel 缓存目录，默认 <本脚本>/../third_party
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
 16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
@@ -29,16 +29,16 @@ import tempfile
 import urllib.request
 import zipfile
 
-SRC = os.environ.get("PA_SRC", "/opt/personal-agent")
-OPT = "/opt/personal-agent"
+SRC = os.environ.get("NOPASS_SRC", "/opt/nopass-agent")
+OPT = "/opt/nopass-agent"
 SYS = "/usr/lib/systemd/system"
 DIST = "/usr/lib/python3/dist-packages"
-OUT = os.environ.get("PA_OUT", "/tmp")
+OUT = os.environ.get("NOPASS_OUT", "/tmp")
 WHEELS = os.path.abspath(os.environ.get(
-    "PA_WHEELS",
+    "NOPASS_WHEELS",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "third_party"),
 ))
-WORK = tempfile.mkdtemp(prefix="pa-build-")
+WORK = tempfile.mkdtemp(prefix="nopass-build-")
 
 # 上游 SDK：官方发布物原样取用，只校验、不改代码
 THIRD_PARTY = {
@@ -69,7 +69,7 @@ THIRD_PARTY = {
 }
 
 UNIT_TEMPLATE = """[Unit]
-Description=Personal agent ({desc})
+Description=nopass-agent ({desc})
 After=network-online.target
 Wants=network-online.target
 
@@ -86,53 +86,53 @@ WantedBy=multi-user.target
 
 JOBS = [
     {
-        "name": "python3-personal-agent",
+        "name": "python3-nopass-agent",
         "ver": "0.1.0-1",
         "deps": "python3, python3-dotenv, python3-requests",
-        "desc": "personal-agent core (chat + /sys commands + cron runner)",
-        "files": ["personal_agent.py", "config.py", "pa_run.py", "deliver.py",
+        "desc": "nopass-agent core (chat + /sys commands + cron runner)",
+        "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
                   "orchestrator.py"],
         "units": {},
-        "bins": {"/usr/bin/pa-run": (
+        "bins": {"/usr/bin/nopass-run": (
             "#!/usr/bin/python3\n"
             "import sys\n"
-            "sys.path.insert(0, \"/opt/personal-agent\")\n"
-            "from pa_run import main\n"
+            "sys.path.insert(0, \"/opt/nopass-agent\")\n"
+            "from nopass_run import main\n"
             "sys.exit(main(sys.argv[1:]))\n"
         )},
     },
     {
-        "name": "python3-personal-agent-connector-wecom",
+        "name": "python3-nopass-agent-connector-wecom",
         "ver": "0.1.0-1",
-        "deps": ("python3-personal-agent (= 0.1.0-1), python3-aiohttp, "
+        "deps": ("python3-nopass-agent (= 0.1.0-1), python3-aiohttp, "
                  "python3-websockets, python3-pyee, python3-cryptography, "
                  "python3-certifi, python3-dotenv"),
         "desc": "WeCom AIBot long-connection adapter (vendored aibot)",
         "files": ["wecom_aibot_server.py"],
-        "units": {"personal-agent.service": UNIT_TEMPLATE.format(
+        "units": {"nopass-agent.service": UNIT_TEMPLATE.format(
             desc="WeCom aibot long connection", opt=OPT, script="wecom_aibot_server.py")},
         "vendor": ["wecom_aibot"],
     },
     {
-        "name": "python3-personal-agent-connector-dingtalk",
+        "name": "python3-nopass-agent-connector-dingtalk",
         "ver": "0.1.0-1",
-        "deps": ("python3-personal-agent (= 0.1.0-1), python3-aiohttp, "
+        "deps": ("python3-nopass-agent (= 0.1.0-1), python3-aiohttp, "
                  "python3-websockets, python3-requests, python3-dotenv"),
         "desc": "DingTalk Stream adapter (vendored dingtalk_stream)",
         "files": ["dingtalk_stream_server.py"],
-        "units": {"personal-agent-dingtalk.service": UNIT_TEMPLATE.format(
+        "units": {"nopass-agent-dingtalk.service": UNIT_TEMPLATE.format(
             desc="DingTalk Stream bot", opt=OPT, script="dingtalk_stream_server.py")},
         "vendor": ["dingtalk_stream"],
     },
     {
-        "name": "python3-personal-agent-connector-feishu",
+        "name": "python3-nopass-agent-connector-feishu",
         "ver": "0.1.0-1",
-        "deps": ("python3-personal-agent (= 0.1.0-1), python3-httpx, "
+        "deps": ("python3-nopass-agent (= 0.1.0-1), python3-httpx, "
                  "python3-requests, python3-requests-toolbelt, "
                  "python3-pycryptodome, python3-websockets, python3-dotenv"),
         "desc": "Feishu websocket adapter (vendored lark_oapi)",
         "files": ["feishu_ws_server.py", "feishu_card.py"],
-        "units": {"personal-agent-feishu.service": UNIT_TEMPLATE.format(
+        "units": {"nopass-agent-feishu.service": UNIT_TEMPLATE.format(
             desc="Feishu long connection", opt=OPT, script="feishu_ws_server.py")},
         "vendor": ["lark_oapi"],
         # lark_oapi/core/utils/decryptor.py 硬写 from Crypto.Cipher import AES，
@@ -195,7 +195,7 @@ def find_license(root):
 def copyright_text(job):
     lines = [
         f"{job['name']} {job['ver']}",
-        "Maintained-by: personal-agent <root@localhost>",
+        "Maintained-by: nopass-agent <root@localhost>",
         "",
         "本包内含以下上游开源组件，原样打包，未修改源码：",
         "",
@@ -282,7 +282,7 @@ def build(job):
         f"Package: {job['name']}\n"
         f"Version: {job['ver']}\n"
         f"Architecture: all\n"
-        f"Maintainer: personal-agent <root@localhost>\n"
+        f"Maintainer: nopass-agent <root@localhost>\n"
         f"Depends: {job['deps']}\n"
         f"Description: {job['desc']}\n"
     )

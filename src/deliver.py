@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """主动推送统一入口：一个渠道一份实现。
 
-调用方是 pa-run（cron 触发的定时任务）和各渠道 adapter。入参只有
+调用方是 nopass-run（cron 触发的定时任务）和各渠道 adapter。入参只有
 「渠道 + 会话 ID + 文本」，与触发机制无关。
 
-只发单聊：personal-agent 是私人助理，不进群。因此各渠道的会话 ID 一律按
+只发单聊：nopass-agent 是私人助理，不进群。因此各渠道的会话 ID 一律按
 「单聊对端」解释——飞书 chat_id、钉钉 userid、企微 userid。
 
 三家能不能由任意进程直接发，取决于平台本身：
@@ -12,9 +12,9 @@
   钉钉  /v1.0/robot/oToMessages/batchSend 只要 access token，任何进程都能发
   企微  SDK 的 send_message 必须在已认证的 WebSocket 连接上发帧，且一个机器人
         同时只允许一条连接。所以只能由 adapter 进程代发，本模块通过
-        /var/lib/personal-agent/wecom.sock 把请求递进去。
+        /var/lib/nopass-agent/wecom.sock 把请求递进去。
 
-凭据全部来自 /etc/personal-agent/env：
+凭据全部来自 /etc/nopass-agent/env：
   FEISHU_APP_ID / FEISHU_APP_SECRET
   DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET（robotCode 默认同 client_id，
   可用 DINGTALK_ROBOT_CODE 覆盖）
@@ -31,8 +31,8 @@ import time
 
 import requests
 
-ENV_PATH = "/etc/personal-agent/env"
-WECOM_SOCK = "/var/lib/personal-agent/wecom.sock"
+ENV_PATH = "/etc/nopass-agent/env"
+WECOM_SOCK = "/var/lib/nopass-agent/wecom.sock"
 
 FEISHU_BASE = "https://open.feishu.cn/open-apis"
 DINGTALK_BASE = "https://api.dingtalk.com"
@@ -49,7 +49,7 @@ _TOKENS = {}
 
 
 def _env(key, default=""):
-    """读配置：进程环境优先，其次 /etc/personal-agent/env（改完即生效）。"""
+    """读配置：进程环境优先，其次 /etc/nopass-agent/env（改完即生效）。"""
     val = os.getenv(key, "")
     if val:
         return val
@@ -124,7 +124,7 @@ def _dingtalk_token():
 
 
 def _send_dingtalk(chat_id, text):
-    """只发单聊：personal-agent 是私人助理，不进群。
+    """只发单聊：nopass-agent 是私人助理，不进群。
 
     钉钉单聊推送接口按 userid 投递，接口本身最多支持 20 个 userid 批量，
     这里只发一个。

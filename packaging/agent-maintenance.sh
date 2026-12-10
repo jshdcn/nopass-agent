@@ -1,5 +1,5 @@
 #!/bin/bash
-# personal-agent 日常维护（系统 crontab 调度，北京时间凌晨 4 点）
+# nopass-agent 日常维护（系统 crontab 调度，北京时间凌晨 4 点）
 # 迁移自 hermes cleanup.sh：
 #   保留通用项（snap/apt/journald/pip 缓存//tmp 过期文件）
 #   去掉 hermes/npm/uv/vscode-server 专属项
@@ -27,7 +27,7 @@ rm -rf /home/ubuntu/.cache/pip/* 2>/dev/null
 find /tmp -type f -mtime +7 -delete 2>/dev/null
 
 # 6. 自产日志轮转：cron.log 超 10MB 转存，轮转件保留 7 天
-LOGDIR=/var/lib/personal-agent
+LOGDIR=/var/lib/nopass-agent
 if [ -f "$LOGDIR/cron.log" ] && [ "$(stat -c%s "$LOGDIR/cron.log" 2>/dev/null || echo 0)" -gt 10485760 ]; then
     mv "$LOGDIR/cron.log" "$LOGDIR/cron.log.$(date +%Y%m%d%H%M%S)"
 fi

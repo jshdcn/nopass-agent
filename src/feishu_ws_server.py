@@ -243,7 +243,7 @@ def on_card_action(data):
 
 def main():
     global cfg, agent_name, _lark_client
-    load_dotenv("/etc/personal-agent/env")
+    load_dotenv("/etc/nopass-agent/env")
 
     app_id = os.getenv("FEISHU_APP_ID", "").strip()
     app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
