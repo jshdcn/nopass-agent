@@ -24,6 +24,7 @@
 import asyncio
 import json
 import os
+import time
 
 from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
@@ -33,6 +34,24 @@ from orchestrator import respond, texts
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
+
+# 接入层自己防重投：报文标识（帧 headers.req_id）只在本渠道去重用，不上交编排层。
+_SEEN = {}
+_SEEN_TTL = 600
+
+
+def _first_seen(req_id):
+    if not req_id:
+        return True
+    now = time.time()
+    if len(_SEEN) > 1024:
+        for k, ts in list(_SEEN.items()):
+            if now - ts > _SEEN_TTL:
+                _SEEN.pop(k, None)
+    if req_id in _SEEN and now - _SEEN[req_id] < _SEEN_TTL:
+        return False
+    _SEEN[req_id] = now
+    return True
 
 # 给 deliver() 用的本地推送端点
 PUSH_SOCK = "/var/lib/nopass-agent/wecom.sock"
@@ -119,11 +138,15 @@ def main():
         content = content.strip()
         if not content:
             return
+        # 帧 req_id 是本条推送的标识；重复投递直接回，不进编排层
+        req_id = (frame.get("headers", {}) or {}).get("req_id", "")
+        if not _first_seen(req_id):
+            return
         # 只做单聊：会话 ID 就是对方 userid，与 deliver 的推送口径一致
         sender = (body.get("from", {}) or {}).get("userid", "")
         chat_id = sender or "default"
 
-        # 引用消息：quote 内嵌被引用正文（文本优先）；无正文时不猜内容
+        # 引用消息：quote 内嵌被引用正文（文本优先）；无正文时不猜内容，不传 ID
         quote = body.get("quote", {}) or {}
         reply_text = ""
         quote_text = quote.get("text", {}) or {}
@@ -145,7 +168,6 @@ def main():
         actions = await asyncio.to_thread(respond, content, {
             **ctx, "channel": CHANNEL, "chat_id": chat_id,
             "sender": sender, "allow_shell": True,
-            "event_id": str(body.get("msgid") or ""),
             "reply_text": reply_text,
             "notify": notify,
             # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm

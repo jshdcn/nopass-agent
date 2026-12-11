@@ -13,7 +13,7 @@
 接入层负责渲染，并把点击归一化成 {"type": "choice", "id": "..."} 送回来。
 
 两个挂载点，都不挂时本体照常独立运行：
-  存储  NOPASS_STORE=<模块名>     模块需提供 open_store()，返回对象含 append/history/seen
+  存储  NOPASS_STORE=<模块名>     模块需提供 open_store()，返回对象含 append/history
                               未配置或加载失败则用进程内存（默认）
   扩展  NOPASS_EXTENSION=<模块名> 模块需提供 handle(content, ctx) -> 动作列表或 None，
                               以及可选 context(key, ctx) -> 追加进 system prompt 的文本
@@ -89,20 +89,14 @@ class MemoryStore:
     history() 返回副本而不是内部列表——SQLite 一类外部后端做不到「改返回值就等于
     改存储」，两个实现的行为必须一致，否则换个后端就换了语义。
 
-    _index: 入站消息 ID → 文本，供 reply 引用按 ID 反查。独立于滚动历史，
-    避免被历史截断清掉；带 TTL 与条数上限，不永久累积。
+    只存会话历史。报文去重、消息 ID 映射都在接入层，编排层不感知任何渠道标识。
     """
 
     name = "memory"
 
-    def __init__(self, max_turns=20, seen_ttl=600, index_ttl=1800, index_limit=512):
+    def __init__(self, max_turns=20):
         self._dialogue = {}
-        self._seen = {}
-        self._index = {}
         self._max_turns = max_turns
-        self._seen_ttl = seen_ttl
-        self._index_ttl = index_ttl
-        self._index_limit = index_limit
 
     def append(self, key, role, content):
         turns = self._dialogue.setdefault(key, [])
@@ -112,48 +106,6 @@ class MemoryStore:
 
     def history(self, key):
         return [dict(m) for m in self._dialogue.get(key, [])]
-
-    def remember(self, key, msg_id, content):
-        """登记一条入站消息，供后续 reply 引用按 ID 反查。"""
-        msg_id = (msg_id or "").strip()
-        content = (content or "").strip()
-        if not msg_id or not content:
-            return
-        self._prune_index()
-        self._index[(key, msg_id)] = {"content": content, "ts": time.time()}
-        # 超上限时只保留最新 N 条，淘汰最旧
-        while len(self._index) > self._index_limit:
-            oldest = min(self._index, key=lambda k: self._index[k]["ts"])
-            self._index.pop(oldest, None)
-
-    def recall(self, key, msg_id):
-        """按 ID 回查本地索引；未命中返回 None。"""
-        msg_id = (msg_id or "").strip()
-        if not msg_id:
-            return None
-        item = self._index.get((key, msg_id))
-        if item is None:
-            return None
-        if time.time() - item["ts"] > self._index_ttl:
-            self._index.pop((key, msg_id), None)
-            return None
-        return item["content"]
-
-    def _prune_index(self):
-        now = time.time()
-        expired = [k for k, v in self._index.items() if now - v["ts"] > self._index_ttl]
-        for k in expired:
-            self._index.pop(k, None)
-
-    def seen(self, token):
-        """首次见到返回 False，重复投递返回 True。"""
-        now = time.time()
-        if len(self._seen) > 1024:
-            self._seen = {k: v for k, v in self._seen.items() if now - v < self._seen_ttl}
-        if token in self._seen and now - self._seen[token] < self._seen_ttl:
-            return True
-        self._seen[token] = now
-        return False
 
 
 _STORE = None
@@ -167,22 +119,6 @@ def store():
     return _STORE
 
 
-def _remember(key, msg_id, content):
-    """外部后端未实现 remember/recall 时，索引能力降级为空操作。"""
-    backend = store()
-    remember = getattr(backend, "remember", None)
-    if callable(remember):
-        remember(key, msg_id, content)
-
-
-def _recall(key, msg_id):
-    backend = store()
-    recall = getattr(backend, "recall", None)
-    if callable(recall):
-        return recall(key, msg_id)
-    return None
-
-
 def _open_store():
     name = (os.getenv("NOPASS_STORE") or "").strip()
     if not name:
@@ -190,7 +126,7 @@ def _open_store():
     try:
         module = __import__(name, fromlist=["open_store"])
         impl = module.open_store()
-        for method in ("append", "history", "seen"):
+        for method in ("append", "history"):
             if not callable(getattr(impl, method, None)):
                 raise TypeError(f"缺少方法 {method}()")
         print(f"[编排层] 已挂载存储：{name}", flush=True)
@@ -230,29 +166,15 @@ def _session_key(ctx):
 REF_MAX_CHARS = 2000    # 引用正文回灌模型的截断长度
 
 
-def _referenced_text(ctx, key):
-    """取出被引用消息的本地留存正文；拿不到返回 None。
-
-    adapter 可在 ctx 里带 reply_text（事件报文内嵌的引用正文）、reply_id
-    （被引用消息 ID）。优先用内嵌正文；否则按 ID 在本地索引反查。
-    不做任何远端回捞。
-    """
-    reply_text = (ctx.get("reply_text") or "").strip()
-    if reply_text:
-        return reply_text
-    return _recall(key, ctx.get("reply_id"))
-
-
-def _compose_user_message(content, ctx, key):
+def _compose_user_message(content, ctx):
     """把本轮用户消息与引用上下文拼成一条喂给模型的文本。
 
-    引用属旁白上下文，不伪装成新发言；本地未命中时降级为说明，不猜内容。
+    接入层已把被引用原文归一化成 reply_text（报文内嵌或接入层自行反查得到）；
+    编排层只消费这段文本，不感知消息 ID，也不做远端回捞。拿不到原文时当普通消息，
+    不猜内容。
     """
-    ref = _referenced_text(ctx, key)
-    if ref is None:
-        reply_id = (ctx.get("reply_id") or "").strip()
-        if reply_id:
-            return f"{content}\n\n【引用消息】你回复了一条更早的消息（ID: {reply_id}），本地未留存其原文。"
+    ref = (ctx.get("reply_text") or "").strip()
+    if not ref:
         return content
     if len(ref) > REF_MAX_CHARS:
         ref = ref[:REF_MAX_CHARS] + "…（引用内容已截断）"
@@ -285,13 +207,6 @@ def respond(content, ctx):
         return []
     key = _session_key(ctx)
 
-    event_id = ctx.get("event_id")
-    if event_id and store().seen(f"{key}:{event_id}"):
-        return []
-
-    # 入站即登记进引用索引：命令直达、扩展拦截、普通聊天都可被后续 reply 反查。
-    _remember(key, event_id, content)
-
     command_out = match_command(content, ctx)
     if command_out is not None:
         return [text(command_out)]
@@ -307,7 +222,7 @@ def respond(content, ctx):
         if acted:
             return list(acted)
 
-    user_message = _compose_user_message(content, ctx, key)
+    user_message = _compose_user_message(content, ctx)
     messages = [{"role": "system", "content": _system_prompt(key, ctx)}]
     messages.extend(store().history(key))
     messages.append({"role": "user", "content": user_message})

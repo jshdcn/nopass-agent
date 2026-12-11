@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
@@ -43,6 +44,24 @@ CHANNEL = "飞书"
 cfg = {}
 agent_name = ""
 _lark_client = None
+
+# 接入层自己防重投：报文 message_id 只在本渠道去重用，不上交编排层。
+_SEEN = {}
+_SEEN_TTL = 600
+
+
+def _first_seen(msg_id):
+    if not msg_id:
+        return True
+    now = time.time()
+    if len(_SEEN) > 1024:
+        for k, ts in list(_SEEN.items()):
+            if now - ts > _SEEN_TTL:
+                _SEEN.pop(k, None)
+    if msg_id in _SEEN and now - _SEEN[msg_id] < _SEEN_TTL:
+        return False
+    _SEEN[msg_id] = now
+    return True
 
 
 def send_text(chat_id, text):
@@ -170,7 +189,11 @@ def handle_message(data):
         if not text:
             return
 
-        # 引用回复：原文不在本条正文里，反查后注入给编排层
+        msg_id = getattr(message, "message_id", "") or ""
+        if not _first_seen(msg_id):
+            return
+
+        # 引用回复：原文不在本条正文里，反查后注入给编排层（编排层只收到拼好的文本）
         quoted = _fetch_message_text(_reply_target(message))
         if quoted:
             text = f"[Replying to: {quoted}]\n{text}"
@@ -188,7 +211,6 @@ def handle_message(data):
         actions = respond(text, {
             "cfg": cfg, "mock": False, "channel": CHANNEL,
             "chat_id": chat_id, "sender": sender, "allow_shell": True,
-            "event_id": getattr(message, "message_id", "") or "",
             # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
             "notify": lambda line: send_text(chat_id, line),
             # 本渠道已实现确认卡片渲染与回传，自报支持

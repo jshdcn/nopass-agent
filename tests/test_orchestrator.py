@@ -170,9 +170,8 @@ check("失败后按无扩展处理", O.extension() is None)
 print("== 存储 ==")
 reset()
 O.chat = lambda messages, cfg, mock: "ok"
-O.respond("hi", ctx(event_id="e1"))
-r2 = O.respond("hi", ctx(event_id="e1"))
-check("重复投递被去重", r2 == [], r2)
+O.respond("hi", ctx())
+O.respond("hi", ctx())
 
 s = O.MemoryStore()
 s.append("k", "user", "a")
@@ -195,8 +194,6 @@ with open(os.path.join(extdir, "good_store.py"), "w") as fh:
         "        self.d.setdefault(k, []).append({'role': role, 'content': content})\n"
         "    def history(self, k):\n"
         "        return list(self.d.get(k, []))\n"
-        "    def seen(self, t):\n"
-        "        return False\n"
         "def open_store():\n"
         "    return S()\n"
     )
@@ -204,8 +201,8 @@ reset()
 os.environ["NOPASS_STORE"] = "good_store"
 check("外部存储可挂载", O.store().name == "sqlite-stub")
 
-# ---- reply 引用：本地索引 ----
-print("== 引用索引 ==")
+# ---- reply 引用：编排层只消费接入层归一化好的 reply_text ----
+print("== 引用 ==")
 captured = {}
 
 
@@ -216,49 +213,20 @@ def cap_chat(messages, cfg, mock):
 
 reset()
 O.chat = cap_chat
-O.respond("先说一句：服务器磁盘满了", ctx(event_id="old-1"))
-O.respond("那这个怎么处理", ctx(event_id="new-1", reply_id="old-1"))
-check("命中本地索引时拼入引用原文", "服务器磁盘满了" in captured["last_user"], captured["last_user"])
+O.respond("引用报文内嵌正文", ctx(reply_text="上一条是报表没跑出来"))
+check("内嵌引用正文拼入旁白", "报表没跑出来" in captured["last_user"], captured["last_user"])
 check("引用块带旁白前缀", captured["last_user"].startswith("【引用消息】"), captured["last_user"])
-check("本轮原话保留", "那这个怎么处理" in captured["last_user"], captured["last_user"])
+check("本轮原话保留", "引用报文内嵌正文" in captured["last_user"], captured["last_user"])
 
 reset()
-O.respond("引用一条查不到的", ctx(event_id="new-2", reply_id="missing-9"))
-check("本地未命中时降级提示", "未留存其原文" in captured["last_user"], captured["last_user"])
+O.respond("没有引用的普通聊天", ctx())
+check("无 reply_text 时原文不动", captured["last_user"] == "没有引用的普通聊天", captured["last_user"])
 
-reset()
-O.respond("普通聊天", ctx(event_id="new-3"))
-check("非 reply 消息原文不动", captured["last_user"] == "普通聊天", captured["last_user"])
-
-reset()
-O.respond("引用报文内嵌正文", ctx(event_id="new-4", reply_text="上一条是报表没跑出来"))
-check("内嵌引用正文优先使用", "报表没跑出来" in captured["last_user"], captured["last_user"])
-
-# 命令直达与普通聊天入站即登记，可被后续 reply 反查
-reset()
-O.chat = cap_chat
-O.respond("/sys echo old-cmd", ctx(event_id="cmd-1"))
-O.respond("接着上一条", ctx(event_id="cmd-2", reply_id="cmd-1"))
-check("命令消息也进引用索引", "old-cmd" in captured["last_user"], captured["last_user"])
-
-# 索引条数上限：淘汰最旧
-s = O.MemoryStore(index_limit=3)
-for i in range(4):
-    s.remember("k", f"m{i}", f"内容{i}")
-check("索引超条数淘汰最旧", s.recall("k", "m0") is None, s.recall("k", "m0"))
-check("索引保留较新条目", s.recall("k", "m3") == "内容3", s.recall("k", "m3"))
-
-# 索引 TTL 过期：ttl=0 让条目立即过期
-s = O.MemoryStore(index_ttl=0)
-s.remember("k", "t1", "过期内容")
-check("TTL 过期后回查不到", s.recall("k", "t1") is None, s.recall("k", "t1"))
-
-# 外部后端缺 remember/recall 时不报错，reply 走降级
+# 外部后端不提供索引方法也不影响：编排层不再调用 remember/recall
 reset()
 os.environ["NOPASS_STORE"] = "good_store"
-O.respond("无索引后端", ctx(event_id="x1"))
-O.respond("reply 到无索引后端", ctx(event_id="x2", reply_id="x1"))
-check("缺索引后端 reply 走降级", "未留存其原文" in captured["last_user"], captured["last_user"])
+O.respond("普通聊天", ctx())
+check("无索引后端正常响应", bool(O.store().history("飞书:oc_1")))
 os.environ.pop("NOPASS_STORE")
 
 # 确认接受：命令与结果回写历史，角色为 user/assistant 旁白
