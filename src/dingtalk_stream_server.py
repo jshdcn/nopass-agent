@@ -19,7 +19,6 @@
 import asyncio
 import os
 import sys
-import time
 
 from dotenv import load_dotenv
 import dingtalk_stream
@@ -27,30 +26,14 @@ from dingtalk_stream import AckMessage
 
 from config import load_config
 from deliver import deliver
+from dedup import make_seen
 from orchestrator import respond, texts
 
 CHANNEL = "钉钉"
 
 # 接入层自己防重投：长连接断线重连 / 上游超时重试会把同一条消息再推一遍。
 # 报文标识（msgId）只在本渠道内去重用，不上交给编排层。
-_SEEN = {}
-_SEEN_TTL = 600
-
-
-def _first_seen(msg_id):
-    """首次见到返回 True，重复投递返回 False。"""
-    if not msg_id:
-        return True
-    now = time.time()
-    seen = _SEEN
-    if len(seen) > 1024:
-        for k, ts in list(seen.items()):
-            if now - ts > _SEEN_TTL:
-                seen.pop(k, None)
-    if msg_id in seen and now - seen[msg_id] < _SEEN_TTL:
-        return False
-    seen[msg_id] = now
-    return True
+_seen = make_seen()
 
 
 def send_text(chat_id, text):
@@ -78,7 +61,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
             return AckMessage.STATUS_OK, "OK"
 
         msg_id = getattr(incoming, "message_id", "") or ""
-        if not _first_seen(msg_id):
+        if not _seen.first_seen(msg_id):
             return AckMessage.STATUS_OK, "OK"
 
         conv_id = incoming.conversation_id or incoming.sender_id or "default"

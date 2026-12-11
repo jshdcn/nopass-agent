@@ -18,7 +18,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 | deb | 内容 |
 |---|---|
-| `python3-nopass-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `nopass-run` |
+| `python3-nopass-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `nopass-run`、三端共用的报文去重 `dedup` |
 | `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
@@ -122,7 +122,7 @@ git tag v0.1.0 && git push origin v0.1.0
 
 ```bash
 python3 tests/test_orchestrator.py     # 37 项，离线，不碰任何真实渠道
-python3 tests/test_adapter_dedup.py   # 17 项，三端接入层去重逻辑，SDK 打桩离线跑
+python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 ```
 

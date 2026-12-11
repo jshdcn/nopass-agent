@@ -1,10 +1,11 @@
-"""三端接入层去重逻辑的离线回归：只测 _first_seen，不连渠道、不依赖 SDK。
+"""接入层去重的离线回归：核心逻辑测公共 dedup 模块，三端只校验各自装配。
 
-SDK 模块本机未安装，这里在 import adapter 前打桩；config / deliver / orchestrator
-走真实本地模块。
+SDK 模块本机未安装，import adapter 前打桩；config / deliver / orchestrator /
+dedup 走真实本地模块。
 """
 import os
 import sys
+import threading
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,6 +48,7 @@ _card_trigger = types.ModuleType(
 _card_trigger.P2CardActionTriggerResponse = lambda *a, **k: {}
 sys.modules["lark_oapi.event.callback.model.p2_card_action_trigger"] = _card_trigger
 
+import dedup
 import dingtalk_stream_server as DT
 import wecom_aibot_server as WC
 import feishu_ws_server as FS
@@ -65,42 +67,30 @@ def check(name, cond, detail=""):
         print(f"  FAIL  {name}  {detail}")
 
 
-def fresh(module):
-    """每个用例前清空本渠道的去重表，避免相互污染。"""
-    module._SEEN.clear()
+print("== 公共去重表：首次放行 / 重复拦截 ==")
+seen = dedup.make_seen()
+check("首次放行", seen.first_seen("msg-a") is True)
+check("同一标识重复被拦", seen.first_seen("msg-a") is False)
+check("不同标识放行", seen.first_seen("msg-b") is True)
+check("空标识放行（不拦）", seen.first_seen("") is True)
 
+print("== 公共去重表：TTL 过期后放行 ==")
+seen_ttl = dedup.make_seen(ttl=0)
+check("ttl=0 首次登记", seen_ttl.first_seen("ttl-1") is True)
+check("ttl=0 立即视为过期、重新放行", seen_ttl.first_seen("ttl-1") is True)
 
-print("== 钉钉：入站 msgId 去重 ==")
-fresh(DT)
-check("首次放行", DT._first_seen("msg-a") is True)
-check("同一 msgId 重复被拦", DT._first_seen("msg-a") is False)
-check("不同 msgId 放行", DT._first_seen("msg-b") is True)
-check("空标识放行（不拦）", DT._first_seen("") is True)
+print("== 公共去重表：带锁与不带锁行为一致 ==")
+seen_locked = dedup.make_seen(lock=threading.Lock())
+check("带锁首次放行", seen_locked.first_seen("x") is True)
+check("带锁重复被拦", seen_locked.first_seen("x") is False)
 
-print("== 企微：body.msgid 去重，req_id 不参与 ==")
-fresh(WC)
-check("首次放行", WC._first_seen("msgid-1") is True)
-check("同一 msgid 重复被拦", WC._first_seen("msgid-1") is False)
-# 关键回归：网络重试带新 req_id 但 msgid 不变，仍应被拦
-check("换 req_id 不影响 msgid 判重", WC._first_seen("msgid-1") is False)
-check("不同 msgid 放行", WC._first_seen("msgid-2") is True)
-check("空 msgid 放行（不拦）", WC._first_seen("") is True)
-
-print("== 飞书：message_id 去重（多线程下加锁） ==")
-fresh(FS)
-check("首次放行", FS._first_seen("msg-x") is True)
-check("同一 message_id 重复被拦", FS._first_seen("msg-x") is False)
-check("不同 message_id 放行", FS._first_seen("msg-y") is True)
-check("空标识放行（不拦）", FS._first_seen("") is True)
-check("飞书去重表带锁", hasattr(FS, "_SEEN_LOCK"))
-
-print("== TTL 过期后放行 ==")
-for module, label in ((DT, "钉钉"), (WC, "企微"), (FS, "飞书")):
-    fresh(module)
-    module._first_seen("ttl-1")
-    # 把已登记条目的时间戳拨到 TTL 之外
-    module._SEEN["ttl-1"] = module._SEEN["ttl-1"] - module._SEEN_TTL - 1
-    check(f"{label} 过期后重新放行", module._first_seen("ttl-1") is True)
+print("== 三端装配：各自持有去重表 ==")
+check("钉钉装配去重表", isinstance(DT._seen, dedup.RecentSeen))
+check("企微装配去重表", isinstance(WC._seen, dedup.RecentSeen))
+check("飞书装配去重表", isinstance(FS._seen, dedup.RecentSeen))
+check("飞书去重表带锁", FS._seen._lock is not None)
+check("钉钉去重表无锁（单线程事件循环）", DT._seen._lock is None)
+check("企微去重表无锁（单线程事件循环）", WC._seen._lock is None)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
