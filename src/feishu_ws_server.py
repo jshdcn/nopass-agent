@@ -46,7 +46,9 @@ agent_name = ""
 _lark_client = None
 
 # 接入层自己防重投：报文 message_id 只在本渠道去重用，不上交编排层。
+# 飞书每条消息起独立线程处理，检查与写入需加锁，避免同一 ID 并发穿过。
 _SEEN = {}
+_SEEN_LOCK = threading.Lock()
 _SEEN_TTL = 600
 
 
@@ -54,14 +56,15 @@ def _first_seen(msg_id):
     if not msg_id:
         return True
     now = time.time()
-    if len(_SEEN) > 1024:
-        for k, ts in list(_SEEN.items()):
-            if now - ts > _SEEN_TTL:
-                _SEEN.pop(k, None)
-    if msg_id in _SEEN and now - _SEEN[msg_id] < _SEEN_TTL:
-        return False
-    _SEEN[msg_id] = now
-    return True
+    with _SEEN_LOCK:
+        if len(_SEEN) > 1024:
+            for k, ts in list(_SEEN.items()):
+                if now - ts > _SEEN_TTL:
+                    _SEEN.pop(k, None)
+        if msg_id in _SEEN and now - _SEEN[msg_id] < _SEEN_TTL:
+            return False
+        _SEEN[msg_id] = now
+        return True
 
 
 def send_text(chat_id, text):

@@ -122,6 +122,8 @@ git tag v0.1.0 && git push origin v0.1.0
 
 ```bash
 python3 tests/test_orchestrator.py     # 37 项，离线，不碰任何真实渠道
+python3 tests/test_adapter_dedup.py   # 17 项，三端接入层去重逻辑，SDK 打桩离线跑
+python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 ```
 
 ## 依赖的 apt 包

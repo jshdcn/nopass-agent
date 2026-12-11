@@ -35,22 +35,23 @@ from orchestrator import respond, texts
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
 
-# 接入层自己防重投：报文标识（帧 headers.req_id）只在本渠道去重用，不上交编排层。
+# 接入层自己防重投：body.msgid 是本次回调的唯一排重标志，只在本渠道去重用，不上交编排层。
+# headers.req_id 只用于回复时透传关联请求，不参与判重。
 _SEEN = {}
 _SEEN_TTL = 600
 
 
-def _first_seen(req_id):
-    if not req_id:
+def _first_seen(msgid):
+    if not msgid:
         return True
     now = time.time()
     if len(_SEEN) > 1024:
         for k, ts in list(_SEEN.items()):
             if now - ts > _SEEN_TTL:
                 _SEEN.pop(k, None)
-    if req_id in _SEEN and now - _SEEN[req_id] < _SEEN_TTL:
+    if msgid in _SEEN and now - _SEEN[msgid] < _SEEN_TTL:
         return False
-    _SEEN[req_id] = now
+    _SEEN[msgid] = now
     return True
 
 # 给 deliver() 用的本地推送端点
@@ -138,9 +139,9 @@ def main():
         content = content.strip()
         if not content:
             return
-        # 帧 req_id 是本条推送的标识；重复投递直接回，不进编排层
-        req_id = (frame.get("headers", {}) or {}).get("req_id", "")
-        if not _first_seen(req_id):
+        # body.msgid 是本次回调唯一排重标志；重复投递直接回，不进编排层
+        msgid = str(body.get("msgid") or "")
+        if not _first_seen(msgid):
             return
         # 只做单聊：会话 ID 就是对方 userid，与 deliver 的推送口径一致
         sender = (body.get("from", {}) or {}).get("userid", "")
