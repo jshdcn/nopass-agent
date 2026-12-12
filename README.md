@@ -88,8 +88,11 @@ git tag v0.1.0 && git push origin v0.1.0
 ## Agent 参与系统管理
 
 - `/sys <任意 shell 命令>` — shell 通道：接入层剥前缀，以 ubuntu 身份执行
-  （sudo 可用），超时 300s/输出截断/stdin 关闭；超过 20 秒的命令每 20 秒回报一次
-  「仍在执行，已 N 秒」，文案不带命令内容。**仅个人助理渠道开放**
+  （sudo 可用），超时 300s/输出截断 4096 字符/stdin 关闭。支持进度回报的渠道
+  按流式回显：输出边产边推，攒够 4096 字符、满 20 秒、命令结束三者谁先到就推一次；
+  单条按 UTF-8 2048 字节再切一刀（钉钉/企微单条上限更小），推送走单独线程串行发送。
+  剥掉 ANSI 控制序列，回车刷行只留末段，与终端里看到的可见内容一致。
+  无输出的长命令仍每 20 秒报一次「仍在执行，已 N 秒」。**仅个人助理渠道开放**
   （wxbot 等对外渠道一律关闭），白名单 `AGENT_SYS_ALLOWED_USERS` 按 sender
   实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
   每个字都是用户自己输入/复制发送的，优于看不到全文的审批流。
@@ -124,6 +127,7 @@ git tag v0.1.0 && git push origin v0.1.0
 python3 tests/test_orchestrator.py     # 37 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
+python3 tests/test_stream_echo.py     # 28 项，流式回显文本清理与三条推送触发
 ```
 
 ## 依赖的 apt 包

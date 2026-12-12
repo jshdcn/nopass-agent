@@ -26,6 +26,7 @@
 import glob
 import json
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -34,17 +35,24 @@ import uuid
 
 from nopass_agent import (
     HOME_FILE,
+    SYS_MAX_OUTPUT,
     build_system_prompt,
     chat,
     _load_home,
     _run_cmd,
     _sys_shell,
+    _sys_shell_stream,
 )
 
 COMMAND_PREFIX = "/sys"
 # 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令。
 OP_COMMANDS = ("/sethome", "/update", "/status")
-HEARTBEAT_SEC = 20      # 长命令进度回报间隔
+HEARTBEAT_SEC = 20      # 长命令无输出时的保底回报间隔
+STREAM_PUSH_CHARS = 4096  # 流式回显攒够这么多字符就触发一次推送
+# 单条推送的字节上限。4096 字符按中文 UTF-8 算约 12KB，会超过钉钉（2048 字节）
+# 和企微（智能机器人 2048 字节 / 群机器人 markdown 4096 字节）的单条限制，
+# 所以推送前按字节再切一刀，取三端最小安全值。
+STREAM_PUSH_BYTES = 2048
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
@@ -209,7 +217,8 @@ def respond(content, ctx):
 
     command_out = match_command(content, ctx)
     if command_out is not None:
-        return [text(command_out)]
+        # 空串表示内容已经流式推完，本层不再补发
+        return [text(command_out)] if command_out else []
 
     ext = extension()
     handler = getattr(ext, "handle", None) if ext is not None else None
@@ -311,9 +320,14 @@ def on_choice(ctx, choice_id, accept=True):
     result = match_shell(cmd, ctx) or ""
     # 命令与结果回写历史：命令记为 user（旁白前缀），结果记为 assistant 旁白，
     # 避免中段 system 角色被非首位 system 透传的供应商拒掉；当下不再额外调模型。
+    # 流式模式下结果已经推完、这里拿到空串，历史记一句旁白留痕。
     _append_history(key=_session_key(ctx), role="user", content=f"【已执行命令】{cmd}")
-    _append_history(key=_session_key(ctx), role="assistant", content=f"【命令执行结果】{result}")
-    return [text(result)]
+    _append_history(
+        key=_session_key(ctx),
+        role="assistant",
+        content=f"【命令执行结果】{result or '（已流式回显到当前会话）'}",
+    )
+    return [text(result)] if result else []
 
 
 _FENCE_WHOLE = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)\n?```", re.S)
@@ -345,26 +359,139 @@ def _proposed_command(out):
 
 
 def _exec_shell(cmd, ctx):
-    """执行 /sys 命令。长命令每 HEARTBEAT_SEC 秒回报一次，文案不含命令内容。"""
+    """执行 /sys 命令；渠道支持进度回报时改为流式回显。
+
+    notify 可调用时走流式：输出边产边推，三个条件谁先到就推哪次——
+    攒够 STREAM_PUSH_CHARS 字符、满 HEARTBEAT_SEC 秒、命令结束。
+    推送由单独线程串行消费队列，保证消息顺序，也避免多线程并发打渠道。
+    没有 notify 的渠道（本地 REPL 等）仍走一次性返回的老路径。
+
+    流式模式下内容已经边产边推完，函数返回空串，上层不会再发一遍。
+    """
     notify = ctx.get("notify")
     if not callable(notify):
         return _sys_shell(cmd, ctx)
+
+    outq = queue.Queue()
+    lock = threading.Lock()
+    buf = []
+    pending = 0
+    pending_bytes = 0
+    total = 0
+    truncated = False
     stop = threading.Event()
     started = time.time()
 
-    def tick():
-        while not stop.wait(HEARTBEAT_SEC):
+    def split_bytes(text):
+        """按 UTF-8 字节切成不超过 STREAM_PUSH_BYTES 的若干段，不切断字符。"""
+        pieces = []
+        cur = []
+        size = 0
+        for ch in text:
+            n = len(ch.encode("utf-8"))
+            if size + n > STREAM_PUSH_BYTES and cur:
+                pieces.append("".join(cur))
+                cur = []
+                size = 0
+            cur.append(ch)
+            size += n
+        if cur:
+            pieces.append("".join(cur))
+        return pieces
+
+    def emit(text):
+        """推送唯一入口：按单条字节上限切分后逐条入队，保证顺序。"""
+        if not text:
+            return
+        for piece in split_bytes(text):
+            outq.put(piece)
+
+    def pump():
+        """唯一的发送出口：串行取队列，渠道异常只记日志，不影响命令继续跑。"""
+        while True:
+            item = outq.get()
+            if item is None:
+                break
             try:
-                notify(f"仍在执行，已 {int(time.time() - started)} 秒")
+                notify(item)
             except Exception as exc:
                 print(f"[编排层] 进度回报失败：{exc}", flush=True)
 
-    worker = threading.Thread(target=tick, daemon=True)
-    worker.start()
+    def feed(text):
+        """读线程回调：攒可见文本，够量立即交出去，不再等心跳。"""
+        nonlocal pending, pending_bytes, total, truncated
+        if not text:
+            return
+        payload = ""
+        with lock:
+            if truncated:
+                return
+            room = SYS_MAX_OUTPUT - total
+            if room <= 0:
+                truncated = True
+                return
+            if len(text) > room:
+                text = text[:room]
+                truncated = True
+            buf.append(text)
+            pending += len(text)
+            pending_bytes += len(text.encode("utf-8"))
+            total += len(text)
+            if pending >= STREAM_PUSH_CHARS or pending_bytes >= STREAM_PUSH_BYTES:
+                payload = "".join(buf)
+                buf.clear()
+                pending = 0
+                pending_bytes = 0
+        if payload:
+            emit(payload)
+
+    def heartbeat():
+        """到点兜底：这段时间有产出就推产出，一点没动才报计时。"""
+        nonlocal pending, pending_bytes
+        while not stop.wait(HEARTBEAT_SEC):
+            with lock:
+                payload = "".join(buf)
+                buf.clear()
+                pending = 0
+                pending_bytes = 0
+            if stop.is_set():
+                return
+            if payload:
+                emit(payload)
+            else:
+                emit(f"仍在执行，已 {int(time.time() - started)} 秒")
+
+    sender = threading.Thread(target=pump, daemon=True)
+    beater = threading.Thread(target=heartbeat, daemon=True)
+    sender.start()
+    beater.start()
+
+    status = ""
     try:
-        return _sys_shell(cmd, ctx)
+        status = _sys_shell_stream(cmd, ctx, feed)
     finally:
         stop.set()
+        beater.join(timeout=1)
+        with lock:
+            tail = "".join(buf)
+            buf.clear()
+            pending = 0
+            pending_bytes = 0
+            trunc = truncated
+        final = []
+        if tail.strip():
+            final.append(tail.rstrip("\n"))
+        if trunc:
+            final.append(f"…（输出超过 {SYS_MAX_OUTPUT} 字符，已截断）")
+        if status:
+            final.append(status)
+        if not final and total == 0:
+            final.append("(无输出)")
+        if final:
+            emit("\n".join(final))
+        outq.put(None)
+        sender.join(timeout=5)
+    return ""
 
 
 # ---------------------------------------------------------------- 授权
