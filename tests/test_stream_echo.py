@@ -25,6 +25,9 @@ import orchestrator as OR
 
 # 命令在临时目录里跑，不依赖部署路径
 NA.SYS_CWD = tempfile.mkdtemp(prefix="nopass-stream-")
+# 未送达记录也落在临时目录，测试不碰 /var/lib 的真实欠账
+OR.UNDELIVERED_FILE = os.path.join(NA.SYS_CWD, "undelivered.jsonl")
+OR.PUSH_RETRY_GAP = 0        # 重试不等待，保持测试快
 
 ok = 0
 bad = []
@@ -172,7 +175,9 @@ res = OR._exec_shell("printf 'zzz\\n'", {"notify": flaky})
 check("渠道异常不影响返回", res == "", repr(res))
 check("异常时仍尝试过推送", len(calls) >= 1, repr(calls))
 
-print("== 渠道拒收：如实交代，不假装送达 ==")
+print("== 渠道拒收：重试成功就当没发生过 ==")
+if os.path.exists(OR.UNDELIVERED_FILE):
+    os.remove(OR.UNDELIVERED_FILE)      # 隔离前面用例留下的欠账
 state = {"n": 0}
 delivered = []
 
@@ -185,8 +190,53 @@ def half(line):
 
 
 OR._exec_shell("printf 'q\\n'", {"notify": half})
+check("偶发抖动不惊动用户", not any("未送达" in s for s in delivered), repr(delivered))
+check("重试后内容照常送达", any("q" in s for s in delivered), repr(delivered))
+
+print("== 渠道拒收：反复失败才计一次，并写进收尾消息 ==")
+state2 = {"n": 0}
+delivered2 = []
+
+
+def stubborn(line):
+    state2["n"] += 1
+    if state2["n"] <= 3:        # 第一条内容重试两次仍失败，统计那条才通
+        raise RuntimeError("502 Bad Gateway")
+    delivered2.append(line)
+
+
+OR._exec_shell("printf 'q\\n'", {"notify": stubborn})
 check("拒收条数写进收尾消息",
-      any("渠道拒收 1 条" in s for s in delivered), repr(delivered))
+      any("渠道拒收 1 条" in s for s in delivered2), repr(delivered2))
+check("收尾消息给出原文路径",
+      any(OR.UNDELIVERED_FILE in s for s in delivered2), repr(delivered2))
+
+print("== 渠道全程挂死：原文落盘，不靠坏通道解释 ==")
+dead_got = []
+
+
+def dead(line):
+    dead_got.append(line)
+    raise RuntimeError("channel down")
+
+
+dead_ctx = {"notify": dead, "channel": "测试", "chat_id": "dead-1"}
+OR._exec_shell("printf 'critical-line\\n'", dead_ctx)
+pending = OR._pending_undelivered(dead_ctx)
+check("拒收内容已落盘", pending >= 1, f"{pending} 条")
+with open(OR.UNDELIVERED_FILE, encoding="utf-8") as f:
+    raw = f.read()
+check("落盘保留了原文", "critical-line" in raw, repr(raw[-160:]))
+
+print("== 渠道恢复：下一次送达时补报历史欠账 ==")
+recover_ctx = {"notify": None, "channel": "测试", "chat_id": "dead-1"}
+back = []
+recover_ctx["notify"] = back.append
+OR._exec_shell("printf 'ok\\n'", recover_ctx)
+check("恢复后补报历史欠账",
+      any("此前未送达" in s for s in back), repr(back))
+check("补报里带出实际条数",
+      any(f"另有 {pending} 条" in s for s in back), repr(back))
 
 print("== 背压：队列拥塞时命令变慢但内容不丢 ==")
 old_q = OR.STREAM_QUEUE_MAX
@@ -198,7 +248,10 @@ try:
         time.sleep(0.02)
         slow_got.append(line)
 
-    OR._exec_shell("python3 -c \"print('b'*20000)\"", {"notify": slow})
+    OR._exec_shell(
+        "python3 -c \"print('b'*20000)\"",
+        {"notify": slow, "channel": "背压", "chat_id": "bp-1"},   # 独立会话，隔离欠账
+    )
 finally:
     OR.STREAM_QUEUE_MAX = old_q
 check("拥塞下内容完整", "".join(slow_got).count("b") == 20000,

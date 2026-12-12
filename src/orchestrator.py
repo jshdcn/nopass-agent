@@ -58,6 +58,12 @@ STREAM_QUEUE_MAX = 256
 # 单条入队的最长等待。渠道彻底挂死时不再无限等，记一次丢弃并在收尾时明示；
 # 这是自保，不是策略。
 STREAM_PUT_WAIT = 60
+# 未送达内容的落地文件。渠道拒收时唯一不依赖该渠道的存储：消息送不出去，
+# 原文至少还在磁盘上，下一次有机会再告诉用户。
+UNDELIVERED_FILE = "/var/lib/nopass-agent/undelivered.jsonl"
+UNDELIVERED_KEEP = 2000     # 压缩时保留的最近条数
+PUSH_RETRY = 1              # 渠道抖动时重试次数，重试成功就不用惊动用户
+PUSH_RETRY_GAP = 0.5        # 重试间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
@@ -360,6 +366,70 @@ def _proposed_command(out):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- 未送达
+
+_undelivered_writes = 0
+
+
+def _undelivered_key(ctx):
+    return f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
+
+
+def _pending_undelivered(ctx):
+    """统计当前会话在通道之外留存的未送达条数。"""
+    key = _undelivered_key(ctx)
+    count = 0
+    try:
+        with open(UNDELIVERED_FILE, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    if json.loads(line).get("key") == key:
+                        count += 1
+                except Exception:
+                    continue
+    except FileNotFoundError:
+        return 0
+    except Exception as exc:
+        print(f"[编排层] 读取未送达记录失败：{exc}", flush=True)
+    return count
+
+
+def _compact_undelivered():
+    """文件过大时只留最近若干条，避免长期运行无限增长。"""
+    try:
+        with open(UNDELIVERED_FILE, encoding="utf-8") as f:
+            lines = [l for l in f if l.strip()]
+        if len(lines) <= UNDELIVERED_KEEP:
+            return
+        with open(UNDELIVERED_FILE, "w", encoding="utf-8") as f:
+            f.writelines(lines[-UNDELIVERED_KEEP:])
+    except Exception as exc:
+        print(f"[编排层] 压缩未送达记录失败：{exc}", flush=True)
+
+
+def _record_undelivered(ctx, text):
+    """渠道送不出去的内容落到磁盘，返回是否落盘成功。
+
+    消息送不出去时，靠同一条通道去解释"为什么没送到"是自欺——所以原文
+    先落盘，再由下一次能送达的时机补报。这是唯一不依赖该渠道的出口。
+    """
+    global _undelivered_writes
+    rec = {"ts": int(time.time()), "key": _undelivered_key(ctx), "text": text}
+    try:
+        os.makedirs(os.path.dirname(UNDELIVERED_FILE), exist_ok=True)
+        with open(UNDELIVERED_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        _undelivered_writes += 1
+        if _undelivered_writes % 500 == 0:
+            _compact_undelivered()
+        return True
+    except Exception as exc:
+        print(f"[编排层] 未送达内容落盘失败：{exc}", flush=True)
+        return False
+
+
 # ---------------------------------------------------------------- 执行
 
 
@@ -386,10 +456,12 @@ def _exec_shell(cmd, ctx):
     pending = 0
     pending_bytes = 0
     emitted = False
-    push_failed = 0     # 渠道拒收的条数
+    push_failed = 0     # 渠道拒收的条数（重试后仍失败）
+    push_saved = 0      # 其中已落盘留存的条数
     put_dropped = 0     # 队列长时间满、入队超时的条数
     stop = threading.Event()
     started = time.time()
+    hist_before = _pending_undelivered(ctx)   # 本轮开始前已有的欠账
 
     def split_bytes(text):
         """按 UTF-8 字节切成不超过 STREAM_PUSH_BYTES 的若干段，不切断字符。"""
@@ -430,22 +502,36 @@ def _exec_shell(cmd, ctx):
                         print(f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节", flush=True)
                         break
 
+    def deliver(text):
+        """送达一条：抖动先重试一次，重试成功就当没发生过。"""
+        for attempt in range(PUSH_RETRY + 1):
+            try:
+                notify(text)
+                return True
+            except Exception as exc:
+                if attempt < PUSH_RETRY:
+                    time.sleep(PUSH_RETRY_GAP)
+                    continue
+                print(f"[编排层] 进度回报失败（已重试）：{exc}", flush=True)
+                return False
+
     def pump():
-        """唯一的发送出口：串行取队列。渠道异常记一次，不影响命令继续跑。
+        """唯一的发送出口：串行取队列，送不出去就落盘，不影响命令继续跑。
 
         队列排空后再补一条送达统计——计数必须等所有消息都尝试过才准。
+        这条统计同样可能送不出去，那就连它一起落盘，等渠道恢复再补报。
         """
-        nonlocal push_failed
+        nonlocal push_failed, push_saved
         while True:
             item = outq.get()
             if item is None:
                 break
-            try:
-                notify(item)
-            except Exception as exc:
+            if not deliver(item):
                 with lock:
                     push_failed += 1
-                print(f"[编排层] 进度回报失败：{exc}", flush=True)
+                if _record_undelivered(ctx, item):
+                    with lock:
+                        push_saved += 1
         with lock:
             failed = push_failed
             dropped = put_dropped
@@ -455,10 +541,9 @@ def _exec_shell(cmd, ctx):
                 parts.append(f"渠道拒收 {failed} 条")
             if dropped:
                 parts.append(f"队列拥塞丢弃 {dropped} 条")
-            try:
-                notify("…（有内容未送达：" + "、".join(parts) + "）")
-            except Exception as exc:
-                print(f"[编排层] 送达统计也未能发出：{exc}", flush=True)
+            notice = "…（有内容未送达：" + "、".join(parts) + f"，原文见 {UNDELIVERED_FILE}）"
+            if not deliver(notice):
+                _record_undelivered(ctx, notice)
 
     def feed(text):
         """读线程回调：攒可见文本，够量立即交出去，不再等心跳。"""
@@ -516,6 +601,9 @@ def _exec_shell(cmd, ctx):
             final.append(tail.rstrip("\n"))
         if status:
             final.append(status)
+        # 之前送不出去的内容，趁着这次能送达一起交代清楚
+        if hist_before:
+            final.append(f"…（另有 {hist_before} 条此前未送达，原文见 {UNDELIVERED_FILE}）")
         if not final and not emitted:
             final.append("(无输出)")
         if final:
@@ -627,6 +715,14 @@ def cmd_status(ctx=None):
         f"- 确认卡片: {'支持' if ctx and _confirm_supported(ctx) else '不支持'}"
         f"（待确认 {waiting} 条）"
     )
+    # 渠道拒收的内容只能在磁盘上查，所以状态里常驻显示，不等推送机会
+    pending_undelivered = _pending_undelivered(ctx or {})
+    if pending_undelivered:
+        lines.append(
+            f"- 未送达: {pending_undelivered} 条（原文 {UNDELIVERED_FILE}）"
+        )
+    else:
+        lines.append("- 未送达: 无")
 
     r = subprocess.run(["df", "-h", "/"], capture_output=True, text=True)
     lines.append("- 磁盘: " + r.stdout.strip().splitlines()[-1])

@@ -93,8 +93,11 @@ git tag v0.1.0 && git push origin v0.1.0
   单条按 UTF-8 2048 字节再切一刀（钉钉/企微单条上限更小），推送走单独线程串行发送。
   剥掉 ANSI 控制序列，回车刷行只留末段，与终端里看到的可见内容一致。
   **输出总量不设上限**：服务器产出多少就回显多少。渠道推得慢时由有界队列
-  形成背压，命令随之变慢但不会被杀、内容不丢；渠道拒收或队列拥塞的条数
-  会在收尾消息里如实交代。
+  形成背压，命令随之变慢但不会被杀、内容不丢。
+  渠道拒收的内容不静默消失：单条先重试一次，仍失败则原文落到
+  `/var/lib/nopass-agent/undelivered.jsonl`，并在下一次能送达的收尾消息里
+  补报条数与路径；`/status` 也常驻显示待补报条数。靠坏掉的通道解释自己
+  为什么没送到，是说不通的，所以留一份通道之外的存档。
   无输出的长命令仍每 20 秒报一次「仍在执行，已 N 秒」。**仅个人助理渠道开放**
   （wxbot 等对外渠道一律关闭），白名单 `AGENT_SYS_ALLOWED_USERS` 按 sender
   实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
@@ -132,7 +135,7 @@ git tag v0.1.0 && git push origin v0.1.0
 python3 tests/test_orchestrator.py     # 37 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
-python3 tests/test_stream_echo.py     # 35 项，流式回显文本清理、推送触发、背压与不丢内容
+python3 tests/test_stream_echo.py     # 42 项，流式回显、背压、不丢内容与未送达补报
 ```
 
 ## 依赖的 apt 包
