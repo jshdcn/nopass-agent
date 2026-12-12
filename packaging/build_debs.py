@@ -38,7 +38,13 @@ WHEELS = os.path.abspath(os.environ.get(
     "NOPASS_WHEELS",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "third_party"),
 ))
-WORK = tempfile.mkdtemp(prefix="nopass-build-")
+# 工作目录放磁盘（/var/tmp），不放 /tmp：容器/VM 上 /tmp 常是 tmpfs，
+# 占用直接吃 RAM，打包解 wheel 约 100M/次，堆满后会触发
+# "Disk quota exceeded" 且把内存压到 OOM。NOPASS_WORK_DIR 可覆盖。
+WORK = tempfile.mkdtemp(
+    prefix="nopass-build-",
+    dir=os.environ.get("NOPASS_WORK_DIR") or "/var/tmp",
+)
 
 # 上游 SDK：官方发布物原样取用，只校验、不改代码
 THIRD_PARTY = {
@@ -332,7 +338,11 @@ def build(job):
 
 
 if __name__ == "__main__":
-    for item in JOBS:
-        build(item)
+    try:
+        for item in JOBS:
+            build(item)
+    finally:
+        # 无论成功失败都清掉临时目录，避免每次打包在磁盘上遗留约 100M
+        shutil.rmtree(WORK, ignore_errors=True)
     print("四包全部完成")
     sys.exit(0)
