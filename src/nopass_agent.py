@@ -96,7 +96,7 @@ def _sys_shell(cmd, ctx):
         out += "\n[stderr]\n" + r.stderr
     out = out.strip() or "(无输出)"
     if len(out) > SYS_MAX_OUTPUT:
-        out = out[:SYS_MAX_OUTPUT] + f"\n…（输出超过 {SYS_MAX_OUTPUT} 字节，已截断）"
+        out = out[:SYS_MAX_OUTPUT] + f"\n…（输出超过 {SYS_MAX_OUTPUT} 字符，已截断）"
     if r.returncode != 0:
         out += f"\n[exit={r.returncode}]"
     return out
@@ -122,7 +122,11 @@ class _StreamText:
         self._line = ""
 
     def feed(self, raw, soft_limit=0):
-        """吃一段原始文本，返回已经可以立即发出去的可见文本。"""
+        """吃一段原始文本，返回已经可以立即发出去的可见文本。
+
+        返回内容原样拼接即为输入（除控制序列与回车覆盖部分），不做任何
+        strip——批与批之间剥掉行尾换行会把相邻两行粘成一行。
+        """
         parts = []
         for ch in _ANSI_RE.sub("", raw):
             if ch == "\r":
@@ -137,7 +141,7 @@ class _StreamText:
                 if soft_limit and len(self._line) >= soft_limit:
                     parts.append(self._line)
                     self._line = ""
-        return "".join(parts).rstrip("\n")
+        return "".join(parts)
 
     def flush(self):
         """收尾：把没有换行结尾的最后一段取出来。"""

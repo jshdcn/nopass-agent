@@ -35,7 +35,6 @@ import uuid
 
 from nopass_agent import (
     HOME_FILE,
-    SYS_MAX_OUTPUT,
     build_system_prompt,
     chat,
     _load_home,
@@ -53,6 +52,12 @@ STREAM_PUSH_CHARS = 4096  # 流式回显攒够这么多字符就触发一次推�
 # 和企微（智能机器人 2048 字节 / 群机器人 markdown 4096 字节）的单条限制，
 # 所以推送前按字节再切一刀，取三端最小安全值。
 STREAM_PUSH_BYTES = 2048
+# 队列最多缓存的条数。满了之后读线程阻塞在这里，压力顺着管道传回命令，
+# 命令只是变慢、不会被杀，已产出的内容一条不丢。
+STREAM_QUEUE_MAX = 256
+# 单条入队的最长等待。渠道彻底挂死时不再无限等，记一次丢弃并在收尾时明示；
+# 这是自保，不是策略。
+STREAM_PUT_WAIT = 60
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
@@ -366,19 +371,23 @@ def _exec_shell(cmd, ctx):
     推送由单独线程串行消费队列，保证消息顺序，也避免多线程并发打渠道。
     没有 notify 的渠道（本地 REPL 等）仍走一次性返回的老路径。
 
+    输出总量不设上限：服务器产出多少就回显多少。渠道推得慢时由有界队列
+    形成背压，命令随之变慢但不会被杀、内容也不丢。
+
     流式模式下内容已经边产边推完，函数返回空串，上层不会再发一遍。
     """
     notify = ctx.get("notify")
     if not callable(notify):
         return _sys_shell(cmd, ctx)
 
-    outq = queue.Queue()
+    outq = queue.Queue(maxsize=STREAM_QUEUE_MAX)
     lock = threading.Lock()
     buf = []
     pending = 0
     pending_bytes = 0
-    total = 0
-    truncated = False
+    emitted = False
+    push_failed = 0     # 渠道拒收的条数
+    put_dropped = 0     # 队列长时间满、入队超时的条数
     stop = threading.Event()
     started = time.time()
 
@@ -400,14 +409,33 @@ def _exec_shell(cmd, ctx):
         return pieces
 
     def emit(text):
-        """推送唯一入口：按单条字节上限切分后逐条入队，保证顺序。"""
+        """推送唯一入口：按单条字节上限切分后逐条入队，保证顺序。
+
+        队列满即阻塞，形成背压。只有等满 STREAM_PUT_WAIT 仍进不去时才放弃，
+        计一次丢弃——渠道挂死时不能把命令一起拖死。
+        """
+        nonlocal put_dropped
         if not text:
             return
         for piece in split_bytes(text):
-            outq.put(piece)
+            deadline = time.time() + STREAM_PUT_WAIT
+            while True:
+                try:
+                    outq.put(piece, timeout=0.2)
+                    break
+                except queue.Full:
+                    if time.time() > deadline:
+                        with lock:
+                            put_dropped += 1
+                        print(f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节", flush=True)
+                        break
 
     def pump():
-        """唯一的发送出口：串行取队列，渠道异常只记日志，不影响命令继续跑。"""
+        """唯一的发送出口：串行取队列。渠道异常记一次，不影响命令继续跑。
+
+        队列排空后再补一条送达统计——计数必须等所有消息都尝试过才准。
+        """
+        nonlocal push_failed
         while True:
             item = outq.get()
             if item is None:
@@ -415,28 +443,34 @@ def _exec_shell(cmd, ctx):
             try:
                 notify(item)
             except Exception as exc:
+                with lock:
+                    push_failed += 1
                 print(f"[编排层] 进度回报失败：{exc}", flush=True)
+        with lock:
+            failed = push_failed
+            dropped = put_dropped
+        if failed or dropped:
+            parts = []
+            if failed:
+                parts.append(f"渠道拒收 {failed} 条")
+            if dropped:
+                parts.append(f"队列拥塞丢弃 {dropped} 条")
+            try:
+                notify("…（有内容未送达：" + "、".join(parts) + "）")
+            except Exception as exc:
+                print(f"[编排层] 送达统计也未能发出：{exc}", flush=True)
 
     def feed(text):
         """读线程回调：攒可见文本，够量立即交出去，不再等心跳。"""
-        nonlocal pending, pending_bytes, total, truncated
+        nonlocal pending, pending_bytes, emitted
         if not text:
             return
         payload = ""
         with lock:
-            if truncated:
-                return
-            room = SYS_MAX_OUTPUT - total
-            if room <= 0:
-                truncated = True
-                return
-            if len(text) > room:
-                text = text[:room]
-                truncated = True
             buf.append(text)
             pending += len(text)
             pending_bytes += len(text.encode("utf-8"))
-            total += len(text)
+            emitted = True
             if pending >= STREAM_PUSH_CHARS or pending_bytes >= STREAM_PUSH_BYTES:
                 payload = "".join(buf)
                 buf.clear()
@@ -477,15 +511,12 @@ def _exec_shell(cmd, ctx):
             buf.clear()
             pending = 0
             pending_bytes = 0
-            trunc = truncated
         final = []
         if tail.strip():
             final.append(tail.rstrip("\n"))
-        if trunc:
-            final.append(f"…（输出超过 {SYS_MAX_OUTPUT} 字符，已截断）")
         if status:
             final.append(status)
-        if not final and total == 0:
+        if not final and not emitted:
             final.append("(无输出)")
         if final:
             emit("\n".join(final))

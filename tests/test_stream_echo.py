@@ -57,6 +57,12 @@ s3 = NA._StreamText()
 s3.feed("line1\nline2")
 check("跨块拼接", s3.flush() == "line2")
 
+# 回归：曾经在每批末尾 rstrip 换行，导致跨批的两行粘成一行
+s4 = NA._StreamText()
+a = s4.feed("12773\n")
+b = s4.feed("12774\n")
+check("跨批不吞行尾换行", a + b == "12773\n12774\n", repr(a + b))
+
 print("== 流式执行：边产边交，顺序与退出码 ==")
 chunks = []
 status = NA._sys_shell_stream("printf 'a\\nb\\n'; echo err 1>&2", {"channel": "飞书"}, chunks.append)
@@ -94,8 +100,26 @@ OR._exec_shell(
 )
 joined3 = "".join(sent3)
 check("满额后立即有推送", len(sent3) >= 1, f"{len(sent3)} 条")
-check("累计回显不超过上限", joined3.count("x") <= NA.SYS_MAX_OUTPUT, f"{joined3.count('x')} 字符")
-check("超限时给出截断提示", "已截断" in joined3, repr(joined3[-40:]))
+check("超阈值输出一条不丢", joined3.count("x") == 5000, f"{joined3.count('x')} 字符")
+check("不再出现截断提示", "已截断" not in joined3, repr(joined3[-40:]))
+
+print("== 不丢内容：远超旧上限的长输出完整回显 ==")
+sent3b = []
+OR._exec_shell(
+    "python3 -c \"print('a'*40000)\"",
+    {"notify": sent3b.append},
+)
+joined3b = "".join(sent3b)
+check("4 万字符全部回显", joined3b.count("a") == 40000, f"{joined3b.count('a')} 字符")
+check("长输出仍满足单条字节上限",
+      all(len(s.encode("utf-8")) <= OR.STREAM_PUSH_BYTES for s in sent3b),
+      f"最长 {max((len(s.encode('utf-8')) for s in sent3b), default=0)} 字节")
+
+print("== 不丢内容：逐行连续性与顺序 ==")
+sent3c = []
+OR._exec_shell("seq 1 3000", {"notify": sent3c.append})
+rows = [int(t) for t in "".join(sent3c).split("\n") if t.strip()]
+check("3000 行完整且顺序正确", rows == list(range(1, 3001)), f"{len(rows)} 行")
 
 print("== 推送触发：无换行的大块输出也边产边推 ==")
 stamps = []
@@ -147,6 +171,40 @@ def flaky(line):
 res = OR._exec_shell("printf 'zzz\\n'", {"notify": flaky})
 check("渠道异常不影响返回", res == "", repr(res))
 check("异常时仍尝试过推送", len(calls) >= 1, repr(calls))
+
+print("== 渠道拒收：如实交代，不假装送达 ==")
+state = {"n": 0}
+delivered = []
+
+
+def half(line):
+    state["n"] += 1
+    if state["n"] == 1:
+        raise RuntimeError("502 Bad Gateway")
+    delivered.append(line)
+
+
+OR._exec_shell("printf 'q\\n'", {"notify": half})
+check("拒收条数写进收尾消息",
+      any("渠道拒收 1 条" in s for s in delivered), repr(delivered))
+
+print("== 背压：队列拥塞时命令变慢但内容不丢 ==")
+old_q = OR.STREAM_QUEUE_MAX
+OR.STREAM_QUEUE_MAX = 2      # 逼出拥塞
+try:
+    slow_got = []
+
+    def slow(line):
+        time.sleep(0.02)
+        slow_got.append(line)
+
+    OR._exec_shell("python3 -c \"print('b'*20000)\"", {"notify": slow})
+finally:
+    OR.STREAM_QUEUE_MAX = old_q
+check("拥塞下内容完整", "".join(slow_got).count("b") == 20000,
+      f"{''.join(slow_got).count('b')} 字符")
+check("拥塞下无丢弃提示", not any("未送达" in s for s in slow_got),
+      repr([s for s in slow_got if "未送达" in s]))
 
 print("== 无 notify：仍走一次性返回 ==")
 plain = OR._exec_shell("printf 'plain\\n'", {})
