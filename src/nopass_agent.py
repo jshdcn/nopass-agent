@@ -17,11 +17,13 @@
   python3 nopass_agent.py --mock
   printf '你好\n/sys df -h\n' | python3 nopass_agent.py --mock
 """
+import codecs
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 import requests
@@ -42,6 +44,7 @@ CHAT_SYSTEM_PROMPT = (
 SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
 SYS_CWD = "/opt/nopass-agent"
+STREAM_SLICE = 512     # 单行无换行时，攒到这么多字符就先切一段交出去
 
 HOME_FILE = "/var/lib/nopass-agent/home.json"
 
@@ -97,6 +100,126 @@ def _sys_shell(cmd, ctx):
     if r.returncode != 0:
         out += f"\n[exit={r.returncode}]"
     return out
+
+
+# 终端控制序列（CSI）：颜色、光标移动、清行等。剥掉只留可见文本。
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+class _StreamText:
+    """把子进程原始输出整理成纯文本：剥控制序列、回车刷行只留末段。
+
+    回车（\\r）在终端里是把光标移回行首覆盖重写，进度条就靠它原地刷新。
+    纯文本渠道没有覆盖能力，所以只保留最后一次刷到的内容，丢弃被覆盖的旧段。
+    不完整的行留在内部缓冲，等换行或收尾时再交出去。
+
+    但长日志常常一行几 KB 甚至不带换行，全扣在行缓冲里就等于不流式了。
+    因此提供 soft_limit：单行攒到这个长度就先切一段交出去（段间不加换行，
+    上层直接拼接仍是原文），保证无换行输出也能边产边推。
+    """
+
+    def __init__(self):
+        self._line = ""
+
+    def feed(self, raw, soft_limit=0):
+        """吃一段原始文本，返回已经可以立即发出去的可见文本。"""
+        parts = []
+        for ch in _ANSI_RE.sub("", raw):
+            if ch == "\r":
+                self._line = ""
+            elif ch == "\n":
+                parts.append(self._line + "\n")
+                self._line = ""
+            elif ch in ("\x07", "\x08"):
+                continue
+            else:
+                self._line += ch
+                if soft_limit and len(self._line) >= soft_limit:
+                    parts.append(self._line)
+                    self._line = ""
+        return "".join(parts).rstrip("\n")
+
+    def flush(self):
+        """收尾：把没有换行结尾的最后一段取出来。"""
+        line, self._line = self._line, ""
+        return line
+
+
+def _sys_shell_stream(cmd, ctx, sink):
+    """流式执行 /sys 命令，边跑边把可见文本交给 sink；返回收尾状态文本。
+
+    与 _sys_shell 同一套护栏（服务身份、SYS_CWD、关闭 stdin、SYS_TIMEOUT），
+    区别只有两点：输出边产边取；stderr 合进 stdout，顺序按真实产出时间排，
+    与终端里看到的顺序一致。
+
+    返回空串表示正常退出、无需额外提示；否则返回超时或退出码一行提示。
+    """
+    env = dict(os.environ)
+    # 会话上下文注入：/sys 里执行的脚本可据此知道"当前是哪个渠道、哪个会话"
+    channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
+    env["NOPASS_CHANNEL"] = channel_key
+    env["NOPASS_CHAT_ID"] = ctx.get("chat_id", "")
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            cwd=SYS_CWD,
+            env=env,
+        )
+    except Exception as exc:
+        return f"启动失败：{exc}"
+
+    assembler = _StreamText()
+    # 按块解码：多字节字符可能被管道切断，交给增量解码器拼回来
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def reader():
+        try:
+            while True:
+                # read1 只做一次底层读，有数据就返回，不等攒满缓冲区
+                raw = proc.stdout.read1(65536)
+                if not raw:
+                    break
+                text = assembler.feed(decoder.decode(raw), STREAM_SLICE)
+                if text:
+                    sink(text)
+            rest = decoder.decode(b"", True)
+            if rest:
+                text = assembler.feed(rest, STREAM_SLICE)
+                if text:
+                    sink(text)
+        except Exception as exc:
+            print(f"[执行层] 读取输出异常：{exc}", flush=True)
+        finally:
+            tail = assembler.flush()
+            if tail.strip():
+                sink(tail)
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    worker = threading.Thread(target=reader, daemon=True)
+    worker.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=SYS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        proc.wait()
+    worker.join(timeout=5)
+
+    if timed_out:
+        return f"命令超时（>{SYS_TIMEOUT}s），已终止。"
+    if proc.returncode:
+        return f"[exit={proc.returncode}]"
+    return ""
 
 
 def _run_cmd(cmd, timeout=300):
