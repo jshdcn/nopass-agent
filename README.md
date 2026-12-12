@@ -18,7 +18,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 | deb | 内容 |
 |---|---|
-| `python3-nopass-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `nopass-run` |
+| `python3-nopass-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `nopass-run`、三端共用的报文去重 `dedup` |
 | `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
@@ -107,13 +107,13 @@ git tag v0.1.0 && git push origin v0.1.0
 | 环境变量 | 模块需提供 | 不配时的行为 |
 |---|---|---|
 | `NOPASS_EXTENSION` | `handle(content, ctx)` 返回动作列表或 `None`；可选 `context(key, ctx)` 返回追加进 system prompt 的文本 | 没有扩展钩子，只有命令与聊天 |
-| `NOPASS_STORE` | `open_store()`，返回对象需有 `append` / `history` / `seen`；可选 `remember(key, msg_id, content)` / `recall(key, msg_id)` 提供消息索引 | 进程内存，重启即清 |
+| `NOPASS_STORE` | `open_store()`，返回对象需有 `append` / `history` | 进程内存，重启即清 |
 
 出口只有两种：模型整条回复就是命令 → 确认卡片（仅实现了卡片渲染的渠道发出）；其余 → 普通文本。不支持确认卡片的渠道不发确认件，也不附命令注解。
 
 确认接受后：命令记为 `user`（带【已执行命令】前缀）、结果记为 `assistant` 旁白（带【命令执行结果】前缀）回写会话历史，当条只回显结果，当下不再额外调模型；下一条消息进来时模型读历史即可看到上一步结果。拒绝不留痕、不调模型。
 
-引用回复：入站消息按消息 ID 登记进本地索引；用户 reply 某条旧消息时，编排层按 ID 反查本地留存正文，作为【引用消息】旁白拼进本轮用户消息。只做本地索引，不做远端 API 兜底；本地未命中时降级为提示"引用了一条更早的消息，本地未留存其原文"，不猜内容。报文内嵌了引用正文（如企微 quote）时优先使用。
+引用回复：被引用消息的原文由接入层归一化成 `reply_text` 上交往编排层——报文内嵌了正文就直接取（如企微 quote）；飞书在接入层按父消息 ID 拉取正文；编排层只把这段文本作为【引用消息】旁白拼进本轮用户消息，不感知任何消息 ID，也不做远端兜底。接入层取不到原文时不猜内容。报文去重同样在接入层完成，用各渠道自己的报文标识判重，不上交编排层。
 
 挂载失败一律回退并打日志，`/status` 会显示当前存储后端、扩展名与待确认条数。
 依赖方向是单向的：扩展依赖本体，本体不认识扩展。
@@ -121,7 +121,9 @@ git tag v0.1.0 && git push origin v0.1.0
 ## 测试
 
 ```bash
-python3 tests/test_orchestrator.py     # 44 项，离线，不碰任何真实渠道
+python3 tests/test_orchestrator.py     # 37 项，离线，不碰任何真实渠道
+python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
+python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 ```
 
 ## 依赖的 apt 包

@@ -35,6 +35,7 @@ from dotenv import load_dotenv
 
 from config import load_config
 from deliver import deliver
+from dedup import make_seen
 from feishu_card import build_confirm_card, parse_card_action
 from orchestrator import on_choice, respond
 
@@ -43,6 +44,10 @@ CHANNEL = "飞书"
 cfg = {}
 agent_name = ""
 _lark_client = None
+
+# 接入层自己防重投：报文 message_id 只在本渠道去重用，不上交编排层。
+# 飞书每条消息起独立线程处理，去重表带锁，检查与写入在临界区内完成。
+_seen = make_seen(lock=threading.Lock())
 
 
 def send_text(chat_id, text):
@@ -170,7 +175,11 @@ def handle_message(data):
         if not text:
             return
 
-        # 引用回复：原文不在本条正文里，反查后注入给编排层
+        msg_id = getattr(message, "message_id", "") or ""
+        if not _seen.first_seen(msg_id):
+            return
+
+        # 引用回复：原文不在本条正文里，反查后注入给编排层（编排层只收到拼好的文本）
         quoted = _fetch_message_text(_reply_target(message))
         if quoted:
             text = f"[Replying to: {quoted}]\n{text}"
@@ -188,7 +197,6 @@ def handle_message(data):
         actions = respond(text, {
             "cfg": cfg, "mock": False, "channel": CHANNEL,
             "chat_id": chat_id, "sender": sender, "allow_shell": True,
-            "event_id": getattr(message, "message_id", "") or "",
             # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
             "notify": lambda line: send_text(chat_id, line),
             # 本渠道已实现确认卡片渲染与回传，自报支持

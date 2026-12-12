@@ -26,9 +26,14 @@ from dingtalk_stream import AckMessage
 
 from config import load_config
 from deliver import deliver
+from dedup import make_seen
 from orchestrator import respond, texts
 
 CHANNEL = "钉钉"
+
+# 接入层自己防重投：长连接断线重连 / 上游超时重试会把同一条消息再推一遍。
+# 报文标识（msgId）只在本渠道内去重用，不上交给编排层。
+_seen = make_seen()
 
 
 def send_text(chat_id, text):
@@ -55,18 +60,20 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
             # 非文本消息（图片/文件等）暂不处理，直接确认，避免钉钉重推
             return AckMessage.STATUS_OK, "OK"
 
+        msg_id = getattr(incoming, "message_id", "") or ""
+        if not _seen.first_seen(msg_id):
+            return AckMessage.STATUS_OK, "OK"
+
         conv_id = incoming.conversation_id or incoming.sender_id or "default"
         sender = incoming.sender_nick or incoming.sender_id or ""
 
-        # 被引用消息：SDK 未映射引用字段，回原始报文兜底取。本地索引优先，
-        # 报文若内嵌了引用正文则一并交给编排层；不做远端回捞。
-        reply_id = ""
+        # 被引用消息：SDK 未映射引用字段，回原始报文兜底取。报文若内嵌了引用正文
+        # 就一并交给编排层；没有正文时不猜内容，也不把消息 ID 传进编排层。
         reply_text = ""
         raw = callback.data
         if isinstance(raw, dict):
             ref = raw.get("referenceMessage") or raw.get("referenceMsg") or {}
             if isinstance(ref, dict):
-                reply_id = ref.get("msgId") or ref.get("messageId") or ""
                 ref_text = ref.get("text") or {}
                 if isinstance(ref_text, dict):
                     reply_text = (ref_text.get("content") or "").strip()
@@ -75,8 +82,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         actions = await asyncio.to_thread(respond, text, {
             **self.ctx, "channel": CHANNEL, "chat_id": conv_id,
             "sender": sender, "allow_shell": True,
-            "event_id": getattr(incoming, "message_id", "") or "",
-            "reply_id": reply_id, "reply_text": reply_text,
+            "reply_text": reply_text,
             # 进度回报只能走 deliver：后台线程拿不到 session_webhook
             "notify": lambda line: send_text(
                 getattr(incoming, "sender_id", "") or conv_id, line),

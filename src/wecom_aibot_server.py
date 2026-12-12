@@ -29,10 +29,15 @@ from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
 
 from config import load_config
+from dedup import make_seen
 from orchestrator import respond, texts
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
+
+# 接入层自己防重投：body.msgid 是本次回调的唯一排重标志，只在本渠道去重用，
+# 不上交编排层；headers.req_id 只用于回复时透传关联请求，不参与判重。
+_seen = make_seen()
 
 # 给 deliver() 用的本地推送端点
 PUSH_SOCK = "/var/lib/nopass-agent/wecom.sock"
@@ -119,11 +124,15 @@ def main():
         content = content.strip()
         if not content:
             return
+        # body.msgid 是本次回调唯一排重标志；重复投递直接回，不进编排层
+        msgid = str(body.get("msgid") or "")
+        if not _seen.first_seen(msgid):
+            return
         # 只做单聊：会话 ID 就是对方 userid，与 deliver 的推送口径一致
         sender = (body.get("from", {}) or {}).get("userid", "")
         chat_id = sender or "default"
 
-        # 引用消息：quote 内嵌被引用正文（文本优先）；无正文时不猜内容
+        # 引用消息：quote 内嵌被引用正文（文本优先）；无正文时不猜内容，不传 ID
         quote = body.get("quote", {}) or {}
         reply_text = ""
         quote_text = quote.get("text", {}) or {}
@@ -145,7 +154,6 @@ def main():
         actions = await asyncio.to_thread(respond, content, {
             **ctx, "channel": CHANNEL, "chat_id": chat_id,
             "sender": sender, "allow_shell": True,
-            "event_id": str(body.get("msgid") or ""),
             "reply_text": reply_text,
             "notify": notify,
             # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
