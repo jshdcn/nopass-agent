@@ -25,7 +25,7 @@ import orchestrator as OR
 
 # 命令在临时目录里跑，不依赖部署路径
 NA.SYS_CWD = tempfile.mkdtemp(prefix="nopass-stream-")
-# 未送达记录也落在临时目录，测试不碰 /var/lib 的真实欠账
+# 未送达记录也落在临时目录，测试不碰 /var/lib 的真实存档
 OR.UNDELIVERED_FILE = os.path.join(NA.SYS_CWD, "undelivered.jsonl")
 OR.PUSH_RETRY_GAP = 0        # 重试不等待，保持测试快
 
@@ -177,7 +177,7 @@ check("异常时仍尝试过推送", len(calls) >= 1, repr(calls))
 
 print("== 渠道拒收：重试成功就当没发生过 ==")
 if os.path.exists(OR.UNDELIVERED_FILE):
-    os.remove(OR.UNDELIVERED_FILE)      # 隔离前面用例留下的欠账
+    os.remove(OR.UNDELIVERED_FILE)      # 隔离前面用例留下的存档
 state = {"n": 0}
 delivered = []
 
@@ -228,16 +228,6 @@ with open(OR.UNDELIVERED_FILE, encoding="utf-8") as f:
     raw = f.read()
 check("落盘保留了原文", "critical-line" in raw, repr(raw[-160:]))
 
-print("== 渠道恢复：下一次送达时补报历史欠账 ==")
-recover_ctx = {"notify": None, "channel": "测试", "chat_id": "dead-1"}
-back = []
-recover_ctx["notify"] = back.append
-OR._exec_shell("printf 'ok\\n'", recover_ctx)
-check("恢复后补报历史欠账",
-      any("此前未送达" in s for s in back), repr(back))
-check("补报里带出实际条数",
-      any(f"另有 {pending} 条" in s for s in back), repr(back))
-
 print("== 背压：队列拥塞时命令变慢但内容不丢 ==")
 old_q = OR.STREAM_QUEUE_MAX
 OR.STREAM_QUEUE_MAX = 2      # 逼出拥塞
@@ -250,7 +240,7 @@ try:
 
     OR._exec_shell(
         "python3 -c \"print('b'*20000)\"",
-        {"notify": slow, "channel": "背压", "chat_id": "bp-1"},   # 独立会话，隔离欠账
+        {"notify": slow, "channel": "背压", "chat_id": "bp-1"},   # 独立会话，隔离存档
     )
 finally:
     OR.STREAM_QUEUE_MAX = old_q

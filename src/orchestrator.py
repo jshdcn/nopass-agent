@@ -410,10 +410,10 @@ def _compact_undelivered():
 
 
 def _record_undelivered(ctx, text):
-    """渠道送不出去的内容落到磁盘，返回是否落盘成功。
+    """渠道送不出去的原文落盘留档。
 
-    消息送不出去时，靠同一条通道去解释"为什么没送到"是自欺——所以原文
-    先落盘，再由下一次能送达的时机补报。这是唯一不依赖该渠道的出口。
+    这是 SSH 登录服务器后能查的存档，不是待重发队列：渠道故障不做兜底，
+    也不会找机会把它再推一遍。
     """
     global _undelivered_writes
     rec = {"ts": int(time.time()), "key": _undelivered_key(ctx), "text": text}
@@ -424,10 +424,8 @@ def _record_undelivered(ctx, text):
         _undelivered_writes += 1
         if _undelivered_writes % 500 == 0:
             _compact_undelivered()
-        return True
     except Exception as exc:
         print(f"[编排层] 未送达内容落盘失败：{exc}", flush=True)
-        return False
 
 
 # ---------------------------------------------------------------- 执行
@@ -457,11 +455,9 @@ def _exec_shell(cmd, ctx):
     pending_bytes = 0
     emitted = False
     push_failed = 0     # 渠道拒收的条数（重试后仍失败）
-    push_saved = 0      # 其中已落盘留存的条数
     put_dropped = 0     # 队列长时间满、入队超时的条数
     stop = threading.Event()
     started = time.time()
-    hist_before = _pending_undelivered(ctx)   # 本轮开始前已有的欠账
 
     def split_bytes(text):
         """按 UTF-8 字节切成不超过 STREAM_PUSH_BYTES 的若干段，不切断字符。"""
@@ -516,12 +512,12 @@ def _exec_shell(cmd, ctx):
                 return False
 
     def pump():
-        """唯一的发送出口：串行取队列，送不出去就落盘，不影响命令继续跑。
+        """唯一的发送出口：串行取队列；送不出去的原文落盘留档，不影响命令继续跑。
 
-        队列排空后再补一条送达统计——计数必须等所有消息都尝试过才准。
-        这条统计同样可能送不出去，那就连它一起落盘，等渠道恢复再补报。
+        队列排空后补一条送达统计。统计若也送不出去，只记服务端日志——
+        渠道故障不做兜底，也不找时机跨次数补报。
         """
-        nonlocal push_failed, push_saved
+        nonlocal push_failed
         while True:
             item = outq.get()
             if item is None:
@@ -529,9 +525,7 @@ def _exec_shell(cmd, ctx):
             if not deliver(item):
                 with lock:
                     push_failed += 1
-                if _record_undelivered(ctx, item):
-                    with lock:
-                        push_saved += 1
+                _record_undelivered(ctx, item)
         with lock:
             failed = push_failed
             dropped = put_dropped
@@ -542,8 +536,7 @@ def _exec_shell(cmd, ctx):
             if dropped:
                 parts.append(f"队列拥塞丢弃 {dropped} 条")
             notice = "…（有内容未送达：" + "、".join(parts) + f"，原文见 {UNDELIVERED_FILE}）"
-            if not deliver(notice):
-                _record_undelivered(ctx, notice)
+            deliver(notice)
 
     def feed(text):
         """读线程回调：攒可见文本，够量立即交出去，不再等心跳。"""
@@ -601,9 +594,6 @@ def _exec_shell(cmd, ctx):
             final.append(tail.rstrip("\n"))
         if status:
             final.append(status)
-        # 之前送不出去的内容，趁着这次能送达一起交代清楚
-        if hist_before:
-            final.append(f"…（另有 {hist_before} 条此前未送达，原文见 {UNDELIVERED_FILE}）")
         if not final and not emitted:
             final.append("(无输出)")
         if final:
@@ -715,7 +705,7 @@ def cmd_status(ctx=None):
         f"- 确认卡片: {'支持' if ctx and _confirm_supported(ctx) else '不支持'}"
         f"（待确认 {waiting} 条）"
     )
-    # 渠道拒收的内容只能在磁盘上查，所以状态里常驻显示，不等推送机会
+    # 渠道拒收的内容只在磁盘存档；用户主动查 /status 时一并显示存档条数
     pending_undelivered = _pending_undelivered(ctx or {})
     if pending_undelivered:
         lines.append(
