@@ -405,6 +405,7 @@ def _compact_undelivered():
             return
         with open(UNDELIVERED_FILE, "w", encoding="utf-8") as f:
             f.writelines(lines[-UNDELIVERED_KEEP:])
+        os.chmod(UNDELIVERED_FILE, 0o600)   # 重写会把权限按 umask 重置，收紧回来
     except Exception as exc:
         print(f"[编排层] 压缩未送达记录失败：{exc}", flush=True)
 
@@ -419,8 +420,16 @@ def _record_undelivered(ctx, text):
     rec = {"ts": int(time.time()), "key": _undelivered_key(ctx), "text": text}
     try:
         os.makedirs(os.path.dirname(UNDELIVERED_FILE), exist_ok=True)
-        with open(UNDELIVERED_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        # 里面是命令原始输出，可能含 token、密码：只给属主读写
+        fd = os.open(UNDELIVERED_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)          # 存量文件也收紧，不只管新建
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                fd = None
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        finally:
+            if fd is not None:
+                os.close(fd)
         _undelivered_writes += 1
         if _undelivered_writes % 500 == 0:
             _compact_undelivered()
@@ -449,7 +458,8 @@ def _exec_shell(cmd, ctx):
         return _sys_shell(cmd, ctx)
 
     outq = queue.Queue(maxsize=STREAM_QUEUE_MAX)
-    lock = threading.Lock()
+    lock = threading.Lock()      # 计数与缓冲
+    orders = threading.Lock()    # 入队串行化，保证行序
     buf = []
     pending = 0
     pending_bytes = 0
@@ -479,37 +489,52 @@ def _exec_shell(cmd, ctx):
     def emit(text):
         """推送唯一入口：按单条字节上限切分后逐条入队，保证顺序。
 
+        feed（读线程）与 heartbeat（心跳线程）都会调进来，若不串行，两批的
+        分片会在队列里交错，行序就乱了。所以整段入队都在 orders 锁里做。
+
         队列满即阻塞，形成背压。只有等满 STREAM_PUT_WAIT 仍进不去时才放弃，
-        计一次丢弃——渠道挂死时不能把命令一起拖死。
+        计一次丢弃并落盘留档——渠道挂死时不能把命令一起拖死，但丢掉的原文
+        必须能在服务器上查到。
         """
         nonlocal put_dropped
         if not text:
             return
-        for piece in split_bytes(text):
-            deadline = time.time() + STREAM_PUT_WAIT
-            while True:
-                try:
-                    outq.put(piece, timeout=0.2)
-                    break
-                except queue.Full:
-                    if time.time() > deadline:
-                        with lock:
-                            put_dropped += 1
-                        print(f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节", flush=True)
+        with orders:
+            for piece in split_bytes(text):
+                deadline = time.time() + STREAM_PUT_WAIT
+                while True:
+                    try:
+                        outq.put(piece, timeout=0.2)
                         break
+                    except queue.Full:
+                        if time.time() > deadline:
+                            with lock:
+                                put_dropped += 1
+                            print(f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节", flush=True)
+                            _record_undelivered(ctx, piece)
+                            break
 
     def deliver(text):
-        """送达一条：抖动先重试一次，重试成功就当没发生过。"""
+        """送达一条：抖动先重试一次，重试成功就当没发生过。
+
+        失败有两种形态：渠道实现抛异常，或显式返回 False。后者必须当真，
+        否则 adapter 内部吞掉错误、这里只看异常，就永远统计不到拒收。
+        """
         for attempt in range(PUSH_RETRY + 1):
             try:
-                notify(text)
-                return True
+                res = notify(text)
             except Exception as exc:
                 if attempt < PUSH_RETRY:
                     time.sleep(PUSH_RETRY_GAP)
                     continue
                 print(f"[编排层] 进度回报失败（已重试）：{exc}", flush=True)
                 return False
+            if res is not False:
+                return True
+            if attempt < PUSH_RETRY:
+                time.sleep(PUSH_RETRY_GAP)
+        print("[编排层] 进度回报失败（渠道返回未送达，已重试）", flush=True)
+        return False
 
     def pump():
         """唯一的发送出口：串行取队列；送不出去的原文落盘留档，不影响命令继续跑。
@@ -598,8 +623,15 @@ def _exec_shell(cmd, ctx):
             final.append("(无输出)")
         if final:
             emit("\n".join(final))
-        outq.put(None)
+        # 结束哨兵同样不能无限等：渠道卡死、队列塞满时，卡在这里会让整条
+        # 命令线程挂住，60s 自保就失效了。投不进去由 daemon 线程随进程退出。
+        try:
+            outq.put(None, timeout=1)
+        except queue.Full:
+            print("[编排层] 结束哨兵未能入队，发送线程由进程退出回收", flush=True)
         sender.join(timeout=5)
+        if sender.is_alive():
+            print("[编排层] 发送线程仍在收尾，后续消息可能与本轮交错", flush=True)
     return ""
 
 

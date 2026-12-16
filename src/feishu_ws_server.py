@@ -51,10 +51,14 @@ _seen = make_seen(lock=threading.Lock())
 
 
 def send_text(chat_id, text):
-    """用应用身份往会话发一条文本。失败只记日志，不抛。"""
+    """用应用身份往会话发一条文本。返回是否送达。
+
+    编排层靠返回值统计拒收，所以必须如实返回，不能吞掉失败只记日志。
+    """
     ok, detail = deliver(CHANNEL, chat_id, text)
     if not ok:
         print(f"[飞书] 发送失败: {detail}", flush=True)
+    return ok
 
 
 def _send_card(chat_id, card_json):

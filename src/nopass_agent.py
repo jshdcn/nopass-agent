@@ -21,6 +21,7 @@ import codecs
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -102,8 +103,13 @@ def _sys_shell(cmd, ctx):
     return out
 
 
-# 终端控制序列（CSI）：颜色、光标移动、清行等。剥掉只留可见文本。
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# 终端控制序列：CSI（颜色、光标移动、清行）与 OSC（超链接、设标题）。
+# OSC 以 ESC ] 开头，由 BEL 或 ESC \ 结束，内容不能出现在纯文本渠道里。
+_ANSI_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC ... BEL / ST
+    r"|\x1b\[[0-9;?]*[ -/]*[@-~]"             # CSI
+    r"|\x1b[()][A-Za-z0-9]"                   # 字符集切换 ESC ( B
+)
 
 
 class _StreamText:
@@ -173,6 +179,7 @@ def _sys_shell_stream(cmd, ctx, sink):
             stdin=subprocess.DEVNULL,
             cwd=SYS_CWD,
             env=env,
+            start_new_session=True,   # 自成进程组，超时能连子进程一起收
         )
     except Exception as exc:
         return f"启动失败：{exc}"
@@ -215,7 +222,12 @@ def _sys_shell_stream(cmd, ctx, sink):
         proc.wait(timeout=SYS_TIMEOUT)
     except subprocess.TimeoutExpired:
         timed_out = True
-        proc.kill()
+        # 只杀 shell 会留下后台子进程攥着管道，读线程就一直等不到 EOF。
+        # 命令跑在独立进程组里，整组一起收，才谈得上"到点终止"。
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            proc.kill()
         proc.wait()
     worker.join(timeout=5)
 

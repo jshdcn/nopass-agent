@@ -95,9 +95,12 @@ git tag v0.1.0 && git push origin v0.1.0
   **输出总量不设上限**：服务器产出多少就回显多少。渠道推得慢时由有界队列
   形成背压，命令随之变慢但不会被杀、内容不丢。
   渠道拒收的内容不静默消失：单条先重试一次，仍失败则原文落到
-  `/var/lib/nopass-agent/undelivered.jsonl` 作为故障留档，登录服务器可查；
-  `/status` 显示该存档里本会话的条数。渠道本身故障不做兜底——不探测、
-  不重试补报、不跨渠道改投，也不靠坏掉的通道解释自己为什么没送到。
+  `/var/lib/nopass-agent/undelivered.jsonl`（0600，可能含命令输出里的凭据）
+  作为故障留档，登录服务器可查；`/status` 显示该存档里本会话的条数。
+  **adapter 契约**：`notify(text)` 必须返回是否送达——抛异常或返回 `False`
+  都算失败。只 print 不返回，编排层就统计不到拒收，等于静默丢失。
+  渠道本身故障不做兜底——不探测、不重试补报、不跨渠道改投，
+  也不靠坏掉的通道解释自己为什么没送到。
   无输出的长命令仍每 20 秒报一次「仍在执行，已 N 秒」。**仅个人助理渠道开放**
   （wxbot 等对外渠道一律关闭），白名单 `AGENT_SYS_ALLOWED_USERS` 按 sender
   实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
@@ -135,7 +138,7 @@ git tag v0.1.0 && git push origin v0.1.0
 python3 tests/test_orchestrator.py     # 37 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
-python3 tests/test_stream_echo.py     # 40 项，流式回显、背压、不丢内容与未送达留档
+python3 tests/test_stream_echo.py     # 42 项，流式回显、背压、不丢内容与未送达留档
 ```
 
 ## 依赖的 apt 包

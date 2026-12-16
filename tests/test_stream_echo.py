@@ -211,9 +211,28 @@ check("拒收条数写进收尾消息",
 check("收尾消息给出原文路径",
       any(OR.UNDELIVERED_FILE in s for s in delivered2), repr(delivered2))
 
+print("== 渠道返回 False（不抛异常）也算拒收 ==")
+false_ctx = {"notify": None, "channel": "测试", "chat_id": "false-1"}
+false_got = []
+
+
+def returns_false(line):
+    """真实 adapter 的形态：内部吞掉错误，只如实返回 False。"""
+    false_got.append(line)
+    return False
+
+
+false_ctx["notify"] = returns_false
+OR._exec_shell("printf 'silent-loss\\n'", false_ctx)
+check("返回 False 的内容已落盘",
+      OR._pending_undelivered(false_ctx) >= 1,
+      f"{OR._pending_undelivered(false_ctx)} 条")
+check("返回 False 也要在收尾如实交代",
+      any("渠道拒收" in s.split("silent-loss")[-1] for s in false_got),
+      repr(false_got[-2:]))
+
 print("== 渠道全程挂死：原文落盘，不靠坏通道解释 ==")
 dead_got = []
-
 
 def dead(line):
     dead_got.append(line)
