@@ -9,7 +9,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 1. **自有代码是核心资产**：稳定的自有代码打成 deb 长线维护（版本化、可升级可回滚），
    apt/snap 是公共设施层。
-2. **LLM 零工具、零执行能力**：聊天通道只产文本；一切管理动作走 `/sys` 带外命令，
+2. **LLM 零工具、零执行能力**：聊天通道只产文本；管理动作走 `/sys` 带外命令，只读观察走 `/probe` 受控探测，
    在入口处硬编码匹配，模型看不到也调不到。
 3. **全部出站长连接**：企微 WS / 钉钉 Stream / 飞书 WebSocket，无公网入口、无回调加解密。
 4. **调度用系统 cron**（`/etc/cron.d/` + `CRON_TZ=Asia/Shanghai`），不自造调度器。
@@ -18,7 +18,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 | deb | 内容 |
 |---|---|
-| `python3-nopass-agent` | 主体：chat 核心、`/sys` 命令、定时任务执行器 `nopass-run`、三端共用的报文去重 `dedup` |
+| `python3-nopass-agent` | 主体：chat 核心、`/sys` 命令、`/probe` 受控探测、定时任务执行器 `nopass-run`、三端共用的报文去重 `dedup` |
 | `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
@@ -112,6 +112,18 @@ git tag v0.1.0 && git push origin v0.1.0
   （没有 `notify` 的调用方——脚本或扩展直接调 `respond`——走一次性返回，
   仍截断 4096 字符；那条路径用 `capture_output` 全量入内存，截断是防 OOM
   自保，不是防消息过长。三端 adapter 与本地 REPL 都带 `notify`，都走流式。）
+- `/probe <只读观察命令>` — 受控探测：与 `/sys` 分开，在独立 systemd 临时单元里跑。
+  隔离属性：`DynamicUser=yes`（跑完即回收，不留静态账号）、`PrivateTmp=yes`（只写私有
+  tmpfs）、`NoNewPrivileges=yes`、`ProtectSystem=strict`，配置/状态目录以只读形式豁免
+  （`/opt/nopass-agent`、`/etc/nopass-agent`、`/var/lib/nopass-agent`）。网络不隔离，
+  留宿主 netns，外联由模型端点侧控制。命令首词必须在只读观察白名单内（ps、free、df、
+  systemctl、journalctl、tail、cat、grep、ls、ss、lsof 等），写盘、装包、改配置、提权
+  一律拒绝；隔离由临时单元兜底，白名单只是能力收窄。超时 60s、输出截断 4096 字符。
+  隔离进程不继承服务环境，只给最小 PATH 与会话上下文，AI key 等变量不带进沙箱。
+  模型提议走现有确认卡片，接受后在隔离单元执行；直连 `/probe` 同样过白名单与隔离，
+  渠道级开关 `allow_shell` 控制是否开放，不复用 `/sys` 的发送者白名单。
+  临时单元由本体经免密 sudo 起系统级 transient service；启动失败如实返回，不降级成
+  服务身份直跑。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
   `/etc/cron.d/nopass-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
   和 `/var/lib/nopass-agent/jobs/<名>.txt`（提示词）。执行器 `/usr/bin/nopass-run <名>`
@@ -140,7 +152,7 @@ git tag v0.1.0 && git push origin v0.1.0
 ## 测试
 
 ```bash
-python3 tests/test_orchestrator.py     # 37 项，离线，不碰任何真实渠道
+python3 tests/test_orchestrator.py     # 54 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档

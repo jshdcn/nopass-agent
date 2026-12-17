@@ -33,10 +33,11 @@ from config import load_config
 
 CHAT_SYSTEM_PROMPT = (
     "你是一个自然、友好、简洁的通用聊天助手。\n"
-    "你有一个 /sys 带外命令通道：当用户需要执行服务器操作（查状态、看日志、"
-    "管理定时任务等）时，生成完整的 /sys 命令让用户复制发送，系统会以用户身份"
-    "执行并回显输出：\n"
-    "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status nopass-agent\n"
+    "你有两个带外命令通道：\n"
+    "- /sys <任意 shell 命令>   以服务器身份执行，供授权运维使用，"
+    "如 /sys df -h、/sys systemctl status nopass-agent\n"
+    "- /probe <只读观察命令>   在隔离身份下执行，只允许查看状态、日志、进程、"
+    "端口等只读信息，不允许写盘、装软件或改配置；如 /probe ps aux、/probe free -m\n"
     "- /sethome       把当前会话设为推送/运维主渠道\n"
     "- /update        从 GitHub 拉最新代码，重打包 deb 并安装\n"
     "- /status        查看服务运行状态\n"
@@ -46,6 +47,17 @@ SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
 SYS_CWD = "/opt/nopass-agent"
 STREAM_SLICE = 512     # 单行无换行时，攒到这么多字符就先切一段交出去
+
+# 受控探测：在独立的 systemd 临时单元里跑，动态用户、私有 tmpfs、禁提权，
+# 持久化目录只读。探测只做只读观察，不落地任何产物。
+SANDBOX_TIMEOUT = 60
+SANDBOX_MAX_OUTPUT = 4096
+SANDBOX_READ_ONLY_PATHS = (
+    "/opt/nopass-agent",
+    "/etc/nopass-agent",
+    "/var/lib/nopass-agent",
+)
+SANDBOX_UNIT_PREFIX = "nopass-sandbox"
 
 HOME_FILE = "/var/lib/nopass-agent/home.json"
 
@@ -243,6 +255,78 @@ def _run_cmd(cmd, timeout=300):
         cmd, shell=True, capture_output=True, text=True,
         timeout=timeout, stdin=subprocess.DEVNULL, cwd=SYS_CWD,
     )
+
+
+def _sandbox_shell(cmd, ctx):
+    """在独立 systemd 临时单元里跑一条受控探测命令。
+
+    与 /sys 带外通道的区别：/sys 以服务身份（ubuntu）直接执行，留给授权人；
+    这里走 systemd 动态用户，跑完即回收，且：
+      - DynamicUser=yes：用完即销，不留静态账号
+      - PrivateTmp=yes：只在私有 tmpfs 里写，不落持久化目录
+      - NoNewPrivileges=yes：禁止提权
+      - 持久化目录以只读挂载：读配置/日志/状态放开，写不进去
+      - 网络不隔离：留宿主 netns，外联由模型端点侧控制
+    临时单元由本体经免密 sudo 起系统级 transient service；命令只做只读观察。
+    执行失败（无 sudo、systemd 不可用、启动超时等）如实返回错误文本，不降级成
+    服务身份直跑。
+    """
+    # 不继承服务环境：避免把 AI key 等敏感变量带进隔离进程，只注入最小 PATH 与会话上下文。
+    env = {"PATH": "/usr/bin:/bin"}
+    channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
+    env["NOPASS_CHANNEL"] = channel_key
+    env["NOPASS_CHAT_ID"] = ctx.get("chat_id", "")
+
+    properties = [
+        "DynamicUser=yes",
+        "PrivateTmp=yes",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateDevices=yes",
+    ]
+    # strict 模式下整棵根目录只读；把需要读的配置/状态目录从保护里豁免出来，
+    # 仍以只读形式挂回，读放开、写不进去。
+    for path in SANDBOX_READ_ONLY_PATHS:
+        properties.append(f"ReadOnlyPaths={path}")
+
+    unit = f"{SANDBOX_UNIT_PREFIX}-{os.getpid()}-{time.time_ns() % 100000}"
+    props = " ".join(f"-p {p}" for p in properties)
+    # 命令经 /bin/sh -c 进临时单元；stdin 关闭，环境只注入会话上下文。
+    shell_cmd = "/bin/sh -c " + _quote(cmd)
+    launch = (
+        f"sudo systemd-run --unit={unit} --pipe --wait --quiet {props} "
+        f"--working-directory={SYS_CWD} {shell_cmd}"
+    )
+    try:
+        r = subprocess.run(
+            launch,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=SANDBOX_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return f"受控探测超时（>{SANDBOX_TIMEOUT}s），已终止。"
+    except Exception as exc:
+        return f"受控探测启动失败：{exc}"
+
+    out = r.stdout
+    if r.stderr:
+        out += "\n[stderr]\n" + r.stderr
+    out = out.strip() or "(无输出)"
+    if len(out) > SANDBOX_MAX_OUTPUT:
+        out = out[:SANDBOX_MAX_OUTPUT] + f"\n…（输出超过 {SANDBOX_MAX_OUTPUT} 字符，已截断）"
+    if r.returncode != 0:
+        out += f"\n[exit={r.returncode}]"
+    return out
+
+
+def _quote(cmd):
+    """把 shell 命令包成 systemd-run 实参里的单引号字符串。"""
+    return "'" + cmd.replace("'", "'\"'\"'") + "'"
 
 
 def _load_home():

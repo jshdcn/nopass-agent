@@ -2,6 +2,7 @@ import importlib
 import os
 import sys
 import tempfile
+import time
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -258,6 +259,67 @@ boom.append = lambda *a: (_ for _ in ()).throw(RuntimeError("后端抖动"))
 r = O.respond("x", ctx(confirm_supported=True))
 res = O.on_choice(ctx(confirm_supported=True), r[0]["id"])
 check("回写失败仍回显命令结果", len(res) == 1 and "boom" in res[0]["text"], res)
+
+print("== 受控探测 ==")
+reset()
+sandbox_calls = []
+
+
+def fake_sandbox(cmd, ctx):
+    sandbox_calls.append(cmd)
+    return f"[sandbox] {cmd}"
+
+
+O._sandbox_shell = fake_sandbox
+
+# 直连 /probe：白名单内命令进隔离单元
+r = O.respond("/probe free -m", ctx())
+check("白名单内命令走受控探测", len(r) == 1 and "[sandbox] free -m" in r[0]["text"], r)
+check("隔离单元收到原命令", sandbox_calls == ["free -m"], sandbox_calls)
+
+# 白名单外命令拒绝，不进隔离单元
+r = O.respond("/probe apt-get install cowsay", ctx())
+check("白名单外命令拒绝", len(r) == 1 and "不在受控探测允许" in r[0]["text"], r)
+check("拒绝时不调隔离单元", sandbox_calls == ["free -m"], sandbox_calls)
+
+# 提议解析：/probe 与 /sys 各自归类，混合不算提议
+check("probe 提议归类", O._proposed("/probe ps aux") == ("probe", "/probe ps aux"))
+check("sys 提议归类", O._proposed("/sys df -h") == ("sys", "/sys df -h"))
+check("混解释文字不算提议", O._proposed("我看下 /probe ps aux 可以吗") is None)
+check("混两条通道不算提议", O._proposed("/sys df -h\n/probe ps aux") is None)
+
+# 模型提议 /probe，确认卡片登记为 probe；接受后在隔离单元执行并回写历史
+reset()
+O._sandbox_shell = fake_sandbox
+sandbox_calls.clear()
+STATE["out"] = "/probe ps aux"
+r = O.respond("看下进程", ctx(confirm_supported=True))
+check("probe 提议出确认卡片", len(r) == 1 and r[0]["type"] == "confirm", r)
+pid = r[0]["id"]
+kind = O._PENDING[pid][0]
+check("pending 登记为 probe", kind == "probe", kind)
+
+res = O.on_choice(ctx(confirm_supported=True), pid)
+hist = O.store().history("飞书:oc_1")
+check("接受后在隔离单元执行", sandbox_calls == ["ps aux"], sandbox_calls)
+check("probe 命令入历史", any(x["role"] == "user" and "【已执行命令】/probe ps aux" in x["content"] for x in hist), hist)
+check("probe 结果入历史", any(x["role"] == "assistant" and "【命令执行结果】" in x["content"] and "ps aux" in x["content"] for x in hist), hist)
+check("当条只回显探测结果", len(res) == 1 and "[sandbox] ps aux" in res[0]["text"], res)
+
+# 白名单判定：首命令 basename 必须在清单内
+check("白名单放行只读命令", O._probe_allowed("journalctl -u nopass-agent"))
+check("白名单拒绝写操作", not O._probe_allowed("echo x >> /etc/hosts"))
+
+# pending 过期回收：时间戳在元组第 3 位，过期后被清掉
+reset()
+STATE["out"] = "/sys echo ttl"
+r = O.respond("x", ctx(confirm_supported=True))
+pid = r[0]["id"]
+with O._PENDING_LOCK:
+    O._PENDING[pid] = (O._PENDING[pid][0], O._PENDING[pid][1], time.time() - 9999,
+                       O._PENDING[pid][3], O._PENDING[pid][4], O._PENDING[pid][5])
+O._prune_pending()
+check("过期 pending 被回收", pid not in O._PENDING, list(O._PENDING))
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")

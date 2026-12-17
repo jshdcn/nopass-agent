@@ -39,11 +39,14 @@ from nopass_agent import (
     chat,
     _load_home,
     _run_cmd,
+    _sandbox_shell,
     _sys_shell,
     _sys_shell_stream,
 )
 
 COMMAND_PREFIX = "/sys"
+# 受控探测前缀：模型提议在隔离身份下跑只读观察命令，与 /sys 带外通道分开。
+PROBE_PREFIX = "/probe"
 # 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令。
 OP_COMMANDS = ("/sethome", "/update", "/status")
 HEARTBEAT_SEC = 20      # 长命令无输出时的保底回报间隔
@@ -66,6 +69,15 @@ PUSH_RETRY = 1              # 渠道抖动时重试次数，重试成功就不�
 PUSH_RETRY_GAP = 0.5        # 重试间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
+
+# 受控探测允许的只读观察命令。这是能力白名单（硬隔离由 systemd 临时单元兜底）：
+# 只放行查状态、看日志、读配置/进程/端口这类只读操作；不在清单内的命令即便过了
+# 确认也拒绝。写盘、装包、改配置、提权一律不进清单。
+PROBE_ALLOWED = (
+    "ps", "top", "free", "df", "uptime", "who", "w", "last",
+    "systemctl", "journalctl", "tail", "head", "cat", "grep", "ls", "lsof",
+    "ss", "netstat", "env", "uname", "hostname", "date", "id",
+)
 
 UPDATE_DIR = "/var/lib/nopass-agent/repo"
 DEB_OUT = "/var/lib/nopass-agent/debs"
@@ -250,9 +262,10 @@ def respond(content, ctx):
     _append_history(key, "user", user_message)
     _append_history(key, "assistant", out)
 
-    proposed = _proposed_command(out)
+    proposed = _proposed(out)
     if proposed and ctx.get("confirm_supported"):
-        return [confirm(_pend(proposed, ctx), proposed)]
+        kind, cmd = proposed
+        return [confirm(_pend(kind, cmd, ctx), cmd)]
 
     # 非命令的普通聊天，原样发出；命令在不支持确认件的渠道不附注解、不降级成文本。
     return [text(out)]
@@ -280,20 +293,23 @@ _PENDING_LOCK = threading.Lock()
 def _prune_pending():
     now = time.time()
     for pid, item in list(_PENDING.items()):
-        if now - item[1] > PENDING_TTL:
+        if now - item[2] > PENDING_TTL:
             del _PENDING[pid]
     while len(_PENDING) > PENDING_LIMIT:
-        oldest = min(_PENDING, key=lambda p: _PENDING[p][1])
+        oldest = min(_PENDING, key=lambda p: _PENDING[p][2])
         del _PENDING[oldest]
 
 
-def _pend(cmd, ctx):
-    """登记一条待确认命令，返回取件 id。只应在能力检查通过后调用。"""
+def _pend(kind, cmd, ctx):
+    """登记一条待确认动作，返回取件 id。只应在能力检查通过后调用。
+
+    kind: "sys" 走 /sys 带外通道（服务身份）；"probe" 走隔离临时单元（动态用户）。
+    """
     with _PENDING_LOCK:
         _prune_pending()
         pid = uuid.uuid4().hex[:8]
         _PENDING[pid] = (
-            cmd, time.time(), ctx.get("channel", ""),
+            kind, cmd, time.time(), ctx.get("channel", ""),
             ctx.get("chat_id", ""), ctx.get("sender", ""),
         )
     return pid
@@ -313,12 +329,12 @@ def _append_history(key, role, content):
 
 
 def on_choice(ctx, choice_id, accept=True):
-    """按钮回传。只执行本会话登记过的那条命令，不接受任何渠道回传的命令正文。"""
+    """按钮回传。只执行本会话登记过的那条动作，不接受任何渠道回传的命令正文。"""
     with _PENDING_LOCK:
         item = _PENDING.pop(choice_id, None)
     if item is None or not accept:
         return []
-    cmd, ts, channel, chat_id, sender = item
+    kind, cmd, ts, channel, chat_id, sender = item
     if time.time() - ts > PENDING_TTL:
         return []
     if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
@@ -327,8 +343,11 @@ def on_choice(ctx, choice_id, accept=True):
     if sender and ctx.get("sender") and sender != ctx.get("sender"):
         print("[编排层] 丢弃他人代点的确认请求", flush=True)
         return []
-    # 走 match_shell 而不是直接跑 shell：确认件不能绕过授权与渠道开关
-    result = match_shell(cmd, ctx) or ""
+    if kind == "probe":
+        result = _exec_probe(cmd, ctx) or ""
+    else:
+        # 走 match_shell 而不是直接跑 shell：确认件不能绕过授权与渠道开关
+        result = match_shell(cmd, ctx) or ""
     # 命令与结果回写历史：命令记为 user（旁白前缀），结果记为 assistant 旁白，
     # 避免中段 system 角色被非首位 system 透传的供应商拒掉；当下不再额外调模型。
     # 流式模式下结果已经推完、这里拿到空串，历史记一句旁白留痕。
@@ -343,27 +362,31 @@ def on_choice(ctx, choice_id, accept=True):
 
 _FENCE_WHOLE = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)\n?```", re.S)
 _CMD_LINE = re.compile(
-    r"^(?:" + "|".join(re.escape(c) for c in (COMMAND_PREFIX,) + OP_COMMANDS) + r")(?:\s|$)"
+    r"^(?:" + "|".join(re.escape(c) for c in (COMMAND_PREFIX, PROBE_PREFIX) + OP_COMMANDS) + r")(?:\s|$)"
 )
 
 
-def _proposed_command(out):
-    """整条回复就是命令时返回命令文本，否则空串。
+def _proposed(out):
+    """整条回复就是一条命令时返回 (kind, 命令文本)，否则 None。
 
+    kind: "sys" 对应 /sys 带外通道；"probe" 对应 /probe 受控探测。
     认两种形态：整条是裸命令（可多行）、整条被一个代码块包裹（块内全是命令）。
     真正的判断依据是「整条」，不是「以什么开头」——夹杂解释文字的不算提议。
     """
     text = (out or "").strip()
     if not text:
-        return ""
+        return None
     m = _FENCE_WHOLE.fullmatch(text)
     body = m.group(1).strip() if m else text
     lines = [l.strip() for l in body.splitlines() if l.strip()]
     if not lines or not all(_CMD_LINE.match(l) for l in lines):
-        return ""
-    if all(l == COMMAND_PREFIX for l in lines):
-        return ""       # 只写了 /sys 没跟命令，不算提议
-    return "\n".join(lines)
+        return None
+    prefix = PROBE_PREFIX if lines[0].startswith(PROBE_PREFIX) else COMMAND_PREFIX
+    if not all(l.startswith(prefix) for l in lines):
+        return None       # 两条通道混在一条提议里，不算合法提议
+    if all(l == prefix for l in lines):
+        return None       # 只写了前缀没跟命令，不算提议
+    return ("probe" if prefix == PROBE_PREFIX else "sys", "\n".join(lines))
 
 
 # ---------------------------------------------------------------- 未送达
@@ -691,6 +714,28 @@ def _deny_message():
 # ---------------------------------------------------------------- 命令
 
 
+def _probe_allowed(cmd):
+    """受控探测命令能力白名单：取首条命令名，必须在只读观察清单内。
+
+    只做能力收窄，不替代隔离——硬隔离由 systemd 临时单元（动态用户、私有 tmpfs、
+    只读持久化目录、NoNewPrivileges）兜底。复合命令（管道、&&、;、子 shell）不做
+    逐条拆解，首命令不在清单内即拒绝，避免黑名单式组合逃逸。
+    """
+    head = cmd.strip().split()[0] if cmd.strip() else ""
+    head = os.path.basename(head)
+    return head in PROBE_ALLOWED
+
+
+def _exec_probe(cmd, ctx):
+    """在隔离临时单元里跑一条受控探测命令；失败如实返回，不降级成服务身份直跑。"""
+    bare = cmd.strip()
+    if bare.startswith(PROBE_PREFIX):
+        bare = bare[len(PROBE_PREFIX):].strip()
+    if not _probe_allowed(bare):
+        return "该操作不在受控探测允许的只读观察范围内，已拒绝。"
+    return _sandbox_shell(bare, ctx)
+
+
 def match_shell(text, ctx):
     """/sys 通道。返回执行结果文本；非 /sys 消息返回 None（走聊天）。"""
     text = (text or "").strip()
@@ -843,7 +888,7 @@ def cmd_update():
 
 
 def match_command(content, ctx):
-    """命令总入口：/sys shell + /sethome + /update + /status。
+    """命令总入口：/sys shell + /probe 受控探测 + /sethome + /update + /status。
 
     全部不进 LLM；除 /status 的只读性外，均需渠道开放（allow_shell）且
     发送者在白名单。返回结果文本；非命令消息返回 None（走聊天）。
@@ -851,6 +896,13 @@ def match_command(content, ctx):
     content = (content or "").strip()
     if content.startswith(COMMAND_PREFIX):
         return match_shell(content, ctx)
+    if content.startswith(PROBE_PREFIX):
+        if not ctx.get("allow_shell"):
+            return "受控探测未在此渠道开放。"
+        cmd = content[len(PROBE_PREFIX):].strip()
+        if not cmd:
+            return "用法：/probe <只读观察命令>，如 /probe ps aux、/probe free -m。"
+        return _exec_probe(cmd, ctx)
 
     known = OP_COMMANDS
     if not any(content == k or content.startswith(k + " ") for k in known):
