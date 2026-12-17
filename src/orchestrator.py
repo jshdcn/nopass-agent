@@ -26,6 +26,7 @@
 import glob
 import json
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -39,12 +40,30 @@ from nopass_agent import (
     _load_home,
     _run_cmd,
     _sys_shell,
+    _sys_shell_stream,
 )
 
 COMMAND_PREFIX = "/sys"
 # 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令。
 OP_COMMANDS = ("/sethome", "/update", "/status")
-HEARTBEAT_SEC = 20      # 长命令进度回报间隔
+HEARTBEAT_SEC = 20      # 长命令无输出时的保底回报间隔
+STREAM_PUSH_CHARS = 4096  # 流式回显攒够这么多字符就触发一次推送
+# 单条推送的字节上限。4096 字符按中文 UTF-8 算约 12KB，会超过钉钉（2048 字节）
+# 和企微（智能机器人 2048 字节 / 群机器人 markdown 4096 字节）的单条限制，
+# 所以推送前按字节再切一刀，取三端最小安全值。
+STREAM_PUSH_BYTES = 2048
+# 队列最多缓存的条数。满了之后读线程阻塞在这里，压力顺着管道传回命令，
+# 命令只是变慢、不会被杀，已产出的内容一条不丢。
+STREAM_QUEUE_MAX = 256
+# 单条入队的最长等待。渠道彻底挂死时不再无限等，记一次丢弃并在收尾时明示；
+# 这是自保，不是策略。
+STREAM_PUT_WAIT = 60
+# 未送达内容的落地文件。渠道拒收时唯一不依赖该渠道的存储：消息送不出去，
+# 原文至少还在磁盘上，下一次有机会再告诉用户。
+UNDELIVERED_FILE = "/var/lib/nopass-agent/undelivered.jsonl"
+UNDELIVERED_KEEP = 2000     # 压缩时保留的最近条数
+PUSH_RETRY = 1              # 渠道抖动时重试次数，重试成功就不用惊动用户
+PUSH_RETRY_GAP = 0.5        # 重试间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
@@ -209,7 +228,8 @@ def respond(content, ctx):
 
     command_out = match_command(content, ctx)
     if command_out is not None:
-        return [text(command_out)]
+        # 空串表示内容已经流式推完，本层不再补发
+        return [text(command_out)] if command_out else []
 
     ext = extension()
     handler = getattr(ext, "handle", None) if ext is not None else None
@@ -311,9 +331,14 @@ def on_choice(ctx, choice_id, accept=True):
     result = match_shell(cmd, ctx) or ""
     # 命令与结果回写历史：命令记为 user（旁白前缀），结果记为 assistant 旁白，
     # 避免中段 system 角色被非首位 system 透传的供应商拒掉；当下不再额外调模型。
+    # 流式模式下结果已经推完、这里拿到空串，历史记一句旁白留痕。
     _append_history(key=_session_key(ctx), role="user", content=f"【已执行命令】{cmd}")
-    _append_history(key=_session_key(ctx), role="assistant", content=f"【命令执行结果】{result}")
-    return [text(result)]
+    _append_history(
+        key=_session_key(ctx),
+        role="assistant",
+        content=f"【命令执行结果】{result or '（已流式回显到当前会话）'}",
+    )
+    return [text(result)] if result else []
 
 
 _FENCE_WHOLE = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)\n?```", re.S)
@@ -341,30 +366,295 @@ def _proposed_command(out):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- 未送达
+
+_undelivered_writes = 0
+# 追加来自 pump / reader / 心跳三类线程，压缩是截断重写同一文件：
+# 不加锁就可能一边追加一边被重写覆盖，恰好丢掉唯一的存档。全程串行。
+_undelivered_lock = threading.RLock()
+
+
+def _undelivered_key(ctx):
+    return f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
+
+
+# 每条 /sys 各有一个发送线程，两条长命令重叠时会同时打同一会话。
+# 按会话串行化 notify，才真正兑现"不并发打渠道、消息不乱序"。
+_send_locks = {}
+_send_locks_guard = threading.Lock()
+
+
+def _send_lock(ctx):
+    key = _undelivered_key(ctx)
+    with _send_locks_guard:
+        lk = _send_locks.get(key)
+        if lk is None:
+            lk = _send_locks[key] = threading.Lock()
+        return lk
+
+
+def _pending_undelivered(ctx):
+    """统计当前会话在通道之外留存的未送达条数。"""
+    key = _undelivered_key(ctx)
+    count = 0
+    try:
+        with _undelivered_lock:          # 避开压缩重写的中间态
+            with open(UNDELIVERED_FILE, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        if json.loads(line).get("key") == key:
+                            count += 1
+                    except Exception:
+                        continue
+    except FileNotFoundError:
+        return 0
+    except Exception as exc:
+        print(f"[编排层] 读取未送达记录失败：{exc}", flush=True)
+    return count
+
+
+def _compact_undelivered():
+    """文件过大时只留最近若干条，避免长期运行无限增长。调用方持锁。"""
+    try:
+        with open(UNDELIVERED_FILE, encoding="utf-8") as f:
+            lines = [l for l in f if l.strip()]
+        if len(lines) <= UNDELIVERED_KEEP:
+            return
+        with open(UNDELIVERED_FILE, "w", encoding="utf-8") as f:
+            f.writelines(lines[-UNDELIVERED_KEEP:])
+        os.chmod(UNDELIVERED_FILE, 0o600)   # 重写会把权限按 umask 重置，收紧回来
+    except Exception as exc:
+        print(f"[编排层] 压缩未送达记录失败：{exc}", flush=True)
+
+
+def _record_undelivered(ctx, text):
+    """渠道送不出去的原文落盘留档。
+
+    这是 SSH 登录服务器后能查的存档，不是待重发队列：渠道故障不做兜底，
+    也不会找机会把它再推一遍。
+    """
+    global _undelivered_writes
+    rec = {"ts": int(time.time()), "key": _undelivered_key(ctx), "text": text}
+    try:
+        os.makedirs(os.path.dirname(UNDELIVERED_FILE), exist_ok=True)
+        with _undelivered_lock:
+            # 里面是命令原始输出，可能含 token、密码：只给属主读写
+            fd = os.open(UNDELIVERED_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)      # 存量文件也收紧，不只管新建
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    fd = None
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            _undelivered_writes += 1
+            if _undelivered_writes % 500 == 0:
+                _compact_undelivered()
+    except Exception as exc:
+        print(f"[编排层] 未送达内容落盘失败：{exc}", flush=True)
+
+
 # ---------------------------------------------------------------- 执行
 
 
 def _exec_shell(cmd, ctx):
-    """执行 /sys 命令。长命令每 HEARTBEAT_SEC 秒回报一次，文案不含命令内容。"""
+    """执行 /sys 命令；渠道支持进度回报时改为流式回显。
+
+    notify 可调用时走流式：输出边产边推，三个条件谁先到就推哪次——
+    攒够 STREAM_PUSH_CHARS 字符、满 HEARTBEAT_SEC 秒、命令结束。
+    推送由单独线程串行消费队列，保证消息顺序，也避免多线程并发打渠道。
+    没有 notify 的调用方（脚本或扩展直接调 respond）仍走一次性返回的老路径；
+    三端 adapter 与本地 REPL 都提供了 notify，实际都走流式。
+
+    输出总量不设上限：服务器产出多少就回显多少。渠道推得慢时由有界队列
+    形成背压，命令随之变慢但不会被杀、内容也不丢。
+
+    流式模式下内容已经边产边推完，函数返回空串，上层不会再发一遍。
+    """
     notify = ctx.get("notify")
     if not callable(notify):
         return _sys_shell(cmd, ctx)
+
+    outq = queue.Queue(maxsize=STREAM_QUEUE_MAX)
+    lock = threading.Lock()      # 计数与缓冲
+    orders = threading.Lock()    # 入队串行化，保证行序
+    buf = []
+    pending = 0
+    pending_bytes = 0
+    emitted = False
+    push_failed = 0     # 渠道拒收的条数（重试后仍失败）
+    put_dropped = 0     # 队列长时间满、入队超时的条数
     stop = threading.Event()
     started = time.time()
 
-    def tick():
-        while not stop.wait(HEARTBEAT_SEC):
-            try:
-                notify(f"仍在执行，已 {int(time.time() - started)} 秒")
-            except Exception as exc:
-                print(f"[编排层] 进度回报失败：{exc}", flush=True)
+    def split_bytes(text):
+        """按 UTF-8 字节切成不超过 STREAM_PUSH_BYTES 的若干段，不切断字符。"""
+        pieces = []
+        cur = []
+        size = 0
+        for ch in text:
+            n = len(ch.encode("utf-8"))
+            if size + n > STREAM_PUSH_BYTES and cur:
+                pieces.append("".join(cur))
+                cur = []
+                size = 0
+            cur.append(ch)
+            size += n
+        if cur:
+            pieces.append("".join(cur))
+        return pieces
 
-    worker = threading.Thread(target=tick, daemon=True)
-    worker.start()
+    def emit(text):
+        """推送唯一入口：按单条字节上限切分后逐条入队，保证顺序。
+
+        feed（读线程）与 heartbeat（心跳线程）都会调进来，若不串行，两批的
+        分片会在队列里交错，行序就乱了。所以整段入队都在 orders 锁里做。
+
+        队列满即阻塞，形成背压。只有等满 STREAM_PUT_WAIT 仍进不去时才放弃，
+        计一次丢弃并落盘留档——渠道挂死时不能把命令一起拖死，但丢掉的原文
+        必须能在服务器上查到。
+        """
+        nonlocal put_dropped
+        if not text:
+            return
+        with orders:
+            for piece in split_bytes(text):
+                deadline = time.time() + STREAM_PUT_WAIT
+                while True:
+                    try:
+                        outq.put(piece, timeout=0.2)
+                        break
+                    except queue.Full:
+                        if time.time() > deadline:
+                            with lock:
+                                put_dropped += 1
+                            print(f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节", flush=True)
+                            _record_undelivered(ctx, piece)
+                            break
+
+    def deliver(text):
+        """送达一条：抖动先重试一次，重试成功就当没发生过。
+
+        失败有两种形态：渠道实现抛异常，或显式返回 False。后者必须当真，
+        否则 adapter 内部吞掉错误、这里只看异常，就永远统计不到拒收。
+        """
+        for attempt in range(PUSH_RETRY + 1):
+            try:
+                with _send_lock(ctx):     # 同会话跨命令也串行，消息不乱序
+                    res = notify(text)
+            except Exception as exc:
+                if attempt < PUSH_RETRY:
+                    time.sleep(PUSH_RETRY_GAP)
+                    continue
+                print(f"[编排层] 进度回报失败（已重试）：{exc}", flush=True)
+                return False
+            if res is not False:
+                return True
+            if attempt < PUSH_RETRY:
+                time.sleep(PUSH_RETRY_GAP)
+        print("[编排层] 进度回报失败（渠道返回未送达，已重试）", flush=True)
+        return False
+
+    def pump():
+        """唯一的发送出口：串行取队列；送不出去的原文落盘留档，不影响命令继续跑。
+
+        队列排空后补一条送达统计。统计若也送不出去，只记服务端日志——
+        渠道故障不做兜底，也不找时机跨次数补报。
+        """
+        nonlocal push_failed
+        while True:
+            item = outq.get()
+            if item is None:
+                break
+            if not deliver(item):
+                with lock:
+                    push_failed += 1
+                _record_undelivered(ctx, item)
+        with lock:
+            failed = push_failed
+            dropped = put_dropped
+        if failed or dropped:
+            parts = []
+            if failed:
+                parts.append(f"渠道拒收 {failed} 条")
+            if dropped:
+                parts.append(f"队列拥塞丢弃 {dropped} 条")
+            notice = "…（有内容未送达：" + "、".join(parts) + f"，原文见 {UNDELIVERED_FILE}）"
+            deliver(notice)
+
+    def feed(text):
+        """读线程回调：攒可见文本，够量立即交出去，不再等心跳。"""
+        nonlocal pending, pending_bytes, emitted
+        if not text:
+            return
+        payload = ""
+        with lock:
+            buf.append(text)
+            pending += len(text)
+            pending_bytes += len(text.encode("utf-8"))
+            emitted = True
+            if pending >= STREAM_PUSH_CHARS or pending_bytes >= STREAM_PUSH_BYTES:
+                payload = "".join(buf)
+                buf.clear()
+                pending = 0
+                pending_bytes = 0
+        if payload:
+            emit(payload)
+
+    def heartbeat():
+        """到点兜底：这段时间有产出就推产出，一点没动才报计时。"""
+        nonlocal pending, pending_bytes
+        while not stop.wait(HEARTBEAT_SEC):
+            with lock:
+                payload = "".join(buf)
+                buf.clear()
+                pending = 0
+                pending_bytes = 0
+            if stop.is_set():
+                return
+            if payload:
+                emit(payload)
+            else:
+                emit(f"仍在执行，已 {int(time.time() - started)} 秒")
+
+    sender = threading.Thread(target=pump, daemon=True)
+    beater = threading.Thread(target=heartbeat, daemon=True)
+    sender.start()
+    beater.start()
+
+    status = ""
     try:
-        return _sys_shell(cmd, ctx)
+        status = _sys_shell_stream(cmd, ctx, feed)
     finally:
         stop.set()
+        beater.join(timeout=1)
+        with lock:
+            tail = "".join(buf)
+            buf.clear()
+            pending = 0
+            pending_bytes = 0
+        final = []
+        if tail.strip():
+            final.append(tail.rstrip("\n"))
+        if status:
+            final.append(status)
+        if not final and not emitted:
+            final.append("(无输出)")
+        if final:
+            emit("\n".join(final))
+        # 结束哨兵同样不能无限等：渠道卡死、队列塞满时，卡在这里会让整条
+        # 命令线程挂住，60s 自保就失效了。投不进去由 daemon 线程随进程退出。
+        try:
+            outq.put(None, timeout=1)
+        except queue.Full:
+            print("[编排层] 结束哨兵未能入队，发送线程由进程退出回收", flush=True)
+        sender.join(timeout=5)
+        if sender.is_alive():
+            print("[编排层] 发送线程仍在收尾，后续消息可能与本轮交错", flush=True)
+    return ""
 
 
 # ---------------------------------------------------------------- 授权
@@ -469,6 +759,14 @@ def cmd_status(ctx=None):
         f"- 确认卡片: {'支持' if ctx and _confirm_supported(ctx) else '不支持'}"
         f"（待确认 {waiting} 条）"
     )
+    # 渠道拒收的内容只在磁盘存档；用户主动查 /status 时一并显示存档条数
+    pending_undelivered = _pending_undelivered(ctx or {})
+    if pending_undelivered:
+        lines.append(
+            f"- 未送达: {pending_undelivered} 条（原文 {UNDELIVERED_FILE}）"
+        )
+    else:
+        lines.append("- 未送达: 无")
 
     r = subprocess.run(["df", "-h", "/"], capture_output=True, text=True)
     lines.append("- 磁盘: " + r.stdout.strip().splitlines()[-1])

@@ -143,12 +143,23 @@ def main():
         loop_now = asyncio.get_running_loop()
 
         def notify(line):
-            asyncio.run_coroutine_threadsafe(
-                ws_client.send_message(
-                    chat_id, {"msgtype": "markdown", "markdown": {"content": line}}
-                ),
-                loop_now,
-            )
+            """把一条进度消息丢回事件循环发送，并等待结果。
+
+            必须取结果：Future 一丢，发不出去也没人知道，编排层会把拒收
+            统计成 0。调用方都在非事件循环线程，所以可以安全等待。
+            """
+            try:
+                fut = asyncio.run_coroutine_threadsafe(
+                    ws_client.send_message(
+                        chat_id, {"msgtype": "markdown", "markdown": {"content": line}}
+                    ),
+                    loop_now,
+                )
+                fut.result(timeout=30)
+                return True
+            except Exception as exc:
+                print(f"[企业微信] 进度发送失败: {exc}", flush=True)
+                return False
 
         # respond() 内部同步调模型，丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, content, {

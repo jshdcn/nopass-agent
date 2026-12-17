@@ -37,10 +37,14 @@ _seen = make_seen()
 
 
 def send_text(chat_id, text):
-    """主动发一条文本。进度回报在后台线程里跑，只能走这条路。"""
+    """主动发一条文本。进度回报在后台线程里跑，只能走这条路。
+
+    返回是否送达：编排层靠它统计拒收，失败不能只吞进日志。
+    """
     ok, detail = deliver(CHANNEL, chat_id, text)
     if not ok:
         print(f"[钉钉] 发送失败: {detail}", flush=True)
+    return ok
 
 
 class BotHandler(dingtalk_stream.ChatbotHandler):

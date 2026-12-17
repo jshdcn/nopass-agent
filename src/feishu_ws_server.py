@@ -51,10 +51,14 @@ _seen = make_seen(lock=threading.Lock())
 
 
 def send_text(chat_id, text):
-    """用应用身份往会话发一条文本。失败只记日志，不抛。"""
+    """用应用身份往会话发一条文本。返回是否送达。
+
+    编排层靠返回值统计拒收，所以必须如实返回，不能吞掉失败只记日志。
+    """
     ok, detail = deliver(CHANNEL, chat_id, text)
     if not ok:
         print(f"[飞书] 发送失败: {detail}", flush=True)
+    return ok
 
 
 def _send_card(chat_id, card_json):
@@ -90,6 +94,8 @@ def run_actions(chat_id, actions, sender=""):
     for action in actions:
         kind = action.get("type")
         if kind == "text":
+            if not action.get("text"):
+                continue        # 内容已流式推完，编排层会返回空文本动作
             send_text(chat_id, action["text"])
         elif kind == "confirm":
             _send_card(chat_id, build_confirm_card(action))
