@@ -369,10 +369,28 @@ def _proposed_command(out):
 # ---------------------------------------------------------------- 未送达
 
 _undelivered_writes = 0
+# 追加来自 pump / reader / 心跳三类线程，压缩是截断重写同一文件：
+# 不加锁就可能一边追加一边被重写覆盖，恰好丢掉唯一的存档。全程串行。
+_undelivered_lock = threading.RLock()
 
 
 def _undelivered_key(ctx):
     return f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
+
+
+# 每条 /sys 各有一个发送线程，两条长命令重叠时会同时打同一会话。
+# 按会话串行化 notify，才真正兑现"不并发打渠道、消息不乱序"。
+_send_locks = {}
+_send_locks_guard = threading.Lock()
+
+
+def _send_lock(ctx):
+    key = _undelivered_key(ctx)
+    with _send_locks_guard:
+        lk = _send_locks.get(key)
+        if lk is None:
+            lk = _send_locks[key] = threading.Lock()
+        return lk
 
 
 def _pending_undelivered(ctx):
@@ -380,15 +398,16 @@ def _pending_undelivered(ctx):
     key = _undelivered_key(ctx)
     count = 0
     try:
-        with open(UNDELIVERED_FILE, encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    if json.loads(line).get("key") == key:
-                        count += 1
-                except Exception:
-                    continue
+        with _undelivered_lock:          # 避开压缩重写的中间态
+            with open(UNDELIVERED_FILE, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        if json.loads(line).get("key") == key:
+                            count += 1
+                    except Exception:
+                        continue
     except FileNotFoundError:
         return 0
     except Exception as exc:
@@ -397,7 +416,7 @@ def _pending_undelivered(ctx):
 
 
 def _compact_undelivered():
-    """文件过大时只留最近若干条，避免长期运行无限增长。"""
+    """文件过大时只留最近若干条，避免长期运行无限增长。调用方持锁。"""
     try:
         with open(UNDELIVERED_FILE, encoding="utf-8") as f:
             lines = [l for l in f if l.strip()]
@@ -420,19 +439,20 @@ def _record_undelivered(ctx, text):
     rec = {"ts": int(time.time()), "key": _undelivered_key(ctx), "text": text}
     try:
         os.makedirs(os.path.dirname(UNDELIVERED_FILE), exist_ok=True)
-        # 里面是命令原始输出，可能含 token、密码：只给属主读写
-        fd = os.open(UNDELIVERED_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.fchmod(fd, 0o600)          # 存量文件也收紧，不只管新建
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                fd = None
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        finally:
-            if fd is not None:
-                os.close(fd)
-        _undelivered_writes += 1
-        if _undelivered_writes % 500 == 0:
-            _compact_undelivered()
+        with _undelivered_lock:
+            # 里面是命令原始输出，可能含 token、密码：只给属主读写
+            fd = os.open(UNDELIVERED_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)      # 存量文件也收紧，不只管新建
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    fd = None
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            _undelivered_writes += 1
+            if _undelivered_writes % 500 == 0:
+                _compact_undelivered()
     except Exception as exc:
         print(f"[编排层] 未送达内容落盘失败：{exc}", flush=True)
 
@@ -446,7 +466,8 @@ def _exec_shell(cmd, ctx):
     notify 可调用时走流式：输出边产边推，三个条件谁先到就推哪次——
     攒够 STREAM_PUSH_CHARS 字符、满 HEARTBEAT_SEC 秒、命令结束。
     推送由单独线程串行消费队列，保证消息顺序，也避免多线程并发打渠道。
-    没有 notify 的渠道（本地 REPL 等）仍走一次性返回的老路径。
+    没有 notify 的调用方（脚本或扩展直接调 respond）仍走一次性返回的老路径；
+    三端 adapter 与本地 REPL 都提供了 notify，实际都走流式。
 
     输出总量不设上限：服务器产出多少就回显多少。渠道推得慢时由有界队列
     形成背压，命令随之变慢但不会被杀、内容也不丢。
@@ -522,7 +543,8 @@ def _exec_shell(cmd, ctx):
         """
         for attempt in range(PUSH_RETRY + 1):
             try:
-                res = notify(text)
+                with _send_lock(ctx):     # 同会话跨命令也串行，消息不乱序
+                    res = notify(text)
             except Exception as exc:
                 if attempt < PUSH_RETRY:
                     time.sleep(PUSH_RETRY_GAP)

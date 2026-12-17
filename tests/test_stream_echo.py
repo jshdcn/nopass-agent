@@ -3,9 +3,11 @@
 本机有 sh 与 coreutils，直接跑真实短命令；SYS_CWD 改到临时目录，
 避免依赖 /opt/nopass-agent。
 """
+import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 
@@ -267,6 +269,55 @@ check("拥塞下内容完整", "".join(slow_got).count("b") == 20000,
       f"{''.join(slow_got).count('b')} 字符")
 check("拥塞下无丢弃提示", not any("未送达" in s for s in slow_got),
       repr([s for s in slow_got if "未送达" in s]))
+
+print("== 两条命令重叠：同一会话不并发打渠道 ==")
+active = {"now": 0, "max": 0}
+alock = threading.Lock()
+
+
+def serial(line):
+    with alock:
+        active["now"] += 1
+        active["max"] = max(active["max"], active["now"])
+    time.sleep(0.02)
+    with alock:
+        active["now"] -= 1
+
+
+serial_ctx = {"notify": serial, "channel": "并发", "chat_id": "s-1"}
+ts = [threading.Thread(target=OR._exec_shell, args=("printf 'x\\n'", serial_ctx))
+      for _ in range(2)]
+[t.start() for t in ts]
+[t.join() for t in ts]
+check("同会话发送串行", active["max"] == 1, f"最大并发 {active['max']}")
+
+print("== 存档并发写 + 压缩：记录不丢不碎 ==")
+OR.UNDELIVERED_FILE = os.path.join(NA.SYS_CWD, "undelivered-race.jsonl")
+old_keep = OR.UNDELIVERED_KEEP
+OR.UNDELIVERED_KEEP = 20          # 逼出频繁截断重写
+
+
+def writer(n):
+    for i in range(40):
+        OR._record_undelivered({"channel": "竞态", "chat_id": str(n)}, f"line-{n}-{i}")
+
+
+wts = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+[w.start() for w in wts]
+[w.join() for w in wts]
+OR.UNDELIVERED_KEEP = old_keep
+with open(OR.UNDELIVERED_FILE, encoding="utf-8") as f:
+    rows = [l for l in f if l.strip()]
+valid = 0
+for r in rows:
+    try:
+        json.loads(r)
+        valid += 1
+    except Exception:
+        pass
+check("存档行全部完整可解析", valid == len(rows) and rows,
+      f"{valid}/{len(rows)} 行")
+check("压缩后不超过保留上限", len(rows) <= old_keep, f"{len(rows)} 行")
 
 print("== 无 notify：仍走一次性返回 ==")
 plain = OR._exec_shell("printf 'plain\\n'", {})
