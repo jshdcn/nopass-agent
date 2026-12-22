@@ -265,28 +265,38 @@ reset()
 sandbox_calls = []
 
 
-def fake_sandbox(cmd, ctx):
-    sandbox_calls.append(cmd)
-    return f"[sandbox] {cmd}"
+def fake_sandbox(argv, ctx):
+    sandbox_calls.append(argv)
+    return "[sandbox] " + " ".join(argv)
 
 
 O._sandbox_shell = fake_sandbox
 
-# 直连 /probe：白名单内命令进隔离单元
+# 直连 /probe：白名单内命令进隔离单元，收到的是 argv
 r = O.respond("/probe free -m", ctx())
 check("白名单内命令走受控探测", len(r) == 1 and "[sandbox] free -m" in r[0]["text"], r)
-check("隔离单元收到原命令", sandbox_calls == ["free -m"], sandbox_calls)
+check("隔离单元收到 argv", sandbox_calls == [["free", "-m"]], sandbox_calls)
 
 # 白名单外命令拒绝，不进隔离单元
 r = O.respond("/probe apt-get install cowsay", ctx())
 check("白名单外命令拒绝", len(r) == 1 and "不在受控探测允许" in r[0]["text"], r)
-check("拒绝时不调隔离单元", sandbox_calls == ["free -m"], sandbox_calls)
+check("拒绝时不调隔离单元", sandbox_calls == [["free", "-m"]], sandbox_calls)
 
-# 提议解析：/probe 与 /sys 各自归类，混合不算提议
+# 复合命令绕过：分号后接出网工具，首词白名单也必须拒绝
+r = O.respond("/probe ps aux; curl -s http://169.254.169.254/", ctx())
+check("复合命令拒绝", len(r) == 1 and "不在受控探测允许" in r[0]["text"], r)
+check("复合命令不调隔离单元", sandbox_calls == [["free", "-m"]], sandbox_calls)
+
+# 未授权发送者：复用 /sys 白名单，直发 /probe 也拒绝
+r = O.respond("/probe ps aux", ctx(local_trust=False, sender="stranger"))
+check("未授权发送者被拒", len(r) == 1 and "命令通道需要授权" in r[0]["text"], r)
+check("未授权不调隔离单元", sandbox_calls == [["free", "-m"]], sandbox_calls)
+
+# 提议解析：/probe 与 /sys 各自归类，混合解释文字不算提议
 check("probe 提议归类", O._proposed("/probe ps aux") == ("probe", "/probe ps aux"))
 check("sys 提议归类", O._proposed("/sys df -h") == ("sys", "/sys df -h"))
 check("混解释文字不算提议", O._proposed("我看下 /probe ps aux 可以吗") is None)
-check("混两条通道不算提议", O._proposed("/sys df -h\n/probe ps aux") is None)
+check("sys 混运维命令仍可提议", O._proposed("/sys df -h\n/status") == ("sys", "/sys df -h\n/status"))
 
 # 模型提议 /probe，确认卡片登记为 probe；接受后在隔离单元执行并回写历史
 reset()
@@ -301,14 +311,46 @@ check("pending 登记为 probe", kind == "probe", kind)
 
 res = O.on_choice(ctx(confirm_supported=True), pid)
 hist = O.store().history("飞书:oc_1")
-check("接受后在隔离单元执行", sandbox_calls == ["ps aux"], sandbox_calls)
+check("接受后在隔离单元执行", sandbox_calls == [["ps", "aux"]], sandbox_calls)
 check("probe 命令入历史", any(x["role"] == "user" and "【已执行命令】/probe ps aux" in x["content"] for x in hist), hist)
 check("probe 结果入历史", any(x["role"] == "assistant" and "【命令执行结果】" in x["content"] and "ps aux" in x["content"] for x in hist), hist)
 check("当条只回显探测结果", len(res) == 1 and "[sandbox] ps aux" in res[0]["text"], res)
 
-# 白名单判定：首命令 basename 必须在清单内
-check("白名单放行只读命令", O._probe_allowed("journalctl -u nopass-agent"))
-check("白名单拒绝写操作", not O._probe_allowed("echo x >> /etc/hosts"))
+# argv 解析：首词白名单放行；复合元字符、非白名单首词返回 None
+check("解析放行只读命令", O._probe_parse("free -m") == ["free", "-m"])
+check("解析拒绝管道", O._probe_parse("ps aux | grep root") is None)
+check("解析拒绝重定向", O._probe_parse("echo x >> /etc/hosts") is None)
+check("解析拒绝非白名单首词", O._probe_parse("journalctl -u nopass-agent") is None)
+check("解析拒绝空命令", O._probe_parse("") is None)
+
+# launch 拼装：mock subprocess.run，校验 argv 直交、属性与环境注入（不碰真实 systemd）
+captured = {}
+real_run = PA.subprocess.run
+
+
+def fake_run(launch, **kw):
+    captured["launch"] = launch
+    captured["kw"] = kw
+    class R:
+        stdout = "ps-ok"
+        stderr = ""
+        returncode = 0
+    return R()
+
+
+PA.subprocess.run = fake_run
+try:
+    out = PA._sandbox_shell(["ps", "aux"], ctx(channel="飞书", chat_id="oc_1"))
+finally:
+    PA.subprocess.run = real_run
+launch = captured["launch"]
+check("launch 首段为 sudo systemd-run", launch[0] == "sudo" and launch[1] == "systemd-run", launch)
+check("走 argv 不经 sh -c", "/bin/sh" not in launch and "-c" not in launch, launch)
+check("带 RuntimeMaxSec", "-p" in launch and "RuntimeMaxSec=60" in launch, launch)
+check("注入会话环境", "--setenv" in launch and any("NOPASS_CHANNEL=feishu" in e for e in launch), launch)
+check("argv 落在 -- 之后", launch[launch.index("--") + 1:] == ["ps", "aux"], launch)
+check("返回 stdout 文本", "ps-ok" in out, out)
+check("start_new_session 开启", captured["kw"].get("start_new_session") is True, captured["kw"])
 
 # pending 过期回收：时间戳在元组第 3 位，过期后被清掉
 reset()

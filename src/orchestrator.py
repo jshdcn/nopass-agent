@@ -28,6 +28,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -71,13 +72,17 @@ PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
 # 受控探测允许的只读观察命令。这是能力白名单（硬隔离由 systemd 临时单元兜底）：
-# 只放行查状态、看日志、读配置/进程/端口这类只读操作；不在清单内的命令即便过了
+# 只放行查状态、看进程/端口/可读文件这类只读操作；不在清单内的命令即便过了
 # 确认也拒绝。写盘、装包、改配置、提权一律不进清单。
+# 真机核验：动态用户不在 adm/systemd-journal 组，journalctl 读不到；也无权经
+# system bus 调 systemctl（is-active 返回 exit=1），二者均不入白名单。
 PROBE_ALLOWED = (
-    "ps", "top", "free", "df", "uptime", "who", "w", "last",
-    "systemctl", "journalctl", "tail", "head", "cat", "grep", "ls", "lsof",
+    "ps", "free", "df", "uptime", "who", "w", "last",
+    "tail", "head", "cat", "grep", "ls", "lsof",
     "ss", "netstat", "env", "uname", "hostname", "date", "id",
 )
+# 进入 shell 的复合命令元字符一律拒绝；命令以 argv 直交 systemd-run，不经过 sh -c。
+_PROBE_META = re.compile(r"[;|&$`<>\\()\n]")
 
 UPDATE_DIR = "/var/lib/nopass-agent/repo"
 DEB_OUT = "/var/lib/nopass-agent/debs"
@@ -381,12 +386,10 @@ def _proposed(out):
     lines = [l.strip() for l in body.splitlines() if l.strip()]
     if not lines or not all(_CMD_LINE.match(l) for l in lines):
         return None
-    prefix = PROBE_PREFIX if lines[0].startswith(PROBE_PREFIX) else COMMAND_PREFIX
-    if not all(l.startswith(prefix) for l in lines):
-        return None       # 两条通道混在一条提议里，不算合法提议
-    if all(l == prefix for l in lines):
+    if all(l in (COMMAND_PREFIX, PROBE_PREFIX) for l in lines):
         return None       # 只写了前缀没跟命令，不算提议
-    return ("probe" if prefix == PROBE_PREFIX else "sys", "\n".join(lines))
+    kind = "probe" if lines[0].startswith(PROBE_PREFIX) else "sys"
+    return (kind, "\n".join(lines))
 
 
 # ---------------------------------------------------------------- 未送达
@@ -714,26 +717,43 @@ def _deny_message():
 # ---------------------------------------------------------------- 命令
 
 
-def _probe_allowed(cmd):
-    """受控探测命令能力白名单：取首条命令名，必须在只读观察清单内。
+def _probe_parse(cmd):
+    """解析探测命令为 argv；含复合元字符/多行/非白名单首词返回 None。
 
-    只做能力收窄，不替代隔离——硬隔离由 systemd 临时单元（动态用户、私有 tmpfs、
-    只读持久化目录、NoNewPrivileges）兜底。复合命令（管道、&&、;、子 shell）不做
-    逐条拆解，首命令不在清单内即拒绝，避免黑名单式组合逃逸。
+    命令以 argv 直交 systemd-run，不经过 sh -c；管道、分号、后台、变量、反引号、
+    重定向、子 shell、换行一律在这一层拒绝，避免首词白名单被复合命令绕过。
     """
-    head = cmd.strip().split()[0] if cmd.strip() else ""
-    head = os.path.basename(head)
-    return head in PROBE_ALLOWED
+    text = (cmd or "").strip()
+    if not text or _PROBE_META.search(text):
+        return None
+    try:
+        argv = shlex.split(text)
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    if os.path.basename(argv[0]) not in PROBE_ALLOWED:
+        return None
+    return argv
 
 
 def _exec_probe(cmd, ctx):
-    """在隔离临时单元里跑一条受控探测命令；失败如实返回，不降级成服务身份直跑。"""
+    """在隔离临时单元里跑一条受控探测命令；失败如实返回，不降级成服务身份直跑。
+
+    授权与 /sys 同一套：渠道级 allow_shell 加发送者白名单 _sys_allowed，确认回传
+    也在这里二次校验，不允许绕过。
+    """
+    if not ctx.get("allow_shell"):
+        return "受控探测未在此渠道开放。"
+    if not _sys_allowed(ctx):
+        return _deny_message()
     bare = cmd.strip()
     if bare.startswith(PROBE_PREFIX):
         bare = bare[len(PROBE_PREFIX):].strip()
-    if not _probe_allowed(bare):
+    argv = _probe_parse(bare)
+    if argv is None:
         return "该操作不在受控探测允许的只读观察范围内，已拒绝。"
-    return _sandbox_shell(bare, ctx)
+    return _sandbox_shell(argv, ctx)
 
 
 def match_shell(text, ctx):
@@ -897,12 +917,13 @@ def match_command(content, ctx):
     if content.startswith(COMMAND_PREFIX):
         return match_shell(content, ctx)
     if content.startswith(PROBE_PREFIX):
-        if not ctx.get("allow_shell"):
-            return "受控探测未在此渠道开放。"
-        cmd = content[len(PROBE_PREFIX):].strip()
-        if not cmd:
+        rest = content[len(PROBE_PREFIX):]
+        # 前缀后必须是空格或结尾，避免 /probe-foo 这类名字误进探测分支。
+        if rest and not rest.startswith(" "):
+            return None
+        if not rest.strip():
             return "用法：/probe <只读观察命令>，如 /probe ps aux、/probe free -m。"
-        return _exec_probe(cmd, ctx)
+        return _exec_probe(rest.strip(), ctx)
 
     known = OP_COMMANDS
     if not any(content == k or content.startswith(k + " ") for k in known):

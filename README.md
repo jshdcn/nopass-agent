@@ -114,14 +114,17 @@ git tag v0.1.0 && git push origin v0.1.0
   自保，不是防消息过长。三端 adapter 与本地 REPL 都带 `notify`，都走流式。）
 - `/probe <只读观察命令>` — 受控探测：与 `/sys` 分开，在独立 systemd 临时单元里跑。
   隔离属性：`DynamicUser=yes`（跑完即回收，不留静态账号）、`PrivateTmp=yes`（只写私有
-  tmpfs）、`NoNewPrivileges=yes`、`ProtectSystem=strict`，配置/状态目录以只读形式豁免
-  （`/opt/nopass-agent`、`/etc/nopass-agent`、`/var/lib/nopass-agent`）。网络不隔离，
-  留宿主 netns，外联由模型端点侧控制。命令首词必须在只读观察白名单内（ps、free、df、
-  systemctl、journalctl、tail、cat、grep、ls、ss、lsof 等），写盘、装包、改配置、提权
-  一律拒绝；隔离由临时单元兜底，白名单只是能力收窄。超时 60s、输出截断 4096 字符。
-  隔离进程不继承服务环境，只给最小 PATH 与会话上下文，AI key 等变量不带进沙箱。
-  模型提议走现有确认卡片，接受后在隔离单元执行；直连 `/probe` 同样过白名单与隔离，
-  渠道级开关 `allow_shell` 控制是否开放，不复用 `/sys` 的发送者白名单。
+  tmpfs）、`NoNewPrivileges=yes`、`ProtectSystem=strict`（根目录整体只读）、
+  `ProtectHome=yes`、`PrivateDevices=yes`。本期未做网络隔离，保留宿主 netns；
+  白名单内不含出网工具。命令以 argv 直交 `systemd-run --`，不经过 `/bin/sh -c`，
+  管道、分号、后台、变量、反引号、重定向、子 shell、换行等复合元字符在编排层一律拒绝。
+  首词必须在只读观察白名单内（ps、free、df、uptime、who、w、last、tail、head、cat、
+  grep、ls、lsof、ss、netstat、env、uname、hostname、date、id），写盘、装包、改配置、
+  提权一律拒绝；隔离由临时单元兜底，白名单只是能力收窄。`RuntimeMaxSec=60`，到点由
+  systemd 收单元；输出截断 4096 字符。
+  隔离进程不继承服务环境，`--setenv` 只给最小 PATH 与会话上下文，AI key 等变量不带进沙箱。
+  授权与 `/sys` 同一套：渠道级开关 `allow_shell` 加发送者白名单（`_sys_allowed`），
+  确认卡片回传时二次校验；模型提议走现有确认卡片，接受后在隔离单元执行。
   临时单元由本体经免密 sudo 起系统级 transient service；启动失败如实返回，不降级成
   服务身份直跑。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：

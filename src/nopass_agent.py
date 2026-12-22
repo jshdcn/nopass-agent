@@ -49,14 +49,9 @@ SYS_CWD = "/opt/nopass-agent"
 STREAM_SLICE = 512     # 单行无换行时，攒到这么多字符就先切一段交出去
 
 # 受控探测：在独立的 systemd 临时单元里跑，动态用户、私有 tmpfs、禁提权，
-# 持久化目录只读。探测只做只读观察，不落地任何产物。
+# 持久化目录随 strict 整体只读。探测只做只读观察，不落地任何产物。
 SANDBOX_TIMEOUT = 60
 SANDBOX_MAX_OUTPUT = 4096
-SANDBOX_READ_ONLY_PATHS = (
-    "/opt/nopass-agent",
-    "/etc/nopass-agent",
-    "/var/lib/nopass-agent",
-)
 SANDBOX_UNIT_PREFIX = "nopass-sandbox"
 
 HOME_FILE = "/var/lib/nopass-agent/home.json"
@@ -257,7 +252,7 @@ def _run_cmd(cmd, timeout=300):
     )
 
 
-def _sandbox_shell(cmd, ctx):
+def _sandbox_shell(argv, ctx):
     """在独立 systemd 临时单元里跑一条受控探测命令。
 
     与 /sys 带外通道的区别：/sys 以服务身份（ubuntu）直接执行，留给授权人；
@@ -265,17 +260,20 @@ def _sandbox_shell(cmd, ctx):
       - DynamicUser=yes：用完即销，不留静态账号
       - PrivateTmp=yes：只在私有 tmpfs 里写，不落持久化目录
       - NoNewPrivileges=yes：禁止提权
-      - 持久化目录以只读挂载：读配置/日志/状态放开，写不进去
-      - 网络不隔离：留宿主 netns，外联由模型端点侧控制
-    临时单元由本体经免密 sudo 起系统级 transient service；命令只做只读观察。
+      - ProtectSystem=strict：根目录整体只读，读配置/状态放开、写不进去
+      - RuntimeMaxSec：单元自身到点被 systemd 收掉，不依赖外层 sudo 被杀
+      - 网络不隔离：留宿主 netns，出网工具本身不在白名单内
+    命令以 argv 直交 `systemd-run --`，不经过 `/bin/sh -c`；复合命令元字符在
+    编排层已拒绝。临时单元由本体经免密 sudo 起系统级 transient service；
     执行失败（无 sudo、systemd 不可用、启动超时等）如实返回错误文本，不降级成
     服务身份直跑。
     """
-    # 不继承服务环境：避免把 AI key 等敏感变量带进隔离进程，只注入最小 PATH 与会话上下文。
-    env = {"PATH": "/usr/bin:/bin"}
     channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
-    env["NOPASS_CHANNEL"] = channel_key
-    env["NOPASS_CHAT_ID"] = ctx.get("chat_id", "")
+    setenv = [
+        "PATH=/usr/bin:/bin",
+        f"NOPASS_CHANNEL={channel_key}",
+        f"NOPASS_CHAT_ID={ctx.get('chat_id', '')}",
+    ]
 
     properties = [
         "DynamicUser=yes",
@@ -284,49 +282,47 @@ def _sandbox_shell(cmd, ctx):
         "ProtectSystem=strict",
         "ProtectHome=yes",
         "PrivateDevices=yes",
+        f"RuntimeMaxSec={SANDBOX_TIMEOUT}",
     ]
-    # strict 模式下整棵根目录只读；把需要读的配置/状态目录从保护里豁免出来，
-    # 仍以只读形式挂回，读放开、写不进去。
-    for path in SANDBOX_READ_ONLY_PATHS:
-        properties.append(f"ReadOnlyPaths={path}")
 
     unit = f"{SANDBOX_UNIT_PREFIX}-{os.getpid()}-{time.time_ns() % 100000}"
-    props = " ".join(f"-p {p}" for p in properties)
-    # 命令经 /bin/sh -c 进临时单元；stdin 关闭，环境只注入会话上下文。
-    shell_cmd = "/bin/sh -c " + _quote(cmd)
     launch = (
-        f"sudo systemd-run --unit={unit} --pipe --wait --quiet {props} "
-        f"--working-directory={SYS_CWD} {shell_cmd}"
+        ["sudo", "systemd-run", "--unit", unit, "--pipe", "--wait", "--quiet"]
+        + [v for p in properties for v in ("-p", p)]
+        + ["--working-directory", SYS_CWD]
+        + [v for e in setenv for v in ("--setenv", e)]
+        + ["--"] + argv
     )
     try:
-        r = subprocess.run(
+        proc = subprocess.run(
             launch,
-            shell=True,
+            shell=False,
             capture_output=True,
             text=True,
             timeout=SANDBOX_TIMEOUT,
             stdin=subprocess.DEVNULL,
-            env=env,
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired:
+        # 外层超时兜底：RuntimeMaxSec 已收单元，这里再按进程组清残留。
+        try:
+            if proc.pid:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            pass
         return f"受控探测超时（>{SANDBOX_TIMEOUT}s），已终止。"
     except Exception as exc:
         return f"受控探测启动失败：{exc}"
 
-    out = r.stdout
-    if r.stderr:
-        out += "\n[stderr]\n" + r.stderr
+    out = proc.stdout
+    if proc.stderr:
+        out += "\n[stderr]\n" + proc.stderr
     out = out.strip() or "(无输出)"
     if len(out) > SANDBOX_MAX_OUTPUT:
         out = out[:SANDBOX_MAX_OUTPUT] + f"\n…（输出超过 {SANDBOX_MAX_OUTPUT} 字符，已截断）"
-    if r.returncode != 0:
-        out += f"\n[exit={r.returncode}]"
+    if proc.returncode != 0:
+        out += f"\n[exit={proc.returncode}]"
     return out
-
-
-def _quote(cmd):
-    """把 shell 命令包成 systemd-run 实参里的单引号字符串。"""
-    return "'" + cmd.replace("'", "'\"'\"'") + "'"
 
 
 def _load_home():
