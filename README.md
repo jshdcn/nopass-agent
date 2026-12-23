@@ -54,13 +54,18 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 
 ## CI 与发布
 
-两个工作流都跑在 GitHub Actions 的 `ubuntu-latest` 上，只用镜像自带的 `python3` 与
-`dpkg-deb`，不装 pip、不需要任何密钥。
+`build-debs.yml` 跑在 GitHub Actions 托管 runner 上，只用镜像自带的 `python3`、
+`apt` 与 `dpkg`，不装 pip、不需要任何密钥。
 
-- `build-debs.yml` — push main 或 PR 触发（限 `src/`、`packaging/`、`third_party/`、`tests/`
-  下的改动）：跑 26 项离线回归 → 打包 → `dpkg-deb` 只读校验（三个连接器的上游载荷、
-  飞书的 `Crypto -> Cryptodome` 符号链接、三个 systemd unit 是否随包就位）→ 上传
-  artifact `debs`，内含四个 deb 与 `SHA256SUMS`。
+支持的发行版只有 Ubuntu 26.04，矩阵两格：`ubuntu-26.04`（x64）与 `ubuntu-26.04-arm`
+（arm64）。其余发行版与旧版本（Debian、Ubuntu 22.04 / 24.04 等）不在官方验证范围内，
+需要的话请自行实装验证。
+
+流程顺序：打包 → apt 装运行时依赖 → `dpkg -i` 实装 → 安装后导入自检（系统 Python
+下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 可导入）→ 跑四套离线回归 →
+只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与三个 systemd unit 是否随包就位
+→ 上传 artifact。
+
 - `release-debs.yml` — 只认 `v*` tag 或手动指定一个已存在的 tag：同样的打包步骤，另加
   去掉版本号的固定名副本（`dist/install/<包名>_all.deb`）与 `SHA256SUMS`，发布到
   Release 资产；同名 release 已存在时追加覆盖。
