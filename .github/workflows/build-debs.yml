@@ -120,3 +120,30 @@ jobs:
           path: |
             dist/*.deb
             dist/SHA256SUMS
+
+  debian:
+    # 产物架构中立（Architecture: all，上游 wheel 纯 Python），在宿主 Ubuntu 上打包，
+    # 再挂进 Debian 容器实装并回归；矩阵覆盖稳定版 trixie 与旧稳定版 bookworm。
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        debian: [trixie, bookworm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 打包 deb（宿主 Ubuntu，产物架构中立）
+        run: |
+          mkdir -p dist
+          NOPASS_SRC="$GITHUB_WORKSPACE/src" \
+          NOPASS_OUT="$GITHUB_WORKSPACE/dist" \
+          NOPASS_WHEELS="$RUNNER_TEMP/wheels" \
+            python3 packaging/build_debs.py
+
+      - name: Debian ${{ matrix.debian }} 容器内实装并回归
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/dist:/debs:ro" \
+            -v "$GITHUB_WORKSPACE/tests:/tests:ro" \
+            -v "$GITHUB_WORKSPACE/packaging/debian-check-in-container.sh:/check.sh:ro" \
+            debian:${{ matrix.debian }} bash /check.sh
