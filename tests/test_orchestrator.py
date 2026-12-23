@@ -474,7 +474,8 @@ props = [launch[i + 1] for i, v in enumerate(launch) if v == "-p"]
 check("launch 首段为 sudo systemd-run", launch[0] == "sudo" and launch[1] == "systemd-run", launch)
 check("账号隔离属性齐全", all(p in props for p in (
     "DynamicUser=yes", "PrivateTmp=yes", "PrivateIPC=yes", "NoNewPrivileges=yes",
-    "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes", "MemoryMax=256M")), props)
+    "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes")), props)
+check("不设内存上限", not any(p.startswith("MemoryMax") for p in props), props)
 check("网络隔离生效", "PrivateNetwork=yes" in props, props)
 check("敏感路径不可访问", all(f"InaccessiblePaths=-{p}" in props for p in PA.INACCESSIBLE_PATHS), props)
 check("带 RuntimeMaxSec", "RuntimeMaxSec=60" in props, props)

@@ -88,9 +88,6 @@ STREAM_SLICE = 512     # 单行无换行时，攒到这么多字符就先切一�
 SANDBOX_TIMEOUT = 60
 SANDBOX_MAX_OUTPUT = 4096
 SANDBOX_MAX_READ_BYTES = 16384   # 读端硬上限，防止父进程被大输出 OOM
-# 单元内存上限：各机器余量不同，默认 256M，可用 NOPASS_SANDBOX_MEM_MAX 覆盖，
-# 配成 off 则不设（交给 systemd 默认）。
-SANDBOX_MEM_MAX = (os.getenv("NOPASS_SANDBOX_MEM_MAX") or "256M").strip()
 SANDBOX_CWD = "/tmp"             # PrivateTmp 下为私有 tmpfs；不能落在 InaccessiblePaths 里
 INACCESSIBLE_PATHS = (
     "/opt/nopass-agent",
@@ -323,7 +320,7 @@ def _sandbox_shell(argv, ctx):
       账号权限：DynamicUser=yes（跑完即销、不留静态账号）、PrivateTmp=yes、
                 PrivateIPC=yes（私有 /dev/shm）、NoNewPrivileges=yes（禁提权）、
                 ProtectSystem=strict（根目录整体只读）、InaccessiblePaths 封掉
-                代码/配置/状态目录、MemoryMax 限单元内存；无读写豁免。
+                代码/配置/状态目录；无读写豁免，也不设内存上限。
       网络权限：PrivateNetwork=yes（独立 netns，只留私有 loopback，
                 不请求自定义外部接口，IMDS 与宿主本机服务均不可达）。
       RuntimeMaxSec：单元自身到点被 systemd 收掉，不依赖外层 sudo 被杀。
@@ -349,9 +346,7 @@ def _sandbox_shell(argv, ctx):
         "PrivateDevices=yes",
         "PrivateNetwork=yes",
         f"RuntimeMaxSec={SANDBOX_TIMEOUT}",
-    ] + ([f"MemoryMax={SANDBOX_MEM_MAX}"]
-         if SANDBOX_MEM_MAX.lower() not in ("", "off", "none", "0") else []) \
-      + [f"InaccessiblePaths=-{p}" for p in INACCESSIBLE_PATHS]
+    ] + [f"InaccessiblePaths=-{p}" for p in INACCESSIBLE_PATHS]
 
     unit = f"{SANDBOX_UNIT_PREFIX}-{os.getpid()}-{time.time_ns() % 100000}"
     launch = (
