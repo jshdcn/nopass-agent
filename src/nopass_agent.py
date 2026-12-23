@@ -88,6 +88,9 @@ STREAM_SLICE = 512     # 单行无换行时，攒到这么多字符就先切一�
 SANDBOX_TIMEOUT = 60
 SANDBOX_MAX_OUTPUT = 4096
 SANDBOX_MAX_READ_BYTES = 16384   # 读端硬上限，防止父进程被大输出 OOM
+# 单元内存上限：各机器余量不同，默认 256M，可用 NOPASS_SANDBOX_MEM_MAX 覆盖，
+# 配成 off 则不设（交给 systemd 默认）。
+SANDBOX_MEM_MAX = (os.getenv("NOPASS_SANDBOX_MEM_MAX") or "256M").strip()
 SANDBOX_CWD = "/tmp"             # PrivateTmp 下为私有 tmpfs；不能落在 InaccessiblePaths 里
 INACCESSIBLE_PATHS = (
     "/opt/nopass-agent",
@@ -345,9 +348,10 @@ def _sandbox_shell(argv, ctx):
         "ProtectHome=yes",
         "PrivateDevices=yes",
         "PrivateNetwork=yes",
-        "MemoryMax=256M",
         f"RuntimeMaxSec={SANDBOX_TIMEOUT}",
-    ] + [f"InaccessiblePaths=-{p}" for p in INACCESSIBLE_PATHS]
+    ] + ([f"MemoryMax={SANDBOX_MEM_MAX}"]
+         if SANDBOX_MEM_MAX.lower() not in ("", "off", "none", "0") else []) \
+      + [f"InaccessiblePaths=-{p}" for p in INACCESSIBLE_PATHS]
 
     unit = f"{SANDBOX_UNIT_PREFIX}-{os.getpid()}-{time.time_ns() % 100000}"
     launch = (

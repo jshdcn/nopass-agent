@@ -21,7 +21,8 @@
 模型侧走原生 Function calling：
   probe(command)       在隔离临时单元执行，结果以 role="tool" 落 history 并回喂模型，
                        不推 IM、不进 undelivered.jsonl；无命令白名单。
-  propose_sys(command) 渲染确认卡片给人点确认，接受后走 /sys 带外通道执行并回显。
+  propose(command)     渲染确认卡片给人点确认，接受后走 match_command 执行并回显；
+                       支持一条 shell 命令，或 /sethome、/update、/status。
 接入层自报支持确认卡片才发卡片；不支持的渠道不发确认件，也不附任何命令注解。
 
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
@@ -297,9 +298,9 @@ def _normalize_propose(cmd):
         c = c[len(COMMAND_PREFIX):].strip()
     if not c or c == COMMAND_PREFIX:
         return ""
-    op = c.lstrip("/").strip()
+    op = c.split(None, 1)[0].lstrip("/")
     if op in tuple(k.lstrip("/") for k in OP_COMMANDS):
-        return "/" + op
+        return "/" + op          # 三个动作都是无参的，多余参数丢弃
     return (COMMAND_PREFIX + " " + c).strip()
 
 
@@ -361,6 +362,14 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                 messages.append(tool_msg)
                 if persist:
                     _append_message(key, tool_msg)
+                # 本轮就此返回卡片，剩下的并行 call 也要补回执，否则悬空
+                for rest in calls[idx + 1:]:
+                    _, _, rest_id = _tool_call_args(rest)
+                    tail = {"role": "tool", "tool_call_id": rest_id,
+                            "content": "本轮不支持并行调用"}
+                    messages.append(tail)
+                    if persist:
+                        _append_message(key, tail)
                 return [confirm(_pend(cmd, ctx), cmd)]
             else:
                 tool_msg = {"role": "tool", "tool_call_id": call_id,

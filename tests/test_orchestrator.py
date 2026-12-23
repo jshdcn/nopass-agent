@@ -406,6 +406,11 @@ O._record_undelivered = real_record
 captured = {}
 real_popen = PA.subprocess.Popen
 real_run = PA.subprocess.run
+real_getpgid = PA.os.getpgid
+
+
+def _no_such_pgid(pid):
+    raise ProcessLookupError(pid)
 
 
 class _FakePipe:
@@ -423,6 +428,7 @@ class _FakePopen:
     def __init__(self, launch, **kw):
         captured["launch"] = launch
         captured["kw"] = kw
+        # 用真实存在的 pgid 会误杀宿主机进程组，测试里固定报查不到该组
         self.pid = 12345
         self.returncode = 0
         self.stdout = _FakePipe(captured.get("chunks", [b"ps-ok\n"]))
@@ -446,6 +452,7 @@ def _fake_run(cmd, **kw):
 
 PA.subprocess.Popen = _FakePopen
 PA.subprocess.run = _fake_run
+PA.os.getpgid = _no_such_pgid
 try:
     out = PA._sandbox_shell(["ps", "aux"], ctx(channel="飞书", chat_id="oc_1"))
     # 大输出：远超 16KB 读端上限，应在读满后停读并收单元
@@ -461,6 +468,7 @@ try:
 finally:
     PA.subprocess.Popen = real_popen
     PA.subprocess.run = real_run
+    PA.os.getpgid = real_getpgid
 launch = captured["launch"]
 props = [launch[i + 1] for i, v in enumerate(launch) if v == "-p"]
 check("launch 首段为 sudo systemd-run", launch[0] == "sudo" and launch[1] == "systemd-run", launch)
@@ -548,6 +556,28 @@ check("并行调用其余补全 tool 回执", any(
     and "不支持并行" in (m.get("content") or "") for m in hist), hist)
 check("并行兜底后仍有最终答复", len(r) == 1 and r[0]["text"] == "好了", r)
 
+# propose 在首位、其后还有 probe：返回卡片前同样要给剩余 call 补回执
+reset()
+O.chat = lambda messages, cfg, mock, allow_tools=True: STATE["out"]
+O._sandbox_shell = fake_sandbox
+sandbox_calls.clear()
+STATE["out"] = {
+    "role": "assistant", "content": None,
+    "tool_calls": [
+        {"id": "p1", "type": "function",
+         "function": {"name": "propose", "arguments": '{"command": "df -h"}'}},
+        {"id": "p2", "type": "function",
+         "function": {"name": "probe", "arguments": '{"command": "free -m"}'}},
+    ],
+}
+r = O.respond("x", ctx(confirm_supported=True))
+hist = O.store().history("飞书:oc_1")
+check("propose 首位仍返回确认卡片", len(r) == 1 and r[0]["type"] == "confirm", r)
+check("propose 首位时剩余 call 补全回执", any(
+    m.get("role") == "tool" and m.get("tool_call_id") == "p2"
+    and "不支持并行" in (m.get("content") or "") for m in hist), hist)
+check("propose 首位时 probe 不被静默执行", sandbox_calls == [], sandbox_calls)
+
 # 最后一轮关闭 tools，保证模型产摘要
 reset()
 O._sandbox_shell = fake_sandbox
@@ -610,6 +640,7 @@ check("propose 规范化", O._normalize_propose("status") == "/status"
       and O._normalize_propose("/sys df -h") == "/sys df -h"
       and O._normalize_propose("df -h") == "/sys df -h"
       and O._normalize_propose("/update") == "/update"
+      and O._normalize_propose("/status 5") == "/status"
       and O._normalize_propose("/sys") == "")
 
 reset()
