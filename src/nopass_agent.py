@@ -320,7 +320,7 @@ def _sandbox_shell(argv, ctx):
       账号权限：DynamicUser=yes（跑完即销、不留静态账号）、PrivateTmp=yes、
                 PrivateIPC=yes（私有 /dev/shm）、NoNewPrivileges=yes（禁提权）、
                 ProtectSystem=strict（根目录整体只读）、InaccessiblePaths 封掉
-                代码/配置/状态目录；无读写豁免，也不设内存上限。
+                代码/配置/状态目录；无读写豁免。
       网络权限：PrivateNetwork=yes（独立 netns，只留私有 loopback，
                 不请求自定义外部接口，IMDS 与宿主本机服务均不可达）。
       RuntimeMaxSec：单元自身到点被 systemd 收掉，不依赖外层 sudo 被杀。

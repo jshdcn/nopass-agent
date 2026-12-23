@@ -123,8 +123,7 @@ git tag v0.1.0 && git push origin v0.1.0
   能力边界由两层内核级权限兜底：
   - **账号权限**：`DynamicUser=yes`（跑完即销、不留静态账号）、`PrivateTmp=yes`、
     `PrivateIPC=yes`（私有 `/dev/shm`）、`NoNewPrivileges=yes`、`ProtectSystem=strict`
-    （根目录整体只读）、`ProtectHome=yes`、`PrivateDevices=yes`；不设 `MemoryMax`，
-    内存不设上限（越界由系统 OOM killer 兜底）；
+    （根目录整体只读）、`ProtectHome=yes`、`PrivateDevices=yes`；
     `InaccessiblePaths` 封掉 `/opt/nopass-agent`、`/etc/nopass-agent`、
     `/var/lib/nopass-agent`，不设任何 `ReadWritePaths` / `StateDirectory`，不在硬盘存留任何内容。
   - **网络权限**：`PrivateNetwork=yes`（独立 netns，只留私有 loopback），不请求自定义
