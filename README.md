@@ -87,9 +87,10 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 
 `/update` 只从 GitHub Release 取**已构建好的**包，不在服务器上拉源码、不调用打包器：
 
-- 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑四个包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
+- **主程序必装、连接器按需**：`python3-nopass-agent` 无条件进目标——本机此前是源码或手工装的、`dpkg` 里查不到，这次也由 deb 接管，结果里会标明并提示 `/etc/systemd/system` 下同名 unit 可能盖住 deb 的 unit；连接器用 `dpkg-query` 查 `install ok installed`，没装的不下载、不安装、不重启，也不因为它在这个 Release 上缺失而拦住整次更新
+- 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
 - 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
-- 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
+- 校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启本机确有其 unit 的服务（只装主体包时没有 unit 可重启）
 - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
 
 公开仓库匿名读即可；机器在共享出口 IP 上时匿名 API 额度（60 次/小时）可能被打满，

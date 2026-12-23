@@ -79,14 +79,23 @@ PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
 DEB_OUT = "/var/lib/nopass-agent/debs"
+DEB_CORE = "python3-nopass-agent"
 DEB_PKGS = (
-    "python3-nopass-agent",
+    DEB_CORE,
     "python3-nopass-agent-connector-wecom",
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
 )
-# /update 只认 Release 里已构建好的包：四个 <包名>_<版本>_all.deb 与 SHA256SUMS 同在
-# 同一份 Release 上，缺一个就不装，不在机器上编译。
+# 每个包随包装的 systemd unit。连接器进程 import 的是 /opt/nopass-agent 里的
+# orchestrator，所以只装主体包也要把已装的连接器一起重启，否则跑的还是旧代码。
+DEB_UNITS = {
+    DEB_CORE: (),
+    "python3-nopass-agent-connector-wecom": ("nopass-agent",),
+    "python3-nopass-agent-connector-dingtalk": ("nopass-agent-dingtalk",),
+    "python3-nopass-agent-connector-feishu": ("nopass-agent-feishu",),
+}
+# /update 只认 Release 里已构建好的包：<包名>_<版本>_all.deb 与 SHA256SUMS 同在
+# 同一份 Release 上，不在机器上编译。主程序必升，连接器按本机是否已装。
 RELEASE_REPO = "jshdcn/nopass-agent"
 RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases"
 RELEASE_SUMS = "SHA256SUMS"
@@ -988,6 +997,18 @@ def _release_json(token=""):
         raise _ReleaseError("Release 元数据不是合法 JSON")
 
 
+def _installed_pkgs():
+    """本机已装的包（状态必须是 installed，光剩配置文件的不算）。"""
+    have = []
+    for pkg in DEB_PKGS:
+        r = _run_cmd(
+            "dpkg-query -W -f='${Status}' " + shlex.quote(pkg), timeout=60
+        )
+        if r.returncode == 0 and "ok installed" in (r.stdout or ""):
+            have.append(pkg)
+    return have
+
+
 def _pick_assets(release):
     """按 <包名>_<版本>_all.deb 挑包，返回 {包名或 RELEASE_SUMS: (文件名, 下载地址)}。
 
@@ -1041,8 +1062,19 @@ def cmd_update():
     published = (release.get("published_at") or "")[:10]
     out.append(f"发布: {tag}" + (f"（{published}）" if published else ""))
 
+    # 主程序必装必升：/update 本身就由它提供，查不到它说明机器状态不对，
+    # 此时不该猜着往下装。连接器则按需——本机没装的连接器不下载、不安装，
+    # 也不因为它在这个 Release 上缺失而拦住整次更新。
+    installed = _installed_pkgs()
+    # 主程序无条件进目标：哪怕本机此前是源码/手工装的、dpkg 里查不到，这次
+    # 也要由 deb 接管。连接器才是可选项，本机没装的不碰。
+    had_core = DEB_CORE in installed
+    targets = [DEB_CORE] + [p for p in DEB_PKGS
+                            if p != DEB_CORE and p in installed]
+    skipped = [p for p in DEB_PKGS if p not in targets]
+
     assets = _pick_assets(release)
-    missing = [n for n in DEB_PKGS + (RELEASE_SUMS,) if n not in assets]
+    missing = [n for n in targets + [RELEASE_SUMS] if n not in assets]
     if missing:
         return f"{tag} 缺少资产：" + "、".join(missing) + "\n已中止，本机未做任何改动。"
 
@@ -1055,18 +1087,18 @@ def cmd_update():
     except (urllib.error.URLError, OSError) as exc:
         return f"下载 SHA256SUMS 失败：{exc}"
     # 没有摘要的包一律不装：不校验就等于把 Release 上的字节直接提权装进系统。
-    lacks = [assets[p][0] for p in DEB_PKGS if assets[p][0] not in sums]
+    lacks = [assets[p][0] for p in targets if assets[p][0] not in sums]
     if lacks:
         return (
             "SHA256SUMS 里没有这些包的摘要：" + "、".join(lacks)
             + "\n已中止，本机未做任何改动。"
         )
 
-    # 按 tag 分子目录留档：回滚时可以直接拿上一版的四个包重装。
+    # 按 tag 分子目录留档：回滚时可以直接拿上一版的包重装。
     dest = os.path.join(DEB_OUT, re.sub(r"[^A-Za-z0-9._-]", "_", tag))
     os.makedirs(dest, exist_ok=True)
     paths = []
-    for pkg in DEB_PKGS:
+    for pkg in targets:
         name, url = assets[pkg]
         try:
             data = _http_get_bytes(url)
@@ -1084,7 +1116,9 @@ def cmd_update():
         paths.append(path)
     out.append(f"已下载并校验 {len(paths)} 个包 -> {dest}")
 
-    before = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
+    # 主程序必装必升，版本以它为准。
+    ver_pkg = shlex.quote(DEB_CORE)
+    before = _run_cmd(f"dpkg-query -W -f='${{Version}}' {ver_pkg}", timeout=60)
     before_ver = (before.stdout or "").strip() or "未安装"
 
     # 同版本号重装时 apt 会判「已是最新」直接跳过，必须 --reinstall，
@@ -1096,15 +1130,36 @@ def cmd_update():
     )
     if r.returncode != 0:
         return "安装失败：\n" + (r.stderr or r.stdout)[-800:]
-    after = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
+    after = _run_cmd(f"dpkg-query -W -f='${{Version}}' {ver_pkg}", timeout=60)
     after_ver = (after.stdout or "").strip() or "未知"
     out.append(f"已安装 {len(paths)} 个包：{before_ver} -> {after_ver}")
+
+    if skipped:
+        out.append("跳过本机未安装的包：" + "、".join(skipped))
+
+    # 此前不是 deb 装的：这次是接管，如实说明。旧安装若在 /etc/systemd/system
+    # 下留了同名 unit，它会盖住 deb 的 unit，那种情况得人来确认，我们不替他动。
+    if not had_core:
+        out.append("本机此前没有 deb 装的 " + DEB_CORE
+                   + "（源码或手工安装），本次已由 deb 接管；"
+                     "若旧安装自带 /etc/systemd/system 下的同名 unit，"
+                     "它会覆盖 deb 的 unit，请确认后自行重启。")
+
+    # 只重启本机确实有这个 unit 的服务：未装的连接器没有 unit，
+    # systemctl restart 点它的名字会报错，也没意义。
+    units = []
+    for pkg in targets:
+        for unit in DEB_UNITS.get(pkg, ()):
+            if unit not in units:
+                units.append(unit)
+    if not units:
+        return "\n".join(out)
 
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。
     _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu) >/dev/null 2>&1 &")
-    out.append("服务将在 5 秒后重启（本条消息先送达）")
+             + " ".join(units) + ") >/dev/null 2>&1 &")
+    out.append("服务将在 5 秒后重启（本条消息先送达）：" + " ".join(units))
     return "\n".join(out)
 
 

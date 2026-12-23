@@ -771,8 +771,9 @@ def _release(names):
     }
 
 
-def _patch(release, bad=None):
-    calls = {"run": [], "urls": []}
+def _patch(release, bad=None, installed=None):
+    installed = O.DEB_PKGS if installed is None else installed
+    calls = {"run": [], "urls": [], "installed": installed}
 
     def fake_http(url, token="", accept="application/octet-stream", timeout=120):
         calls["urls"].append(url)
@@ -784,7 +785,15 @@ def _patch(release, bad=None):
     def fake_run(cmd, timeout=None):
         calls["run"].append(cmd)
         if cmd.startswith("dpkg-query"):
-            return _FakeRun(0, _VER + "\n")
+            pkg = cmd.split()[-1]
+            if "${Status}" in cmd:
+                if pkg in calls["installed"]:
+                    return _FakeRun(0, "install ok installed\n")
+                return _FakeRun(1, "", "dpkg-query: no packages found")
+            # 没装的包查版本要像真 dpkg 一样失败，否则「未安装 ->」这类分支测不到
+            if pkg in calls["installed"]:
+                return _FakeRun(0, _VER + "\n")
+            return _FakeRun(1, "", "dpkg-query: no packages found")
         return _FakeRun(0, "", "")
 
     O.DEB_OUT = _DEBTMP
@@ -846,6 +855,60 @@ check("不再从源码打包：命令里没有 git / build_debs",
 check("重启仍是延迟异步执行", "sleep 5" in joined, joined[:200])
 check("结果里带版本变化与下载落点",
       "已下载并校验 4 个包" in r and f"{_VER} -> {_VER}" in r, r)
+
+# 主程序必升，连接器按本机是否已装：没装的连接器不下载、不安装、不重启
+_CORE = "python3-nopass-agent"
+_FEISHU = "python3-nopass-agent-connector-feishu"
+calls = _patch(_release(_names()), installed=[_CORE, _FEISHU])
+r = O.cmd_update()
+apt = _apt_calls(calls)
+joined = "\n".join(calls["run"])
+check("只装有 feishu 时，apt 只装主体包与 feishu 两个",
+      len(apt) == 1
+      and f"{_CORE}_{_VER}_all.deb" in apt[0]
+      and f"{_FEISHU}_{_VER}_all.deb" in apt[0]
+      and "dingtalk" not in apt[0] and "wecom" not in apt[0], apt[:1])
+check("只装有 feishu 时，未装的包不下载",
+      not any("wecom" in u or "dingtalk" in u for u in calls["urls"]), calls["urls"])
+check("结果里写明跳过了哪些包",
+      "跳过本机未安装的包" in r and "wecom" in r and "dingtalk" in r, r)
+check("只重启本机有 unit 的服务",
+      "systemctl restart nopass-agent-feishu)" in joined
+      and "nopass-agent-dingtalk" not in joined
+      and "nopass-agent-wecom" not in joined, joined[-300:])
+
+# 未装的包在 Release 上缺资产，不该拦住整次更新
+calls = _patch(_release([n for n in _names() if "wecom" not in n]),
+               installed=[_CORE, _FEISHU])
+r = O.cmd_update()
+check("未安装的包缺资产不影响更新",
+      "缺少资产" not in r and len(_apt_calls(calls)) == 1, r)
+
+# 只装了主体包（没有连接器 unit）：装完不重启
+calls = _patch(_release(_names()), installed=[_CORE])
+r = O.cmd_update()
+check("只装主体包时不点任何 unit",
+      len(_apt_calls(calls)) == 1 and "systemctl restart" not in "\n".join(calls["run"]), r)
+
+# 主程序此前不是 deb 装的（源码/手工）：这次也要由 deb 接管
+calls = _patch(_release(_names()), installed=[])
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("主程序未用 deb 装也照装（接管）",
+      len(apt) == 1 and f"{_CORE}_{_VER}_all.deb" in apt[0], apt[:1])
+check("接管时如实说明并提示 unit 覆盖风险",
+      "已由 deb 接管" in r and "/etc/systemd/system" in r, r)
+check("接管时未装的连接器仍不下载",
+      not any("connector" in u for u in calls["urls"]), calls["urls"])
+check("接管时旧版本报未安装",
+      "未安装 ->" in r, r)
+
+# 主程序必升：哪怕只有主程序一个，也要升它
+calls = _patch(_release(_names()), installed=[_CORE])
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("主程序必装必升",
+      len(apt) == 1 and f"{_CORE}_{_VER}_all.deb" in apt[0], apt[:1])
 
 
 def _http_404(url, token="", accept="application/octet-stream", timeout=120):
