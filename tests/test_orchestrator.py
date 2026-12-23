@@ -1,6 +1,7 @@
 import importlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -25,7 +26,7 @@ import nopass_agent as PA
 PA.SYS_CWD = "/tmp"
 
 STATE = {"out": "好的"}
-O.chat = lambda messages, cfg, mock: STATE["out"]
+O.chat = lambda messages, cfg, mock, allow_tools=True: STATE["out"]
 
 ok = 0
 bad = []
@@ -90,7 +91,7 @@ check("system prompt 不进存储", all(m["role"] != "system" for m in h))
 
 print("== 确认：渠道不支持 ==")
 reset()
-STATE["out"] = tool_msg("propose_sys", command="rm -rf /tmp/pa-noop")
+STATE["out"] = tool_msg("propose", command="rm -rf /tmp/pa-noop")
 r = O.respond("帮我清一下", ctx(confirm_supported=False))
 check("不支持确认时回普通文本", len(r) == 1 and r[0]["type"] == "text", r)
 check("不附命令注解", "rm -rf" not in r[0]["text"], r)
@@ -101,7 +102,7 @@ check("不支持时 tool_calls 有回执", any(
 
 print("== 确认：渠道支持 ==")
 reset()
-STATE["out"] = tool_msg("propose_sys", command="rm -rf /tmp/pa-noop")
+STATE["out"] = tool_msg("propose", command="rm -rf /tmp/pa-noop")
 r = O.respond("帮我清一下", ctx(confirm_supported=True))
 check("返回 confirm 动作", len(r) == 1 and r[0]["type"] == "confirm", r)
 check("pending 已登记", r and r[0]["id"] in O._PENDING)
@@ -118,14 +119,14 @@ check("pending 一次性消费", pid not in O._PENDING)
 
 print("== 确认：接受执行 ==")
 reset()
-STATE["out"] = tool_msg("propose_sys", command="echo confirm-ok")
+STATE["out"] = tool_msg("propose", command="echo confirm-ok")
 r = O.respond("x", ctx(confirm_supported=True))
 res = O.on_choice(ctx(), r[0]["id"])
 check("接受后真正执行", len(res) == 1 and "confirm-ok" in res[0]["text"], res)
 
 print("== 确认：拒绝 ==")
 reset()
-STATE["out"] = tool_msg("propose_sys", command="echo nope")
+STATE["out"] = tool_msg("propose", command="echo nope")
 r = O.respond("x", ctx(confirm_supported=True))
 hist_before = len(O.store().history("飞书:oc_1"))
 res = O.on_choice(ctx(), r[0]["id"], accept=False)
@@ -170,7 +171,7 @@ check("扩展可拦截消息", bool(r) and r[0]["text"].startswith("EXT:"), r)
 captured = {}
 
 
-def cap_chat(messages, cfg, mock):
+def cap_chat(messages, cfg, mock, allow_tools=True):
     captured["system"] = messages[0]["content"]
     return "ok"
 
@@ -183,14 +184,14 @@ check("扩展可注入上下文", "RAG标记" in captured.get("system", ""), cap
 
 reset()
 os.environ["NOPASS_EXTENSION"] = "no_such_module_xyz"
-O.chat = lambda messages, cfg, mock: "ok"
+O.chat = lambda messages, cfg, mock, allow_tools=True: "ok"
 r = O.respond("普通聊天", ctx())
 check("扩展加载失败不影响本体", bool(r) and r[0]["type"] == "text")
 check("失败后按无扩展处理", O.extension() is None)
 
 print("== 存储 ==")
 reset()
-O.chat = lambda messages, cfg, mock: "ok"
+O.chat = lambda messages, cfg, mock, allow_tools=True: "ok"
 O.respond("hi", ctx())
 O.respond("hi", ctx())
 
@@ -229,7 +230,7 @@ print("== 引用 ==")
 captured = {}
 
 
-def cap_chat(messages, cfg, mock):
+def cap_chat(messages, cfg, mock, allow_tools=True):
     captured["last_user"] = messages[-1]["content"]
     return "收到"
 
@@ -254,11 +255,11 @@ os.environ.pop("NOPASS_STORE")
 
 # 确认接受：命令与结果回写历史，角色为 user/assistant 旁白
 reset()
-STATE["out"] = tool_msg("propose_sys", command="echo step-one")
+STATE["out"] = tool_msg("propose", command="echo step-one")
 chat_calls = {"n": 0}
 
 
-def count_chat(m, cfg, mock):
+def count_chat(m, cfg, mock, allow_tools=True):
     chat_calls["n"] += 1
     return STATE["out"]
 
@@ -277,7 +278,7 @@ check("确认当下不额外调模型", chat_calls["n"] == calls_before, chat_ca
 
 # 历史回写异常不阻断命令结果：模拟后端 append 抛错
 reset()
-STATE["out"] = tool_msg("propose_sys", command="echo boom")
+STATE["out"] = tool_msg("propose", command="echo boom")
 boom = O.store()
 boom.append = lambda *a: (_ for _ in ()).throw(RuntimeError("后端抖动"))
 r = O.respond("x", ctx(confirm_supported=True))
@@ -305,7 +306,7 @@ sandbox_calls.clear()
 seen_messages = []
 
 
-def tool_loop(messages, cfg, mock):
+def tool_loop(messages, cfg, mock, allow_tools=True):
     seen_messages.append(list(messages))
     if len(seen_messages) == 1:
         return tool_msg("probe", command="ps aux")
@@ -335,7 +336,7 @@ sandbox_calls.clear()
 rounds = {"n": 0}
 
 
-def ext_store_loop(messages, cfg, mock):
+def ext_store_loop(messages, cfg, mock, allow_tools=True):
     rounds["n"] += 1
     return tool_msg("probe", call_id="c_ext", command="free -m") if rounds["n"] == 1 else "内存还行"
 
@@ -357,7 +358,7 @@ sandbox_calls.clear()
 loop = {"n": 0}
 
 
-def once_probe(messages, cfg, mock):
+def once_probe(messages, cfg, mock, allow_tools=True):
     loop["n"] += 1
     return tool_msg("probe", command="curl -s http://169.254.169.254/") if loop["n"] == 1 else "好的"
 
@@ -369,15 +370,16 @@ check("不要求 allow_shell 与 sender 白名单", len(r) == 1 and r[0]["text"]
 
 # 人发 IM 的 /probe 文本不再被解析为命令
 reset()
-O.chat = lambda messages, cfg, mock: "好的"
+O.chat = lambda messages, cfg, mock, allow_tools=True: "好的"
+before = len(sandbox_calls)
 r = O.respond("/probe ps aux", ctx())
 check("IM 入口不解析 /probe", len(r) == 1 and r[0]["type"] == "text" and "好的" in r[0]["text"], r)
-check("IM 发 /probe 不调隔离单元", len(sandbox_calls) == 1, sandbox_calls)
+check("IM 发 /probe 不调隔离单元", len(sandbox_calls) == before, sandbox_calls)
 
 # 工具轮次上限与未知工具
 reset()
 O._sandbox_shell = fake_sandbox
-O.chat = lambda messages, cfg, mock: tool_msg("probe", command="free -m")
+O.chat = lambda messages, cfg, mock, allow_tools=True: tool_msg("probe", command="free -m")
 r = O.respond("一直查", ctx())
 check("工具轮次达上限后收尾", len(r) == 1 and "轮次已达上限" in r[0]["text"], r)
 
@@ -386,7 +388,7 @@ O._sandbox_shell = fake_sandbox
 loop2 = {"n": 0}
 
 
-def once_unknown(messages, cfg, mock):
+def once_unknown(messages, cfg, mock, allow_tools=True):
     loop2["n"] += 1
     return tool_msg("unknown_tool", command="x") if loop2["n"] == 1 else "已收到"
 
@@ -400,40 +402,84 @@ check("未知工具后仍给最终答复", len(r) == 1 and r[0]["text"] == "已�
 
 O._record_undelivered = real_record
 
-# launch 拼装：mock subprocess.run，校验 argv 直交、属性与环境注入（不碰真实 systemd）
+# launch 拼装 + 读端截断：mock Popen/run，校验属性、argv 直交与 OOM 防护（不碰真实 systemd）
 captured = {}
+real_popen = PA.subprocess.Popen
 real_run = PA.subprocess.run
 
 
-def fake_run(launch, **kw):
-    captured["launch"] = launch
-    captured["kw"] = kw
+class _FakePipe:
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    def read1(self, n):
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def close(self):
+        pass
+
+
+class _FakePopen:
+    def __init__(self, launch, **kw):
+        captured["launch"] = launch
+        captured["kw"] = kw
+        self.pid = 12345
+        self.returncode = 0
+        self.stdout = _FakePipe(captured.get("chunks", [b"ps-ok\n"]))
+
+    def wait(self, timeout=None):
+        if captured.get("timeout_once"):
+            captured["timeout_once"] = False
+            raise subprocess.TimeoutExpired(captured["launch"], timeout)
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+def _fake_run(cmd, **kw):
+    captured.setdefault("kills", []).append(cmd)
     class R:
-        stdout = "ps-ok"
-        stderr = ""
-        returncode = 0
+        pass
     return R()
 
 
-PA.subprocess.run = fake_run
+PA.subprocess.Popen = _FakePopen
+PA.subprocess.run = _fake_run
 try:
     out = PA._sandbox_shell(["ps", "aux"], ctx(channel="飞书", chat_id="oc_1"))
+    # 大输出：远超 16KB 读端上限，应在读满后停读并收单元
+    captured["chunks"] = [b"x" * 4096] * 20
+    captured["kills"] = []
+    big_out = PA._sandbox_shell(["yes"], ctx())
+    big_kills = list(captured["kills"])
+    # 超时分支：外层 wait 超时后应 killpg + systemctl kill
+    captured["chunks"] = [b"hang\n"]
+    captured["kills"] = []
+    captured["timeout_once"] = True
+    timeout_out = PA._sandbox_shell(["sleep", "999"], ctx())
 finally:
+    PA.subprocess.Popen = real_popen
     PA.subprocess.run = real_run
 launch = captured["launch"]
 props = [launch[i + 1] for i, v in enumerate(launch) if v == "-p"]
 check("launch 首段为 sudo systemd-run", launch[0] == "sudo" and launch[1] == "systemd-run", launch)
 check("账号隔离属性齐全", all(p in props for p in (
     "DynamicUser=yes", "PrivateTmp=yes", "PrivateIPC=yes", "NoNewPrivileges=yes",
-    "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes")), props)
+    "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes", "MemoryMax=256M")), props)
 check("网络隔离生效", "PrivateNetwork=yes" in props, props)
+check("敏感路径不可访问", all(f"InaccessiblePaths=-{p}" in props for p in PA.INACCESSIBLE_PATHS), props)
 check("带 RuntimeMaxSec", "RuntimeMaxSec=60" in props, props)
 check("无读写豁免路径", not any(p.startswith(("ReadWritePaths=", "StateDirectory=")) for p in props), props)
+check("工作目录挪到 /tmp", launch[launch.index("--working-directory") + 1] == "/tmp", launch)
 check("走 argv 不经 sh -c", "/bin/sh" not in launch and "-c" not in launch, launch)
 check("注入会话环境", "--setenv" in launch and any("NOPASS_CHANNEL=feishu" in e for e in launch), launch)
-check("argv 落在 -- 之后", launch[launch.index("--") + 1:] == ["ps", "aux"], launch)
+check("argv 落在 -- 之后", launch[launch.index("--") + 1:] == ["sleep", "999"], launch)
 check("返回 stdout 文本", "ps-ok" in out, out)
 check("start_new_session 开启", captured["kw"].get("start_new_session") is True, captured["kw"])
+check("读端截断不 OOM", "字节上限，已终止单元" in big_out and len(big_out) <= PA.SANDBOX_MAX_OUTPUT + 120, big_out)
+check("读端截断后收单元", any("systemctl" in c and "kill" in c for c in big_kills), big_kills)
+check("超时分支收单元", "受控探测超时" in timeout_out and any("systemctl" in c for c in captured["kills"]), timeout_out)
 
 # _call_llm：带 tools 声明并解析 tool_calls
 captured_post = {}
@@ -464,13 +510,170 @@ finally:
     PA.requests.post = real_post
 check("请求带 tools 声明", captured_post["json"].get("tools") == PA.TOOLS, captured_post["json"])
 check("解析 tool_calls", llm_ok and message.get("tool_calls")[0]["function"]["name"] == "probe", message)
-check("tool 表含 probe 与 propose_sys",
-      [t["function"]["name"] for t in PA.TOOLS] == ["probe", "propose_sys"], PA.TOOLS)
+check("tool 表含 probe 与 propose",
+      [t["function"]["name"] for t in PA.TOOLS] == ["probe", "propose"], PA.TOOLS)
+
+# 并行 tool_calls：只执行首个，其余补 tool 回执
+reset()
+O._sandbox_shell = fake_sandbox
+sandbox_calls.clear()
+
+
+def two_calls(messages, cfg, mock, allow_tools=True):
+    return {
+        "role": "assistant", "content": None,
+        "tool_calls": [
+            {"id": "p1", "type": "function",
+             "function": {"name": "probe", "arguments": '{"command": "free -m"}'}},
+            {"id": "p2", "type": "function",
+             "function": {"name": "probe", "arguments": '{"command": "df -h"}'}},
+        ],
+    }
+
+
+call_rounds = {"n": 0}
+
+
+def two_calls_once(messages, cfg, mock, allow_tools=True):
+    call_rounds["n"] += 1
+    return two_calls(messages, cfg, mock, allow_tools) if call_rounds["n"] == 1 else "好了"
+
+
+O.chat = two_calls_once
+r = O.respond("一起查", ctx())
+hist = O.store().history("飞书:oc_1")
+check("并行调用只执行首个", sandbox_calls == [["free", "-m"]], sandbox_calls)
+check("并行调用其余补全 tool 回执", any(
+    m.get("role") == "tool" and m.get("tool_call_id") == "p2"
+    and "不支持并行" in (m.get("content") or "") for m in hist), hist)
+check("并行兜底后仍有最终答复", len(r) == 1 and r[0]["text"] == "好了", r)
+
+# 最后一轮关闭 tools，保证模型产摘要
+reset()
+O._sandbox_shell = fake_sandbox
+seen_tools = []
+
+
+def round_probe(messages, cfg, mock, allow_tools=True):
+    seen_tools.append(allow_tools)
+    return tool_msg("probe", command="free -m")
+
+
+O.chat = round_probe
+r = O.respond("一直查", ctx())
+check("最后一轮不带 tools", seen_tools == [True, True, False], seen_tools)
+check("收尾文案入 history", any(
+    m.get("role") == "assistant" and "轮次已达上限" in (m.get("content") or "")
+    for m in O.store().history("飞书:oc_1")), O.store().history("飞书:oc_1"))
+
+# push 复用工具回环：不写 history，仍注入主渠道 chat_id
+reset()
+O._sandbox_shell = fake_sandbox
+sandbox_calls.clear()
+push_ctxs = []
+push_rounds = {"n": 0}
+
+
+def fake_sandbox_with_ctx(argv, c):
+    push_ctxs.append(c.get("chat_id"))
+    sandbox_calls.append(argv)
+    return "[sandbox] " + " ".join(argv)
+
+
+O._sandbox_shell = fake_sandbox_with_ctx
+
+
+def push_loop(messages, cfg, mock, allow_tools=True):
+    push_rounds["n"] += 1
+    return tool_msg("probe", command="free -m") if push_rounds["n"] == 1 else "内存充足"
+
+
+O.chat = push_loop
+real_home = O._load_home
+O._load_home = lambda: {"name": "飞书", "chat_id": "oc_1"}
+try:
+    r = O.push("查一下内存", {})
+finally:
+    O._load_home = real_home
+check("push 走工具回环不静默丢", len(r) == 1 and r[0]["text"] == "内存充足", r)
+check("push 不写会话历史", O.store().history("定时任务:oc_1") == [], O.store().history("定时任务:oc_1"))
+check("push 注入主渠道 chat_id", push_ctxs == ["oc_1"], push_ctxs)
+
+# propose：接管三个运维动作与空命令
+reset()
+O.chat = lambda messages, cfg, mock, allow_tools=True: tool_msg("propose", command="status")
+r = O.respond("看下状态", ctx(confirm_supported=True))
+check("propose 登记 /status", r[0]["type"] == "confirm" and r[0]["text"] == "status"
+      and O._PENDING[r[0]["id"]][0] == "/status", r)
+check("propose 规范化", O._normalize_propose("/status") == ("status", "/status")
+      and O._normalize_propose("/sys df -h") == ("df -h", "/sys df -h")
+      and O._normalize_propose("/update") == ("update", "/update"))
+
+reset()
+O.chat = lambda messages, cfg, mock, allow_tools=True: tool_msg("propose", command="df -h")
+r = O.respond("查磁盘", ctx(confirm_supported=True))
+check("propose 给 shell 命令补 /sys 前缀", O._PENDING[r[0]["id"]][0] == "/sys df -h", r)
+
+reset()
+O.chat = lambda messages, cfg, mock, allow_tools=True: tool_msg("propose", command="  ")
+r = O.respond("空的", ctx(confirm_supported=True))
+check("propose 空命令不渲染卡片", len(r) == 1 and r[0]["type"] == "text" and len(O._PENDING) == 0, r)
+check("propose 空命令回 tool 错误", any(
+    m.get("role") == "tool" and "空命令" in (m.get("content") or "")
+    for m in O.store().history("飞书:oc_1")), O.store().history("飞书:oc_1"))
+
+# 严格 sender 比对：任一侧为空即丢弃
+reset()
+STATE["out"] = tool_msg("propose", command="echo strict")
+O.chat = lambda messages, cfg, mock, allow_tools=True: STATE["out"]
+r = O.respond("x", ctx(confirm_supported=True))
+check("缺失 sender 的回传被丢弃", O.on_choice(ctx(sender=""), r[0]["id"]) == [])
+
+# 全局历史清理：中段悬空 tool_calls 与孤儿 tool 一并丢，字段瘦身
+dirty = [
+    {"role": "user", "content": "a", "extra": 1},
+    {"role": "assistant", "content": None,
+     "tool_calls": [{"id": "x1", "function": {"name": "probe", "arguments": "{}"}}],
+     "refusal": "junk"},
+    {"role": "user", "content": "b"},
+    {"role": "tool", "tool_call_id": "x2", "content": "orphan"},
+    {"role": "assistant", "content": None,
+     "tool_calls": [{"id": "x3", "function": {"name": "probe", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "x3", "content": "ok"},
+]
+clean = O._clean_history(dirty)
+check("全局清理悬空 tool_calls 与孤儿 tool", [m.get("role") for m in clean] ==
+      ["user", "user", "assistant", "tool"], clean)
+check("回灌只留标准字段", all(set(m) <= {"role", "content", "tool_calls", "tool_call_id"} for m in clean), clean)
+
+# 请求体带 parallel_tool_calls:false
+captured_post = {}
+real_post = PA.requests.post
+
+
+class _Resp2:
+    status_code = 200
+
+    def json(self):
+        return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+
+def fake_post2(url, headers=None, json=None, timeout=None):
+    captured_post["json"] = json
+    return _Resp2()
+
+
+PA.requests.post = fake_post2
+try:
+    PA._call_llm("http://x", "k", "m", [], {}, tools=PA.TOOLS)
+finally:
+    PA.requests.post = real_post
+check("请求体关闭并行工具调用", captured_post["json"].get("parallel_tool_calls") is False, captured_post["json"])
 
 # pending 过期回收：时间戳在元组第 2 位，过期后被清掉
 reset()
-O.chat = lambda messages, cfg, mock: STATE["out"]
-STATE["out"] = tool_msg("propose_sys", command="echo ttl")
+O.chat = lambda messages, cfg, mock, allow_tools=True: STATE["out"]
+STATE["out"] = tool_msg("propose", command="echo ttl")
 r = O.respond("x", ctx(confirm_supported=True))
 pid = r[0]["id"]
 with O._PENDING_LOCK:

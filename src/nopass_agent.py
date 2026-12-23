@@ -45,8 +45,8 @@ TOOLS = [
             "name": "probe",
             "description": (
                 "在隔离身份下执行一条服务器观察命令。命令不设白名单，但单元为临时动态账号，"
-                "不落盘、无网络能力、跑完即销。用于查进程、端口、磁盘、日志等只读观察；"
-                "结果只回喂模型，不直接推给聊天用户。"
+                "不落盘、无网络能力、跑完即销。可读 /proc 的进程与内存、挂载与磁盘、可读文件内容；"
+                "无网络、无 systemd 状态、无 journal。结果只回喂模型，不直接推给聊天用户。"
             ),
             "parameters": {
                 "type": "object",
@@ -60,15 +60,16 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "propose_sys",
+            "name": "propose",
             "description": (
-                "提议一条以服务器身份执行的运维命令，需聊天用户在确认卡片上点接受后才会执行。"
-                "仅用于确实需要写入、改配置、装包或其它高权限操作；观察类需求改用 probe。"
+                "提议一项以服务器身份执行的运维动作，需聊天用户在确认卡片上点接受后才会执行。"
+                "支持两类：一条 shell 命令（写入、改配置、装包等高权限操作，观察类需求改用 probe），"
+                "或 /sethome、/update、/status 三个运维动作；/update 耗时较长且会重启三个连接器服务。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "建议执行的 shell 命令"}
+                    "command": {"type": "string", "description": "建议执行的 shell 命令或运维动作"}
                 },
                 "required": ["command"],
             },
@@ -86,6 +87,13 @@ STREAM_SLICE = 512     # 单行无换行时，攒到这么多字符就先切一�
 # SANDBOX_MAX_OUTPUT 只用于回喂模型的截断，不是 IM 侧限制。
 SANDBOX_TIMEOUT = 60
 SANDBOX_MAX_OUTPUT = 4096
+SANDBOX_MAX_READ_BYTES = 16384   # 读端硬上限，防止父进程被大输出 OOM
+SANDBOX_CWD = "/tmp"             # PrivateTmp 下为私有 tmpfs；不能落在 InaccessiblePaths 里
+INACCESSIBLE_PATHS = (
+    "/opt/nopass-agent",
+    "/etc/nopass-agent",
+    "/var/lib/nopass-agent",
+)
 SANDBOX_UNIT_PREFIX = "nopass-sandbox"
 
 HOME_FILE = "/var/lib/nopass-agent/home.json"
@@ -286,18 +294,38 @@ def _run_cmd(cmd, timeout=300):
     )
 
 
+def _kill_sandbox_proc(proc, unit):
+    """按进程组与单元名一起收，避免只杀 sudo 留下 transient service 继续跑。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        subprocess.run(
+            ["sudo", "systemctl", "kill", "--kill-who=all", unit],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=10,
+        )
+    except Exception:
+        pass
+
+
 def _sandbox_shell(argv, ctx):
     """在独立 systemd 临时单元里跑一条模型工具调用命令。
 
     不限制命令本身，靠两层内核级权限兜底：
       账号权限：DynamicUser=yes（跑完即销、不留静态账号）、PrivateTmp=yes、
                 PrivateIPC=yes（私有 /dev/shm）、NoNewPrivileges=yes（禁提权）、
-                ProtectSystem=strict（根目录整体只读）、ProtectHome=yes、
-                PrivateDevices=yes；不设任何 ReadWritePaths/StateDirectory。
+                ProtectSystem=strict（根目录整体只读）、InaccessiblePaths 封掉
+                代码/配置/状态目录、MemoryMax 限单元内存；无读写豁免。
       网络权限：PrivateNetwork=yes（独立 netns，只留私有 loopback，
                 不请求自定义外部接口，IMDS 与宿主本机服务均不可达）。
       RuntimeMaxSec：单元自身到点被 systemd 收掉，不依赖外层 sudo 被杀。
-    命令以 argv 直交 `systemd-run --`，不经过 `/bin/sh -c`；不设命令白名单。
+    读端按字节增量读，读满 SANDBOX_MAX_READ_BYTES 即停读并收单元，
+    不用 capture_output 全量入内存；命令以 argv 直交 `systemd-run --`。
     临时单元由本体经免密 sudo 起系统级 transient service；执行失败如实返回，
     不降级成服务身份直跑。
     """
@@ -317,45 +345,71 @@ def _sandbox_shell(argv, ctx):
         "ProtectHome=yes",
         "PrivateDevices=yes",
         "PrivateNetwork=yes",
+        "MemoryMax=256M",
         f"RuntimeMaxSec={SANDBOX_TIMEOUT}",
-    ]
+    ] + [f"InaccessiblePaths=-{p}" for p in INACCESSIBLE_PATHS]
 
     unit = f"{SANDBOX_UNIT_PREFIX}-{os.getpid()}-{time.time_ns() % 100000}"
     launch = (
         ["sudo", "systemd-run", "--unit", unit, "--pipe", "--wait", "--quiet"]
         + [v for p in properties for v in ("-p", p)]
-        + ["--working-directory", SYS_CWD]
+        + ["--working-directory", SANDBOX_CWD]
         + [v for e in setenv for v in ("--setenv", e)]
         + ["--"] + argv
     )
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             launch,
             shell=False,
-            capture_output=True,
-            text=True,
-            # 仅作 sudo/systemd-run 异常卡死的兜底，业务上限由 RuntimeMaxSec 控制
-            timeout=SANDBOX_TIMEOUT + 15,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        # 外层兜底：RuntimeMaxSec 已收单元，这里再按进程组清残留。
-        try:
-            if proc.pid:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
-            pass
-        return f"受控探测启动超时（>{SANDBOX_TIMEOUT}s），已终止。"
     except Exception as exc:
         return f"受控探测启动失败：{exc}"
 
-    out = proc.stdout
-    if proc.stderr:
-        out += "\n[stderr]\n" + proc.stderr
-    out = out.strip() or "(无输出)"
+    buf = bytearray()
+    truncated = False
+
+    def reader():
+        nonlocal truncated
+        try:
+            while True:
+                chunk = proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                room = SANDBOX_MAX_READ_BYTES - len(buf)
+                if len(chunk) > room:
+                    buf.extend(chunk[:room])
+                    truncated = True
+                    _kill_sandbox_proc(proc, unit)
+                    break
+                buf.extend(chunk)
+        except Exception as exc:
+            print(f"[执行层] 读取探测输出异常：{exc}", flush=True)
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    worker = threading.Thread(target=reader, daemon=True)
+    worker.start()
+    try:
+        # 仅作 sudo/systemd-run 异常卡死的兜底，业务上限由 RuntimeMaxSec 控制
+        proc.wait(timeout=SANDBOX_TIMEOUT + 15)
+    except subprocess.TimeoutExpired:
+        _kill_sandbox_proc(proc, unit)
+        proc.wait()
+        return f"受控探测超时（>{SANDBOX_TIMEOUT}s），已终止。"
+    worker.join(timeout=5)
+
+    out = buf.decode("utf-8", "replace").strip() or "(无输出)"
     if len(out) > SANDBOX_MAX_OUTPUT:
         out = out[:SANDBOX_MAX_OUTPUT] + f"\n…（输出超过 {SANDBOX_MAX_OUTPUT} 字符，已截断）"
+    if truncated:
+        out += f"\n…（输出超过 {SANDBOX_MAX_READ_BYTES} 字节上限，已终止单元）"
     if proc.returncode != 0:
         out += f"\n[exit={proc.returncode}]"
     return out
@@ -402,16 +456,25 @@ def _call_llm(base, key, model, history, cfg, tools=None):
     }
     if tools is not None:
         payload["tools"] = tools
+        payload["parallel_tool_calls"] = False
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     timeout = int(cfg.get("AI_TIMEOUT", "25"))
     resp = requests.post(
         base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
     )
     data = resp.json()
+    # 兼容端点不认 parallel_tool_calls 时单独去掉该字段，保留工具能力
+    if resp.status_code == 400 and "parallel_tool_calls" in str(data).lower():
+        payload.pop("parallel_tool_calls", None)
+        resp = requests.post(
+            base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
+        )
+        data = resp.json()
     # 少量兼容端点不认 tools：显式降级为无工具，并打日志，不静默吞掉工具能力
     if resp.status_code == 400 and tools is not None and "tool" in str(data).lower():
         print(f"[执行层] {model} 不支持 Function calling，降级为无工具调用", flush=True)
-        payload.pop("tools")
+        payload.pop("tools", None)
+        payload.pop("parallel_tool_calls", None)
         resp = requests.post(
             base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
         )
@@ -433,7 +496,7 @@ def _call_llm(base, key, model, history, cfg, tools=None):
     return True, message, False
 
 
-def chat(history, cfg, mock):
+def chat(history, cfg, mock, allow_tools=True):
     """调模型，返回 OpenAI assistant 消息 dict（含 content 与可选 tool_calls）。"""
     if mock:
         last = history[-1]
@@ -445,15 +508,16 @@ def chat(history, cfg, mock):
         return {"role": "assistant",
                 "content": "未配置 AI_BASE_URL / AI_API_KEY / AI_MODEL，请用 --mock 运行，或在 .env 配好。"}
 
+    tools = TOOLS if allow_tools else None
     quota_msg = ""
     last_err = ""
     for idx, (base, model, key) in enumerate(chain):
         try:
-            ok, out, limited = _call_llm(base, key, model, history, cfg, tools=TOOLS)
+            ok, out, limited = _call_llm(base, key, model, history, cfg, tools=tools)
             # 限流：短退避重试一次
             if not ok and limited:
                 time.sleep(int(cfg.get("AI_RETRY_DELAY", "3")))
-                ok, out, limited = _call_llm(base, key, model, history, cfg, tools=TOOLS)
+                ok, out, limited = _call_llm(base, key, model, history, cfg, tools=tools)
             if ok:
                 return out
             if limited:

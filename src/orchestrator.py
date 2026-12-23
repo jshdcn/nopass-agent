@@ -234,9 +234,9 @@ def _as_message(out):
     return out if isinstance(out, dict) else {"role": "assistant", "content": str(out or "")}
 
 
-def chat_message(history, cfg, mock):
+def chat_message(history, cfg, mock, allow_tools=True):
     """走执行层原生 Function calling；测试可直接替换 chat 或本函数。"""
-    return _as_message(chat(history, cfg, mock))
+    return _as_message(chat(history, cfg, mock, allow_tools=allow_tools))
 
 
 def _tool_call_args(call):
@@ -249,15 +249,128 @@ def _tool_call_args(call):
 
 
 def _clean_history(history):
-    """历史裁剪可能把一组 tool_calls / tool 切散，丢掉开头落单的条目。"""
-    start = 0
-    while start < len(history):
-        role = history[start].get("role")
-        if role == "tool" or (role == "assistant" and history[start].get("tool_calls")):
-            start += 1
-        else:
-            break
-    return history[start:]
+    """全局清理悬空 tool_calls 与孤儿 tool，只留标准字段，避免 provider 400。
+
+    进程可能在 assistant(tool_calls) 与 tool 回执之间重启，留下中段悬空调用；
+    只裁头部碰不到，必须在任何回灌前做全局配对。
+    """
+    tool_ids = {m.get("tool_call_id") for m in history if m.get("role") == "tool"}
+    valid_ids = set()
+    for m in history:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            if all((c.get("id") or "") in tool_ids for c in m["tool_calls"]):
+                valid_ids.update(c.get("id") for c in m["tool_calls"])
+    out = []
+    for m in history:
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            calls = m["tool_calls"]
+            if not all((c.get("id") or "") in valid_ids for c in calls):
+                continue
+            out.append({
+                "role": "assistant",
+                "content": m.get("content"),
+                "tool_calls": [
+                    {"id": c.get("id"), "type": c.get("type") or "function",
+                     "function": c.get("function")}
+                    for c in calls
+                ],
+            })
+        elif role == "tool":
+            if m.get("tool_call_id") not in valid_ids:
+                continue
+            out.append({"role": "tool", "tool_call_id": m.get("tool_call_id"),
+                        "content": m.get("content")})
+        elif role in ("user", "assistant", "system"):
+            out.append({"role": role, "content": m.get("content")})
+    return out
+
+
+def _normalize_propose(cmd):
+    """把 propose 的命令规范化为 (卡片展示文本, pending 登记命令)。
+
+    卡片展示不带斜杠的裸命令；pending 用 match_command 认识的形式：
+    /sethome、/update、/status 原样登记，其余补 /sys 前缀。
+    """
+    c = (cmd or "").strip()
+    if c.startswith(COMMAND_PREFIX + " "):
+        c = c[len(COMMAND_PREFIX):].strip()
+    op = c.lstrip("/").strip()
+    if op in tuple(k.lstrip("/") for k in OP_COMMANDS):
+        return op, "/" + op
+    return c, (COMMAND_PREFIX + " " + c).strip()
+
+
+def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
+    """执行工具回环；respond 与 push 共用。
+
+    persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
+    propose 回 tool 错误、不渲染卡片。最后一轮关闭 tools，保证模型必产摘要。
+    """
+    key = _session_key(ctx)
+    for rnd in range(MAX_TOOL_ROUNDS):
+        allow_tools = rnd < MAX_TOOL_ROUNDS - 1
+        raw = _as_message(chat_message(
+            messages, ctx["cfg"], ctx.get("mock", False), allow_tools=allow_tools))
+        msg = {"role": "assistant", "content": raw.get("content")}
+        if raw.get("tool_calls"):
+            msg["tool_calls"] = raw["tool_calls"]
+        messages.append(msg)
+        if persist:
+            _append_message(key, msg)
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            return [text((msg.get("content") or "").strip())]
+        # 本地兜底：只执行首个 call，其余补 tool 回执（兼容端点可能忽略 parallel_tool_calls:false）
+        for idx, call in enumerate(calls):
+            name, args, call_id = _tool_call_args(call)
+            if idx > 0:
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": "本轮不支持并行调用"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+                continue
+            if name == "probe":
+                # 结果只回喂模型并落 history；不推 IM，不进 undelivered.jsonl
+                result = _exec_probe(args.get("command") or "", ctx)
+                tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+            elif name == "propose":
+                cmd = str(args.get("command") or "").strip()
+                if not cmd:
+                    receipt = "空命令，未渲染确认卡片"
+                    tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
+                    messages.append(tool_msg)
+                    if persist:
+                        _append_message(key, tool_msg)
+                    continue
+                if not allow_confirm:
+                    receipt = "当前渠道不支持确认卡片，未执行运维提议"
+                    tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
+                    messages.append(tool_msg)
+                    if persist:
+                        _append_message(key, tool_msg)
+                    continue
+                card_text, card_cmd = _normalize_propose(cmd)
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": "已渲染确认卡片，等待用户确认"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+                return [confirm(_pend(card_cmd, ctx), card_text)]
+            else:
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": f"未知工具：{name}"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+    final = "工具调用轮次已达上限，请简化请求。"
+    if persist:
+        _append_message(key, {"role": "assistant", "content": final})
+    return [text(final)]
 
 
 def respond(content, ctx):
@@ -288,50 +401,20 @@ def respond(content, ctx):
     messages.extend(_clean_history(store().history(key)))
     messages.append({"role": "user", "content": user_message})
     _append_history(key, "user", user_message)
-
-    for _ in range(MAX_TOOL_ROUNDS):
-        msg = _as_message(chat_message(messages, ctx["cfg"], ctx.get("mock", False)))
-        messages.append(msg)
-        _append_message(key, msg)
-        calls = msg.get("tool_calls") or []
-        if not calls:
-            return [text((msg.get("content") or "").strip())]
-        for call in calls:
-            name, args, call_id = _tool_call_args(call)
-            if name == "probe":
-                # 结果只回喂模型并落 history；不推 IM，不进 undelivered.jsonl
-                result = _exec_probe(args.get("command") or "", ctx)
-                tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result}
-                messages.append(tool_msg)
-                _append_message(key, tool_msg)
-            elif name == "propose_sys":
-                cmd = str(args.get("command") or "").strip()
-                if not ctx.get("confirm_supported"):
-                    receipt = "此渠道不支持确认卡片，未执行运维提议"
-                    _append_message(key, {"role": "tool", "tool_call_id": call_id, "content": receipt})
-                    return [text(f"（{receipt}）")]
-                # 卡片展示不带斜杠的裸命令；pending 仍复用 /sys 通道的授权与执行
-                card_cmd = (COMMAND_PREFIX + " " + cmd).strip()
-                _append_message(key, {"role": "tool", "tool_call_id": call_id,
-                                      "content": "已渲染确认卡片，等待用户确认"})
-                return [confirm(_pend(card_cmd, ctx), cmd)]
-            else:
-                tool_msg = {"role": "tool", "tool_call_id": call_id, "content": f"未知工具：{name}"}
-                messages.append(tool_msg)
-                _append_message(key, tool_msg)
-    return [text("工具调用轮次已达上限，请简化请求。")]
+    return _run_tool_loop(messages, ctx, allow_confirm=_confirm_supported(ctx), persist=True)
 
 
 def push(prompt, cfg, agent_name=""):
-    """主动推送：单轮，不读写会话历史。"""
+    """主动推送：复用工具回环但不读写历史、不渲染卡片。"""
+    home = _load_home() or {}
+    channel = home.get("name") or "定时任务"
+    chat_id = home.get("chat_id") or ""
+    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id}
     messages = [
-        {
-            "role": "system",
-            "content": build_system_prompt(agent_name=agent_name, channel="定时任务"),
-        },
+        {"role": "system", "content": build_system_prompt(agent_name=agent_name, channel=channel)},
         {"role": "user", "content": prompt},
     ]
-    return [text((_as_message(chat(messages, cfg, False)).get("content") or "").strip())]
+    return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
 
 
 # ---------------------------------------------------------------- 确认
@@ -402,11 +485,12 @@ def on_choice(ctx, choice_id, accept=True):
     if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
         print("[编排层] 丢弃跨会话的确认请求", flush=True)
         return []
-    if sender and ctx.get("sender") and sender != ctx.get("sender"):
+    if (sender or "") != (ctx.get("sender") or ""):
         print("[编排层] 丢弃他人代点的确认请求", flush=True)
         return []
-    # 走 match_shell 而不是直接跑 shell：确认件不能绕过授权与渠道开关
-    result = match_shell(cmd, ctx) or ""
+    # 走 match_command 而不是直接跑 shell：确认件不能绕过授权与渠道开关，
+    # /sys 与 /sethome、/update、/status 共用一套入口
+    result = match_command(cmd, ctx) or ""
     # 命令与结果回写历史：命令记为 user（旁白前缀），结果记为 assistant 旁白，
     # 避免中段 system 角色被非首位 system 透传的供应商拒掉；当下不再额外调模型。
     # 流式模式下结果已经推完、这里拿到空串，历史记一句旁白留痕。

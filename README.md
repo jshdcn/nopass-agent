@@ -10,7 +10,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 1. **自有代码是核心资产**：稳定的自有代码打成 deb 长线维护（版本化、可升级可回滚），
    apt/snap 是公共设施层。
 2. **模型只通过原生 Function calling 触发执行**：`probe` 在账号权限与网络权限两层硬隔离下观测服务器，
-   `propose_sys` 渲染确认卡片由人审批；人发 IM 的 `/sys` 等带外命令在入口处硬编码匹配。
+   `propose` 渲染确认卡片由人审批；人发 IM 的 `/sys` 等带外命令在入口处硬编码匹配。
    聊天通道本身不直接执行，模型也不输出斜杠命令文本。
 3. **全部出站长连接**：企微 WS / 钉钉 Stream / 飞书 WebSocket，无公网入口、无回调加解密。
 4. **调度用系统 cron**（`/etc/cron.d/` + `CRON_TZ=Asia/Shanghai`），不自造调度器。
@@ -19,7 +19,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 | deb | 内容 |
 |---|---|
-| `python3-nopass-agent` | 主体：chat 核心、原生 Function calling（`probe` / `propose_sys`）、`/sys` 命令、定时任务执行器 `nopass-run`、三端共用的报文去重 `dedup` |
+| `python3-nopass-agent` | 主体：chat 核心、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、三端共用的报文去重 `dedup` |
 | `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
@@ -116,23 +116,31 @@ git tag v0.1.0 && git push origin v0.1.0
 - `probe(command)` — 原生 Function calling 工具：模型提议命令，在独立 systemd 临时单元里执行，
   结果以 `role="tool"` 回写会话历史并再次喂回模型，由模型生成答复吐给 IM。
   **不限制命令本身，不设命令白名单，也不需要人工确认**；IM 侧不设超时，也不把原始输出
-  推给聊天用户，因此不进 `undelivered.jsonl`。原始输出按 4096 字符截断后回喂/落 history。
+  推给聊天用户，因此不进 `undelivered.jsonl`。可读 `/proc` 的进程与内存、挂载与磁盘、
+  可读文件内容；无网络、无 systemd 状态、无 journal。
+  读端按字节增量读，读满 16KB 即停读并按进程组 + `systemctl kill` 收掉单元，
+  再用 4096 字符截断回喂/落 history，不用 `capture_output` 全量入内存。
   能力边界由两层内核级权限兜底：
   - **账号权限**：`DynamicUser=yes`（跑完即销、不留静态账号）、`PrivateTmp=yes`、
     `PrivateIPC=yes`（私有 `/dev/shm`）、`NoNewPrivileges=yes`、`ProtectSystem=strict`
-    （根目录整体只读）、`ProtectHome=yes`、`PrivateDevices=yes`；不设任何
-    `ReadWritePaths` / `StateDirectory`，不在硬盘存留任何内容。
+    （根目录整体只读）、`ProtectHome=yes`、`PrivateDevices=yes`、`MemoryMax=256M`；
+    `InaccessiblePaths` 封掉 `/opt/nopass-agent`、`/etc/nopass-agent`、
+    `/var/lib/nopass-agent`，不设任何 `ReadWritePaths` / `StateDirectory`，不在硬盘存留任何内容。
   - **网络权限**：`PrivateNetwork=yes`（独立 netns，只留私有 loopback），不请求自定义
     外部接口，IMDS 与宿主本机服务均不可达；Agent 自身的模型端点与 IM 网关调用在宿主
     进程完成，不受影响。
-  - 命令以 `shlex.split` 拆成 argv 直交 `systemd-run --`，不经过 `/bin/sh -c`；
-    `--setenv` 只给最小 PATH 与会话上下文，AI key 等变量不带进沙箱。
-    `RuntimeMaxSec=60` 是服务端粗拍上限，到点由 systemd 收掉单元；外层超时只作
-    `sudo`/`systemd-run` 异常卡死的兜底。临时单元由本体经免密 sudo 起系统级
-    transient service，启动失败如实返回，不降级成服务身份直跑。
-- `propose_sys(command)` — 原生 Function calling 工具：模型提议运维命令，渲染 IM 确认卡片
-  （卡片展示裸命令，不带斜杠前缀），人点接受后走 `/sys` 带外通道执行并回显；
-  不支持确认卡片的渠道不渲染卡片、不附命令注解。
+  - 命令以 `shlex.split` 拆成 argv 直交 `systemd-run --`，不经过 `/bin/sh -c`，
+    工作目录为 `/tmp`（`PrivateTmp` 私有 tmpfs）；`--setenv` 只给最小 PATH 与会话上下文，
+    AI key 等变量不带进沙箱。`RuntimeMaxSec=60` 是服务端粗拍上限，到点由 systemd 收掉单元；
+    外层超时只作 `sudo`/`systemd-run` 异常卡死的兜底。临时单元由本体经免密 sudo 起
+    系统级 transient service，启动失败如实返回，不降级成服务身份直跑。
+- `propose(command)` — 原生 Function calling 工具：模型提议运维动作，渲染 IM 确认卡片
+  （卡片展示裸命令，不带斜杠前缀），人点接受后走 `match_command` 执行并回显。
+  支持一条 shell 命令，或 `/sethome`、`/update`、`/status`（`/update` 耗时较长且会重启
+  三个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
+- 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 3 轮、最后一轮关闭
+  `tools` 保证产摘要；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
+  `role="tool"` 回执；回灌前全局清理悬空 `tool_calls` 与孤儿 `tool`，只保留标准字段。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
   `/etc/cron.d/nopass-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
   和 `/var/lib/nopass-agent/jobs/<名>.txt`（提示词）。执行器 `/usr/bin/nopass-run <名>`
@@ -149,7 +157,7 @@ git tag v0.1.0 && git push origin v0.1.0
 | `NOPASS_EXTENSION` | `handle(content, ctx)` 返回动作列表或 `None`；可选 `context(key, ctx)` 返回追加进 system prompt 的文本 | 没有扩展钩子，只有命令与聊天 |
 | `NOPASS_STORE` | `open_store()`，返回对象需有 `append` / `history` | 进程内存，重启即清 |
 
-出口由模型的原生 Function calling 决定：`probe` 在隔离单元执行并回喂模型，`propose_sys` 渲染确认卡片（仅实现了卡片渲染的渠道发出），其余 → 普通文本。不支持确认卡片的渠道不发确认件，也不附命令注解。
+出口由模型的原生 Function calling 决定：`probe` 在隔离单元执行并回喂模型，`propose` 渲染确认卡片（仅实现了卡片渲染的渠道发出），其余 → 普通文本。不支持确认卡片的渠道不发确认件，也不附命令注解。
 
 确认接受后：命令记为 `user`（带【已执行命令】前缀）、结果记为 `assistant` 旁白（带【命令执行结果】前缀）回写会话历史，当条只回显结果，当下不再额外调模型；下一条消息进来时模型读历史即可看到上一步结果。拒绝不留痕、不调模型。
 
@@ -161,7 +169,7 @@ git tag v0.1.0 && git push origin v0.1.0
 ## 测试
 
 ```bash
-python3 tests/test_orchestrator.py     # 70 项，离线，不碰任何真实渠道
+python3 tests/test_orchestrator.py     # 92 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
