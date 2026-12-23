@@ -73,11 +73,15 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 发版：
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.0-2 && git push origin v0.1.0-2
 ```
 
-版本号仍写死在 `packaging/build_debs.py` 的 `ver` 字段，tag 只决定 Release 的名字，
-不会改变产物版本，两者要手工保持一致。
+版本号规则：
+
+- **正式发布**：`release-debs.yml` 从 tag 剥掉前导 `v` 传入 `NOPASS_VER`（`v0.1.0-2` → `0.1.0-2`），四个包的版本号与连接器 `deps` 互锁都取这个值
+- **快照包**（CI / 自测）：不传 `NOPASS_VER`，打包器派生 `BASE_VER+UTC时间戳.短哈希`，如 `0.1.0-2+20261223091509.c6fc21d`；时间戳保证后打的号更大，短哈希兜底同秒并发并可回溯提交
+- 同一个上游重打（打包修复、上游未变）只增修订号：`0.1.0-1` → `0.1.0-2`；上游有改动再增上游版本
+- 快照号高于基线、低于下一个正式版；快照之后不能再发一个同号的正式版，否则会被当成降级
 
 ## 升级 / 回滚
 
@@ -103,7 +107,7 @@ git tag v0.1.0 && git push origin v0.1.0
 
 两个参数各管一件事，不能互相替代：
 
-- `--reinstall`：版本号相同也要重装。版本号写在打包器里（`0.1.0-1`），不带它 apt 判「已是最新」直接跳过。
+- `--reinstall`：版本号相同也要重装。不带它 apt 判「已是最新」直接跳过。
 - `--allow-downgrades`：装比当前更低的版本。`-y` 下 apt 没有这个参数会直接拒绝（`E: Packages were downgraded and -y was used without --allow-downgrades`），`--reinstall` 管不到降级。
 
 `/update` 只带 `--reinstall`、故意不带 `--allow-downgrades`：它只向前装最新发布，
