@@ -1,6 +1,6 @@
 # 日常构建：push / PR 只出 artifact，不进 Release。
 # 实装顺序：先打包 -> apt 装运行时依赖 -> dpkg -i 实装 -> 安装后导入自检 -> 离线回归。
-# 矩阵覆盖 GitHub 托管可用的 Ubuntu 版本与架构（x64 / arm64）。
+# 官方只承诺且只验证 Ubuntu 26.04（x64 / arm64），其余发行版与旧版本由用户自行验证。
 name: build-debs
 
 on:
@@ -30,11 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         runner:
-          - ubuntu-22.04
-          - ubuntu-24.04
           - ubuntu-26.04
-          - ubuntu-22.04-arm
-          - ubuntu-24.04-arm
           - ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
@@ -120,30 +116,3 @@ jobs:
           path: |
             dist/*.deb
             dist/SHA256SUMS
-
-  debian:
-    # 产物架构中立（Architecture: all，上游 wheel 纯 Python），在宿主 Ubuntu 上打包，
-    # 再挂进 Debian 容器实装并回归；矩阵覆盖稳定版 trixie 与旧稳定版 bookworm。
-    runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: false
-      matrix:
-        debian: [trixie, bookworm]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 打包 deb（宿主 Ubuntu，产物架构中立）
-        run: |
-          mkdir -p dist
-          NOPASS_SRC="$GITHUB_WORKSPACE/src" \
-          NOPASS_OUT="$GITHUB_WORKSPACE/dist" \
-          NOPASS_WHEELS="$RUNNER_TEMP/wheels" \
-            python3 packaging/build_debs.py
-
-      - name: Debian ${{ matrix.debian }} 容器内实装并回归
-        run: |
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE/dist:/debs:ro" \
-            -v "$GITHUB_WORKSPACE/tests:/tests:ro" \
-            -v "$GITHUB_WORKSPACE/packaging/debian-check-in-container.sh:/check.sh:ro" \
-            debian:${{ matrix.debian }} bash /check.sh

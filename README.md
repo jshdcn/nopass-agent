@@ -55,8 +55,12 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 ## CI 与发布
 
 `build-debs.yml` 跑在 GitHub Actions 托管 runner 上，只用镜像自带的 `python3`、
-`apt` 与 `dpkg`，不装 pip、不需要任何密钥。Ubuntu 矩阵覆盖可用的版本与架构：
-22.04 / 24.04 / 26.04，x64 与 arm64；另有 Debian 容器核对（trixie / bookworm）。
+`apt` 与 `dpkg`，不装 pip、不需要任何密钥。
+
+支持的发行版只有 Ubuntu 26.04，矩阵两格：`ubuntu-26.04`（x64）与 `ubuntu-26.04-arm`
+（arm64）。其余发行版与旧版本（Debian、Ubuntu 22.04 / 24.04 等）不在官方验证范围内，
+需要的话请自行实装验证。
+
 流程顺序：打包 → apt 装运行时依赖 → `dpkg -i` 实装 → 安装后导入自检（系统 Python
 下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 可导入）→ 跑四套离线回归 →
 只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与三个 systemd unit 是否随包就位
