@@ -68,8 +68,7 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 → 上传 artifact。
 
 - `release-debs.yml` — 只认 `v*` tag 或手动指定一个已存在的 tag：同样的打包步骤，另加
-  去掉版本号的固定名副本（`dist/install/<包名>_all.deb`）与 `SHA256SUMS`，发布到
-  Release 资产；同名 release 已存在时追加覆盖。
+  `SHA256SUMS`，四个 deb 与校验文件一起发布到 Release 资产；同名 release 已存在时追加覆盖。
 
 发版：
 
@@ -84,7 +83,7 @@ git tag v0.1.0 && git push origin v0.1.0
 
 `/update` 只从 GitHub Release 取**已构建好的**包，不在服务器上拉源码、不调用打包器：
 
-- 读 `releases/latest`（草稿与预发布不算），认 `<包名>_all.deb` 四个固定名资产 + `SHA256SUMS`
+- 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑四个包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
 - 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
 - 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
 - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装

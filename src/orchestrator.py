@@ -85,12 +85,11 @@ DEB_PKGS = (
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
 )
-# /update 只认 Release 里已构建好的包：固定名资产（去掉版本号）与 SHA256SUMS 同在
+# /update 只认 Release 里已构建好的包：四个 <包名>_<版本>_all.deb 与 SHA256SUMS 同在
 # 同一份 Release 上，缺一个就不装，不在机器上编译。
 RELEASE_REPO = "jshdcn/nopass-agent"
 RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases"
 RELEASE_SUMS = "SHA256SUMS"
-RELEASE_ASSETS = tuple(f"{p}_all.deb" for p in DEB_PKGS)
 
 
 # ---------------------------------------------------------------- 动作
@@ -989,15 +988,26 @@ def _release_json(token=""):
         raise _ReleaseError("Release 元数据不是合法 JSON")
 
 
-def _pick_assets(release, names):
-    """按固定文件名挑出资产，返回 {名字: 下载地址}。"""
-    have = {}
+def _pick_assets(release):
+    """按 <包名>_<版本>_all.deb 挑包，返回 {包名或 RELEASE_SUMS: (文件名, 下载地址)}。
+
+    版本号由发布流水线写进文件名，这里不做任何拼接，认最新的那份 Release 自报的名字。
+    包名之间本身是前缀关系，所以包名后面必须紧跟 `_`，否则 python3-nopass-agent
+    会把四个连接器包也吃进来。
+    """
+    picked = {}
     for asset in release.get("assets") or []:
         name = (asset.get("name") or "").strip()
         url = (asset.get("browser_download_url") or "").strip()
-        if name in names and url:
-            have[name] = url
-    return have
+        if not name or not url:
+            continue
+        if name == RELEASE_SUMS:
+            picked[RELEASE_SUMS] = (name, url)
+            continue
+        for pkg in DEB_PKGS:
+            if pkg not in picked and re.fullmatch(re.escape(pkg) + r"_.+_all\.deb", name):
+                picked[pkg] = (name, url)
+    return picked
 
 
 def _parse_sums(raw):
@@ -1031,20 +1041,21 @@ def cmd_update():
     published = (release.get("published_at") or "")[:10]
     out.append(f"发布: {tag}" + (f"（{published}）" if published else ""))
 
-    wanted = RELEASE_ASSETS + (RELEASE_SUMS,)
-    urls = _pick_assets(release, set(wanted))
-    missing = [n for n in wanted if n not in urls]
+    assets = _pick_assets(release)
+    missing = [n for n in DEB_PKGS + (RELEASE_SUMS,) if n not in assets]
     if missing:
         return f"{tag} 缺少资产：" + "、".join(missing) + "\n已中止，本机未做任何改动。"
 
     try:
         sums = _parse_sums(
-            _http_get_bytes(urls[RELEASE_SUMS], timeout=60).decode("utf-8", "replace")
+            _http_get_bytes(assets[RELEASE_SUMS][1], timeout=60).decode(
+                "utf-8", "replace"
+            )
         )
     except (urllib.error.URLError, OSError) as exc:
         return f"下载 SHA256SUMS 失败：{exc}"
     # 没有摘要的包一律不装：不校验就等于把 Release 上的字节直接提权装进系统。
-    lacks = [n for n in RELEASE_ASSETS if n not in sums]
+    lacks = [assets[p][0] for p in DEB_PKGS if assets[p][0] not in sums]
     if lacks:
         return (
             "SHA256SUMS 里没有这些包的摘要：" + "、".join(lacks)
@@ -1055,9 +1066,10 @@ def cmd_update():
     dest = os.path.join(DEB_OUT, re.sub(r"[^A-Za-z0-9._-]", "_", tag))
     os.makedirs(dest, exist_ok=True)
     paths = []
-    for name in RELEASE_ASSETS:
+    for pkg in DEB_PKGS:
+        name, url = assets[pkg]
         try:
-            data = _http_get_bytes(urls[name])
+            data = _http_get_bytes(url)
         except (urllib.error.URLError, OSError) as exc:
             return f"下载 {name} 失败：{exc}"
         got = hashlib.sha256(data).hexdigest()
