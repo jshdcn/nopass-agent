@@ -26,6 +26,8 @@ jobs:
       - name: 打包 deb（只打包，不安装、不调用 pip）
         run: |
           mkdir -p dist
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          NOPASS_VER="${tag#v}" \
           NOPASS_SRC="$GITHUB_WORKSPACE/src" \
           NOPASS_OUT="$GITHUB_WORKSPACE/dist" \
           NOPASS_WHEELS="$RUNNER_TEMP/wheels" \

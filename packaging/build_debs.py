@@ -14,11 +14,14 @@
   NOPASS_SRC     源码目录，默认 /opt/nopass-agent；从仓库打包时指到 ./src
   NOPASS_OUT     产物目录，默认 /tmp
   NOPASS_WHEELS  上游 wheel 缓存目录，默认 <本脚本>/../third_party
+  NOPASS_VER     显式指定正式版本号（如 0.1.0-2）；缺省走快照号
+                 BASE_VER+UTC时间戳.短哈希，保证后打的快照号更大、可回溯提交
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
 16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
 WebSocketClientProtocol 仍在、仅抛 DeprecationWarning；真实握手与重连未验证。
 """
+import datetime
 import glob
 import hashlib
 import os
@@ -28,6 +31,32 @@ import sys
 import tempfile
 import urllib.request
 import zipfile
+
+# 当前上游基线版本；同一个上游重打（打包修复、上游未变）时只增修订号。
+BASE_VER = "0.1.0-2"
+
+
+def _git_shortsha():
+    """当前提交短哈希；不在 git 检出里时退化为 nogit，打包不能因此崩。"""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        return out.stdout.strip() or "nogit"
+    except (OSError, subprocess.SubprocessError):
+        return "nogit"
+
+
+def _snapshot_version():
+    """快照号：BASE+UTC时间戳.短哈希。时间戳单调递增保证后打的号更大，
+    短哈希兜底同秒并发并可回溯到提交。"""
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+    return f"{BASE_VER}+{ts}.{_git_shortsha()}"
+
+
+VERSION = os.environ.get("NOPASS_VER", "").strip() or _snapshot_version()
 
 SRC = os.environ.get("NOPASS_SRC", "/opt/nopass-agent")
 OPT = "/opt/nopass-agent"
@@ -93,7 +122,6 @@ WantedBy=multi-user.target
 JOBS = [
     {
         "name": "python3-nopass-agent",
-        "ver": "0.1.0-1",
         "deps": "python3, python3-dotenv, python3-requests",
         "desc": "nopass-agent core (chat + /sys commands + cron runner)",
         "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
@@ -109,8 +137,7 @@ JOBS = [
     },
     {
         "name": "python3-nopass-agent-connector-wecom",
-        "ver": "0.1.0-1",
-        "deps": ("python3-nopass-agent (= 0.1.0-1), python3-aiohttp, "
+        "deps": ("python3-nopass-agent (= {ver}), python3-aiohttp, "
                  "python3-websockets, python3-pyee, python3-cryptography, "
                  "python3-certifi, python3-dotenv"),
         "desc": "WeCom AIBot long-connection adapter (vendored aibot)",
@@ -121,8 +148,7 @@ JOBS = [
     },
     {
         "name": "python3-nopass-agent-connector-dingtalk",
-        "ver": "0.1.0-1",
-        "deps": ("python3-nopass-agent (= 0.1.0-1), python3-aiohttp, "
+        "deps": ("python3-nopass-agent (= {ver}), python3-aiohttp, "
                  "python3-websockets, python3-requests, python3-dotenv"),
         "desc": "DingTalk Stream adapter (vendored dingtalk_stream)",
         "files": ["dingtalk_stream_server.py"],
@@ -132,8 +158,7 @@ JOBS = [
     },
     {
         "name": "python3-nopass-agent-connector-feishu",
-        "ver": "0.1.0-1",
-        "deps": ("python3-nopass-agent (= 0.1.0-1), python3-httpx, "
+        "deps": ("python3-nopass-agent (= {ver}), python3-httpx, "
                  "python3-requests, python3-requests-toolbelt, "
                  "python3-pycryptodome, python3-websockets, python3-dotenv"),
         "desc": "Feishu websocket adapter (vendored lark_oapi)",
@@ -228,6 +253,9 @@ def copyright_text(job):
 
 
 def build(job):
+    job = dict(job)
+    job["ver"] = VERSION
+    job["deps"] = job["deps"].format(ver=VERSION)
     root = os.path.join(WORK, "pkg-" + job["name"])
     if os.path.isdir(root):
         shutil.rmtree(root)
