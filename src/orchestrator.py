@@ -28,6 +28,7 @@
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
 """
 import glob
+import hashlib
 import json
 import os
 import queue
@@ -36,6 +37,8 @@ import shlex
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from nopass_agent import (
@@ -75,7 +78,6 @@ PUSH_RETRY_GAP = 0.5        # 重试间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
-UPDATE_DIR = "/var/lib/nopass-agent/repo"
 DEB_OUT = "/var/lib/nopass-agent/debs"
 DEB_PKGS = (
     "python3-nopass-agent",
@@ -83,6 +85,12 @@ DEB_PKGS = (
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
 )
+# /update 只认 Release 里已构建好的包：固定名资产（去掉版本号）与 SHA256SUMS 同在
+# 同一份 Release 上，缺一个就不装，不在机器上编译。
+RELEASE_REPO = "jshdcn/nopass-agent"
+RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases"
+RELEASE_SUMS = "SHA256SUMS"
+RELEASE_ASSETS = tuple(f"{p}_all.deb" for p in DEB_PKGS)
 
 
 # ---------------------------------------------------------------- 动作
@@ -941,61 +949,144 @@ def cmd_status(ctx=None):
     return "\n".join(lines)
 
 
-def _missing_debs():
-    """打包后核对四包是否齐全，返回缺失的包名列表。"""
-    found = [os.path.basename(p) for p in glob.glob(os.path.join(DEB_OUT, "*.deb"))]
-    return [n for n in DEB_PKGS if not any(f.startswith(n + "_") for f in found)]
+class _ReleaseError(Exception):
+    """Release 元数据取不到或不合规，文案直接给运维看。"""
+
+
+def _http_get_bytes(url, token="", accept="application/octet-stream", timeout=120):
+    """取一个地址的原始字节。公开仓库的资产走匿名下载，不带任何凭据。"""
+    headers = {"User-Agent": "nopass-agent-updater", "Accept": accept}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _release_json(token=""):
+    """取最新一份正式 Release（草稿与预发布不算）。"""
+    url = f"{RELEASE_API}/latest"
+    try:
+        raw = _http_get_bytes(
+            url, token=token, accept="application/vnd.github+json", timeout=60
+        )
+    except urllib.error.HTTPError as exc:
+        # GitHub 把原因写在响应体里（比如 403 多半是匿名 API 额度用完），照抄给运维
+        try:
+            detail = json.loads(exc.read()).get("message") or ""
+        except Exception:
+            detail = ""
+        if exc.code == 404:
+            raise _ReleaseError(f"GitHub 上还没有发布：{url}")
+        raise _ReleaseError(
+            f"查询 Release 失败：HTTP {exc.code}" + (f"（{detail}）" if detail else "")
+        )
+    except (urllib.error.URLError, OSError) as exc:
+        raise _ReleaseError(f"连不上 GitHub：{exc}")
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise _ReleaseError("Release 元数据不是合法 JSON")
+
+
+def _pick_assets(release, names):
+    """按固定文件名挑出资产，返回 {名字: 下载地址}。"""
+    have = {}
+    for asset in release.get("assets") or []:
+        name = (asset.get("name") or "").strip()
+        url = (asset.get("browser_download_url") or "").strip()
+        if name in names and url:
+            have[name] = url
+    return have
+
+
+def _parse_sums(raw):
+    """解析 SHA256SUMS：返回 {文件名: 摘要}，格式不对的行跳过。"""
+    sums = {}
+    for line in (raw or "").splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].lower(), os.path.basename(parts[1].lstrip("*"))
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            sums[name] = digest
+    return sums
 
 
 def cmd_update():
-    """从 GitHub 拉最新代码 -> 重打 deb -> 安装 -> 延迟重启（让回复先送达）。"""
+    """从 GitHub Release 取已构建的 deb -> 校验 sha256 -> 安装 -> 延迟重启。
+
+    不在机器上拉源码、不调用打包器：机器装上的字节和 Release 上的字节必须一致。
+    """
     out = []
-    # nopass-agent 已是公开仓库，默认匿名 HTTPS 即可 clone / pull；只有配置了
-    # GITHUB_TOKEN 才带凭据（留作切回私有仓库的开关），不再强制要求 token。
+    # 公开仓库匿名读即可；配了 GITHUB_TOKEN 只是抬高 API 额度（留作切回私有仓库的开关）。
     token = (os.getenv("GITHUB_TOKEN") or "").strip()
-    repo_url = "https://github.com/jshdcn/nopass-agent.git"
-    if token:
-        repo_url = f"https://x-access-token:{token}@github.com/jshdcn/nopass-agent.git"
-    if not os.path.isdir(f"{UPDATE_DIR}/.git"):
-        r = _run_cmd(f"git clone --depth 1 --single-branch {repo_url} {UPDATE_DIR}",
-                     timeout=600)
-        if r.returncode != 0:
-            return "clone 失败：\n" + (r.stderr or r.stdout)[-800:]
-        out.append("已 clone 最新仓库")
-    else:
-        # 旧包 clone 时可能把过期 PAT 内嵌进 origin URL，pull 会直接 401/403；
-        # 每次更新前按当前策略重设 origin，避免卡在旧凭据上。
-        _run_cmd(f"git -C {UPDATE_DIR} remote set-url origin {repo_url}", timeout=60)
-        r = _run_cmd(f"git -C {UPDATE_DIR} pull --ff-only")
-        if r.returncode != 0:
-            return "pull 失败：\n" + (r.stderr or r.stdout)[-800:]
-        out.append("git pull: " + (r.stdout.strip() or "已是最新"))
+    try:
+        release = _release_json(token)
+    except _ReleaseError as exc:
+        return str(exc)
+    tag = (release.get("tag_name") or "").strip()
+    if not tag:
+        return "Release 元数据里没有 tag_name，无法确认装的是哪个版本。"
+    published = (release.get("published_at") or "")[:10]
+    out.append(f"发布: {tag}" + (f"（{published}）" if published else ""))
 
-    # 只打包、不安装，用退出码判定，不再 grep 人类可读输出。
-    os.makedirs(DEB_OUT, exist_ok=True)
-    r = _run_cmd(
-        f"NOPASS_SRC={UPDATE_DIR}/src NOPASS_OUT={DEB_OUT} "
-        f"/usr/bin/python3 {UPDATE_DIR}/packaging/build_debs.py",
-        timeout=900,
-    )
-    if r.returncode != 0:
-        return "打包失败：\n" + (r.stderr or r.stdout)[-800:]
-    missing = _missing_debs()
+    wanted = RELEASE_ASSETS + (RELEASE_SUMS,)
+    urls = _pick_assets(release, set(wanted))
+    missing = [n for n in wanted if n not in urls]
     if missing:
-        return "打包不完整，缺少：" + "、".join(missing) + "\n" + (r.stdout or "")[-400:]
-    debs = sorted(glob.glob(os.path.join(DEB_OUT, "*.deb")))
-    out.append(f"已生成 {len(debs)} 个包")
+        return f"{tag} 缺少资产：" + "、".join(missing) + "\n已中止，本机未做任何改动。"
 
-    # 版本号写死 0.1.0-1：同名同版本 apt 会判为「已是最新」直接跳过，
-    # 必须 --reinstall，否则 /update 报成功但机器上什么都没换。
+    try:
+        sums = _parse_sums(
+            _http_get_bytes(urls[RELEASE_SUMS], timeout=60).decode("utf-8", "replace")
+        )
+    except (urllib.error.URLError, OSError) as exc:
+        return f"下载 SHA256SUMS 失败：{exc}"
+    # 没有摘要的包一律不装：不校验就等于把 Release 上的字节直接提权装进系统。
+    lacks = [n for n in RELEASE_ASSETS if n not in sums]
+    if lacks:
+        return (
+            "SHA256SUMS 里没有这些包的摘要：" + "、".join(lacks)
+            + "\n已中止，本机未做任何改动。"
+        )
+
+    # 按 tag 分子目录留档：回滚时可以直接拿上一版的四个包重装。
+    dest = os.path.join(DEB_OUT, re.sub(r"[^A-Za-z0-9._-]", "_", tag))
+    os.makedirs(dest, exist_ok=True)
+    paths = []
+    for name in RELEASE_ASSETS:
+        try:
+            data = _http_get_bytes(urls[name])
+        except (urllib.error.URLError, OSError) as exc:
+            return f"下载 {name} 失败：{exc}"
+        got = hashlib.sha256(data).hexdigest()
+        if got != sums[name]:
+            return (
+                f"{name} 校验不符：\n  期望 {sums[name]}\n  实际 {got}"
+                "\n已中止，本机未做任何改动。"
+            )
+        path = os.path.join(dest, name)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        paths.append(path)
+    out.append(f"已下载并校验 {len(paths)} 个包 -> {dest}")
+
+    before = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
+    before_ver = (before.stdout or "").strip() or "未安装"
+
+    # 同版本号重装时 apt 会判「已是最新」直接跳过，必须 --reinstall，
+    # 否则 /update 报成功但机器上什么都没换。
     r = _run_cmd(
         "sudo apt-get install -y --reinstall --no-install-recommends "
-        + " ".join(debs),
+        + " ".join(shlex.quote(p) for p in paths),
         timeout=600,
     )
     if r.returncode != 0:
         return "安装失败：\n" + (r.stderr or r.stdout)[-800:]
-    out.append(f"已安装 {len(debs)} 个包")
+    after = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
+    after_ver = (after.stdout or "").strip() or "未知"
+    out.append(f"已安装 {len(paths)} 个包：{before_ver} -> {after_ver}")
 
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。

@@ -6,6 +6,8 @@ import sys
 import tempfile
 import time
 import types
+from urllib.error import HTTPError as _HTTPError
+import hashlib as _H
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # 实装后自有代码在 /opt/nopass-agent；CI 先 dpkg -i 再跑测试，优先从安装布局导入，
@@ -722,6 +724,134 @@ with O._PENDING_LOCK:
     O._PENDING[pid] = (item[0], time.time() - 9999) + item[2:]
 O._prune_pending()
 check("过期 pending 被回收", pid not in O._PENDING, list(O._PENDING))
+
+# ---------------------------------------------------------------- /update 只拉 Release 包
+print()
+print("== /update 从 Release 取包")
+
+
+class _FakeRun:
+    def __init__(self, rc=0, out="", err=""):
+        self.returncode, self.stdout, self.stderr = rc, out, err
+
+
+_real_run, _real_http, _real_release = O._run_cmd, O._http_get_bytes, O._release_json
+_real_debout = O.DEB_OUT
+# /var/lib/nopass-agent 属 root，测试把落盘目录指到临时目录
+_DEBTMP = tempfile.mkdtemp(prefix="nopass-update-")
+
+
+def _blob(name):
+    return ("deb-bytes:" + name).encode()
+
+
+def _sums_blob(names, bad=None):
+    lines = []
+    for n in names:
+        if not n.endswith("_all.deb"):
+            continue
+        d = (bad or {}).get(n) or _H.sha256(_blob(n)).hexdigest()
+        lines.append(f"{d}  {n}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _release(names):
+    return {
+        "tag_name": "v0.1.0",
+        "published_at": "2026-12-23T02:20:00Z",
+        "assets": [
+            {"name": n, "browser_download_url": "https://example.invalid/" + n}
+            for n in names
+        ],
+    }
+
+
+def _patch(release, bad=None):
+    calls = {"run": [], "urls": []}
+
+    def fake_http(url, token="", accept="application/octet-stream", timeout=120):
+        calls["urls"].append(url)
+        name = url.rsplit("/", 1)[-1]
+        if name == O.RELEASE_SUMS:
+            return _sums_blob([a["name"] for a in release["assets"]], bad)
+        return _blob(name)
+
+    def fake_run(cmd, timeout=None):
+        calls["run"].append(cmd)
+        if cmd.startswith("dpkg-query"):
+            return _FakeRun(0, "0.1.0-1\n")
+        return _FakeRun(0, "", "")
+
+    O.DEB_OUT = _DEBTMP
+    O._release_json = lambda token="": release
+    O._http_get_bytes = fake_http
+    O._run_cmd = fake_run
+    return calls
+
+
+def _apt_calls(calls):
+    return [c for c in calls["run"] if "apt-get install" in c]
+
+
+parsed = O._parse_sums(
+    "坏行不该崩\n"
+    + "0" * 64 + "  python3-nopass-agent_all.deb\n"
+    + "1" * 64 + " *python3-nopass-agent-connector-wecom_all.deb\n"
+    + "2" * 64 + "  dist/python3-nopass-agent_0.1.0-1_all.deb\n"
+)
+check("SHA256SUMS 解析：跳过坏行、剥 * 前缀、只留文件名",
+      set(parsed) == {"python3-nopass-agent_all.deb",
+                      "python3-nopass-agent-connector-wecom_all.deb",
+                      "python3-nopass-agent_0.1.0-1_all.deb"}, parsed)
+
+picked = O._pick_assets(
+    _release(list(O.RELEASE_ASSETS) + ["SHA256SUMS", "python3-nopass-agent_0.1.0-1_all.deb",
+                                       "README.md"]),
+    set(O.RELEASE_ASSETS) | {O.RELEASE_SUMS},
+)
+check("资产挑选：只要四个固定名与 SHA256SUMS",
+      set(picked) == set(O.RELEASE_ASSETS) | {O.RELEASE_SUMS}, sorted(picked))
+
+calls = _patch(_release(list(O.RELEASE_ASSETS)[:-1] + ["SHA256SUMS"]))
+r = O.cmd_update()
+check("缺连接器包时中止且不调用 apt",
+      "缺少资产" in r and not _apt_calls(calls), r)
+
+bad_sum = {O.RELEASE_ASSETS[0]: "f" * 64}
+calls = _patch(_release(list(O.RELEASE_ASSETS) + ["SHA256SUMS"]), bad=bad_sum)
+r = O.cmd_update()
+check("摘要不符时中止安装、不落盘不动系统",
+      "校验不符" in r and not _apt_calls(calls), r)
+
+calls = _patch(_release(list(O.RELEASE_ASSETS) + ["SHA256SUMS"]))
+r = O.cmd_update()
+apt = _apt_calls(calls)
+joined = "\n".join(calls["run"])
+check("正常路径：一次 apt 装上四个包", len(apt) == 1 and all(
+    n in apt[0] for n in O.RELEASE_ASSETS), apt[:1])
+check("正常路径：同版本重装带 --reinstall", apt and "--reinstall" in apt[0], apt[:1])
+check("不再从源码打包：命令里没有 git / build_debs",
+      "git" not in joined and "build_debs" not in joined, joined[:200])
+check("重启仍是延迟异步执行", "sleep 5" in joined, joined[:200])
+check("结果里带版本变化与下载落点",
+      "已下载并校验 4 个包" in r and "0.1.0-1 -> 0.1.0-1" in r, r)
+
+
+def _http_404(url, token="", accept="application/octet-stream", timeout=120):
+    raise _HTTPError(url, 404, "Not Found", None, None)
+
+
+O._http_get_bytes = _http_404
+O._release_json = _real_release
+try:
+    r = O.cmd_update()
+finally:
+    O._http_get_bytes = _real_http
+check("没有正式 Release 时如实说明，不瞎装", "还没有发布" in r, r)
+
+O._run_cmd, O._http_get_bytes, O._release_json = _real_run, _real_http, _real_release
+O.DEB_OUT = _real_debout
+
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")

@@ -50,7 +50,7 @@ python3 packaging/build_debs.py
 NOPASS_SRC=./src python3 packaging/build_debs.py
 ```
 
-产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 用 `/var/lib/nopass-agent/debs`）。
+产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 的下载留档在 `/var/lib/nopass-agent/debs/<tag>/`）。
 本工具**只打包、不安装**，安装是调用方的事。
 
 ## CI 与发布
@@ -82,14 +82,27 @@ git tag v0.1.0 && git push origin v0.1.0
 
 ## 升级 / 回滚
 
+`/update` 只从 GitHub Release 取**已构建好的**包，不在服务器上拉源码、不调用打包器：
+
+- 读 `releases/latest`（草稿与预发布不算），认 `<包名>_all.deb` 四个固定名资产 + `SHA256SUMS`
+- 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
+- 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
+- 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
+
+公开仓库匿名读即可；机器在共享出口 IP 上时匿名 API 额度（60 次/小时）可能被打满，
+此时报 `HTTP 403（API rate limit exceeded）`，配 `GITHUB_TOKEN` 即可提高额度。
+资产走 `browser_download_url` 直接下载，不受这个额度限制。
+
+手工装同一批包：
+
 ```bash
-升级：改代码 → 重新打包 → apt-get install -y --reinstall ./产物/*.deb
+升级：apt-get install -y --reinstall /var/lib/nopass-agent/debs/<tag>/*.deb
       → systemctl daemon-reload → restart
-回滚：apt-get install -y --reinstall ./<旧版本 deb>
+回滚：apt-get install -y --reinstall /var/lib/nopass-agent/debs/<旧tag>/*.deb
 ```
 
-版本号目前写死在打包器里（`0.1.0-1`），所以升级必须带 `--reinstall`，
-否则 apt 会判为「已是最新」直接跳过。
+版本号写在打包器里（`0.1.0-1`），同一版本号重装必须带 `--reinstall`，
+否则 apt 会判为「已是最新」直接跳过（`/update` 内部已经带上）。
 
 ## Agent 参与系统管理
 
