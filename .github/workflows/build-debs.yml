@@ -1,5 +1,6 @@
 # 日常构建：push / PR 只出 artifact，不进 Release。
-# 发版走 release-debs.yml（打 v* tag 或手动触发）。
+# 实装顺序：先打包 -> apt 装运行时依赖 -> dpkg -i 实装 -> 安装后导入自检 -> 离线回归。
+# 矩阵覆盖 GitHub 托管可用的 Ubuntu 版本与架构（x64 / arm64）。
 name: build-debs
 
 on:
@@ -25,16 +26,21 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-22.04
+          - ubuntu-24.04
+          - ubuntu-26.04
+          - ubuntu-22.04-arm
+          - ubuntu-24.04-arm
+          - ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: 离线回归（不碰任何真实渠道）
-        run: |
-          python3 tests/test_orchestrator.py
-          python3 tests/test_feishu_card.py
-
-      - name: 打包 deb（只打包，不安装，不调用 pip）
+      - name: 打包 deb（只打包，不安装、不调用 pip）
         run: |
           mkdir -p dist
           NOPASS_SRC="$GITHUB_WORKSPACE/src" \
@@ -42,15 +48,42 @@ jobs:
           NOPASS_WHEELS="$RUNNER_TEMP/wheels" \
             python3 packaging/build_debs.py
 
-      - name: 校验产物（只读检查，不安装）
+      - name: 安装运行时依赖（apt）
         run: |
-          ls -la dist/
-          for f in dist/*.deb; do
-            echo "== $f"
-            dpkg-deb -f "$f" Package Version Depends
-            echo "files: $(dpkg-deb -c "$f" | wc -l)"
-          done
-          (cd dist && sha256sum *.deb | tee SHA256SUMS)
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            python3 python3-dotenv python3-requests python3-aiohttp \
+            python3-websockets python3-pyee python3-cryptography python3-certifi \
+            python3-httpx python3-requests-toolbelt python3-pycryptodome
+
+      - name: 实装 deb（dpkg -i，主体先于连接器）
+        run: |
+          sudo dpkg -i dist/python3-nopass-agent_*.deb
+          sudo dpkg -i dist/*connector-*.deb
+
+      - name: 安装后导入自检（系统 Python）
+        run: |
+          set -e
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "/opt/nopass-agent")
+          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card
+          import lark_oapi.ws.client
+          import dingtalk_stream
+          import aibot
+          print("python", sys.version.split()[0])
+          print("自有模块位置:", nopass_agent.__file__)
+          assert nopass_agent.__file__.startswith("/opt/nopass-agent/"), "自有模块未从安装布局加载"
+          print("import 自检通过")
+          PY
+          command -v nopass-run
+
+      - name: 离线回归（安装布局下跑四套测试）
+        run: |
+          python3 tests/test_orchestrator.py
+          python3 tests/test_stream_echo.py
+          python3 tests/test_adapter_dedup.py
+          python3 tests/test_feishu_card.py
 
       - name: 校验上游载荷已就位
         run: |
@@ -76,9 +109,14 @@ jobs:
             echo "ok: $u"
           done
 
+      - name: 产物清单与校验和
+        run: |
+          ls -la dist/
+          (cd dist && sha256sum *.deb | tee SHA256SUMS)
+
       - uses: actions/upload-artifact@v4
         with:
-          name: debs
+          name: debs-${{ matrix.runner }}
           path: |
             dist/*.deb
             dist/SHA256SUMS

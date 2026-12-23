@@ -12,9 +12,15 @@ import time
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(os.path.dirname(HERE), "src")
-if not os.path.isdir(SRC):
-    SRC = HERE
+# 实装后自有代码在 /opt/nopass-agent；CI 先 dpkg -i 再跑测试，优先从安装布局导入，
+# 本地未安装时回退到仓库 src/。
+INSTALLED = "/opt/nopass-agent"
+if os.path.isfile(os.path.join(INSTALLED, "orchestrator.py")):
+    SRC = INSTALLED
+else:
+    SRC = os.path.join(os.path.dirname(HERE), "src")
+    if not os.path.isdir(SRC):
+        SRC = HERE
 sys.path.insert(0, SRC)
 
 if "config" not in sys.modules:
