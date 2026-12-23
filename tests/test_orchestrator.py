@@ -739,6 +739,11 @@ _real_run, _real_http, _real_release = O._run_cmd, O._http_get_bytes, O._release
 _real_debout = O.DEB_OUT
 # /var/lib/nopass-agent 属 root，测试把落盘目录指到临时目录
 _DEBTMP = tempfile.mkdtemp(prefix="nopass-update-")
+_VER = "0.1.0-1"
+
+
+def _names(ver=_VER):
+    return [f"{p}_{ver}_all.deb" for p in O.DEB_PKGS] + [O.RELEASE_SUMS]
 
 
 def _blob(name):
@@ -779,7 +784,7 @@ def _patch(release, bad=None):
     def fake_run(cmd, timeout=None):
         calls["run"].append(cmd)
         if cmd.startswith("dpkg-query"):
-            return _FakeRun(0, "0.1.0-1\n")
+            return _FakeRun(0, _VER + "\n")
         return _FakeRun(0, "", "")
 
     O.DEB_OUT = _DEBTMP
@@ -795,46 +800,52 @@ def _apt_calls(calls):
 
 parsed = O._parse_sums(
     "坏行不该崩\n"
-    + "0" * 64 + "  python3-nopass-agent_all.deb\n"
-    + "1" * 64 + " *python3-nopass-agent-connector-wecom_all.deb\n"
+    + "0" * 64 + "  python3-nopass-agent_0.1.0-1_all.deb\n"
+    + "1" * 64 + " *python3-nopass-agent-connector-wecom_0.1.0-1_all.deb\n"
     + "2" * 64 + "  dist/python3-nopass-agent_0.1.0-1_all.deb\n"
 )
 check("SHA256SUMS 解析：跳过坏行、剥 * 前缀、只留文件名",
-      set(parsed) == {"python3-nopass-agent_all.deb",
-                      "python3-nopass-agent-connector-wecom_all.deb",
-                      "python3-nopass-agent_0.1.0-1_all.deb"}, parsed)
+      set(parsed) == {"python3-nopass-agent_0.1.0-1_all.deb",
+                      "python3-nopass-agent-connector-wecom_0.1.0-1_all.deb"}, parsed)
 
-picked = O._pick_assets(
-    _release(list(O.RELEASE_ASSETS) + ["SHA256SUMS", "python3-nopass-agent_0.1.0-1_all.deb",
-                                       "README.md"]),
-    set(O.RELEASE_ASSETS) | {O.RELEASE_SUMS},
-)
-check("资产挑选：只要四个固定名与 SHA256SUMS",
-      set(picked) == set(O.RELEASE_ASSETS) | {O.RELEASE_SUMS}, sorted(picked))
+# 包名互为前缀：连接器名必须归到各自包，不能被主体包吃掉；老固定名与无关文件不入选
+picked = O._pick_assets(_release(
+    _names() + ["python3-nopass-agent_all.deb", "README.md"]
+))
+check("资产挑选：四个版本名各归各包，前缀不串、老固定名不认",
+      set(picked) == set(O.DEB_PKGS) | {O.RELEASE_SUMS}
+      and picked["python3-nopass-agent"][0] == f"python3-nopass-agent_{_VER}_all.deb"
+      and picked["python3-nopass-agent-connector-wecom"][0]
+      == f"python3-nopass-agent-connector-wecom_{_VER}_all.deb", sorted(picked))
 
-calls = _patch(_release(list(O.RELEASE_ASSETS)[:-1] + ["SHA256SUMS"]))
+calls = _patch(_release(_names()[:-1]))
+r = O.cmd_update()
+check("缺 SHA256SUMS 时中止且不调用 apt",
+      "缺少资产" in r and not _apt_calls(calls), r)
+
+calls = _patch(_release([n for n in _names() if "wecom" not in n]))
 r = O.cmd_update()
 check("缺连接器包时中止且不调用 apt",
       "缺少资产" in r and not _apt_calls(calls), r)
 
-bad_sum = {O.RELEASE_ASSETS[0]: "f" * 64}
-calls = _patch(_release(list(O.RELEASE_ASSETS) + ["SHA256SUMS"]), bad=bad_sum)
+bad_sum = {f"python3-nopass-agent_{_VER}_all.deb": "f" * 64}
+calls = _patch(_release(_names()), bad=bad_sum)
 r = O.cmd_update()
 check("摘要不符时中止安装、不落盘不动系统",
       "校验不符" in r and not _apt_calls(calls), r)
 
-calls = _patch(_release(list(O.RELEASE_ASSETS) + ["SHA256SUMS"]))
+calls = _patch(_release(_names()))
 r = O.cmd_update()
 apt = _apt_calls(calls)
 joined = "\n".join(calls["run"])
-check("正常路径：一次 apt 装上四个包", len(apt) == 1 and all(
-    n in apt[0] for n in O.RELEASE_ASSETS), apt[:1])
+check("正常路径：一次 apt 装上四个包",
+      len(apt) == 1 and all(f"{p}_{_VER}_all.deb" in apt[0] for p in O.DEB_PKGS), apt[:1])
 check("正常路径：同版本重装带 --reinstall", apt and "--reinstall" in apt[0], apt[:1])
 check("不再从源码打包：命令里没有 git / build_debs",
       "git" not in joined and "build_debs" not in joined, joined[:200])
 check("重启仍是延迟异步执行", "sleep 5" in joined, joined[:200])
 check("结果里带版本变化与下载落点",
-      "已下载并校验 4 个包" in r and "0.1.0-1 -> 0.1.0-1" in r, r)
+      "已下载并校验 4 个包" in r and f"{_VER} -> {_VER}" in r, r)
 
 
 def _http_404(url, token="", accept="application/octet-stream", timeout=120):

@@ -68,18 +68,10 @@ jobs:
           python3 tests/test_adapter_dedup.py
           python3 tests/test_feishu_card.py
 
-      - name: 生成固定名副本与校验文件
+      - name: 生成校验文件
         run: |
           ls -la dist/
-          for f in dist/*.deb; do
-            base=$(basename "$f")
-            pkg=${base%%_*}
-            mkdir -p "dist/install"
-            cp -f "$f" "dist/install/${pkg}_all.deb"
-          done
           (cd dist && sha256sum *.deb > SHA256SUMS)
-          (cd dist/install && sha256sum *.deb >> ../SHA256SUMS)
-          sort -k2 dist/SHA256SUMS -o dist/SHA256SUMS
           cat dist/SHA256SUMS
 
       - name: 发布 Release
@@ -92,5 +84,5 @@ jobs:
           else
             gh release create "$tag" --title "$tag" --generate-notes
           fi
-          gh release upload "$tag" dist/*.deb dist/install/*.deb dist/SHA256SUMS --clobber
+          gh release upload "$tag" dist/*.deb dist/SHA256SUMS --clobber
           echo "已发布：https://github.com/${{ github.repository }}/releases/tag/$tag"
