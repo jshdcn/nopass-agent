@@ -18,7 +18,11 @@
   扩展  NOPASS_EXTENSION=<模块名> 模块需提供 handle(content, ctx) -> 动作列表或 None，
                               以及可选 context(key, ctx) -> 追加进 system prompt 的文本
 
-出口只有两种：整条回复就是命令 → 确认卡片；其余 → 裸聊文本。
+模型侧走原生 Function calling：
+  probe(command)       在隔离临时单元执行，结果以 role="tool" 落 history 并回喂模型，
+                       不推 IM、不进 undelivered.jsonl；无命令白名单。
+  propose(command)     渲染确认卡片给人点确认，接受后走 match_command 执行并回显；
+                       支持一条 shell 命令，或 /sethome、/update、/status。
 接入层自报支持确认卡片才发卡片；不支持的渠道不发确认件，也不附任何命令注解。
 
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
@@ -28,6 +32,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -39,13 +44,16 @@ from nopass_agent import (
     chat,
     _load_home,
     _run_cmd,
+    _sandbox_shell,
     _sys_shell,
     _sys_shell_stream,
 )
 
 COMMAND_PREFIX = "/sys"
-# 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令。
+# 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令（人发 IM 入口）。
 OP_COMMANDS = ("/sethome", "/update", "/status")
+# 工具调用回环上限，防模型反复调 probe 刷 transient unit
+MAX_TOOL_ROUNDS = 3
 HEARTBEAT_SEC = 20      # 长命令无输出时的保底回报间隔
 STREAM_PUSH_CHARS = 4096  # 流式回显攒够这么多字符就触发一次推送
 # 单条推送的字节上限。4096 字符按中文 UTF-8 算约 12KB，会超过钉钉（2048 字节）
@@ -117,9 +125,12 @@ class MemoryStore:
         self._dialogue = {}
         self._max_turns = max_turns
 
-    def append(self, key, role, content):
+    def append(self, key, role, content, extra=None):
+        msg = {"role": role, "content": content}
+        if extra:
+            msg.update(extra)
         turns = self._dialogue.setdefault(key, [])
-        turns.append({"role": role, "content": content})
+        turns.append(msg)
         if len(turns) > self._max_turns * 2:
             del turns[:len(turns) - self._max_turns * 2]
 
@@ -219,6 +230,159 @@ def _system_prompt(key, ctx):
     return prompt
 
 
+def _as_message(out):
+    """兼容把 chat 打成纯字符串的调用方与测试桩。"""
+    return out if isinstance(out, dict) else {"role": "assistant", "content": str(out or "")}
+
+
+def chat_message(history, cfg, mock, allow_tools=True):
+    """走执行层原生 Function calling；测试可直接替换 chat 或本函数。"""
+    return _as_message(chat(history, cfg, mock, allow_tools=allow_tools))
+
+
+def _tool_call_args(call):
+    fn = call.get("function") or {}
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except (TypeError, ValueError):
+        args = {}
+    return fn.get("name") or "", (args if isinstance(args, dict) else {}), call.get("id") or ""
+
+
+def _clean_history(history):
+    """全局清理悬空 tool_calls 与孤儿 tool，只留标准字段，避免 provider 400。
+
+    进程可能在 assistant(tool_calls) 与 tool 回执之间重启，留下中段悬空调用；
+    只裁头部碰不到，必须在任何回灌前做全局配对。
+    """
+    tool_ids = {m.get("tool_call_id") for m in history if m.get("role") == "tool"}
+    valid_ids = set()
+    for m in history:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            if all((c.get("id") or "") in tool_ids for c in m["tool_calls"]):
+                valid_ids.update(c.get("id") for c in m["tool_calls"])
+    out = []
+    for m in history:
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            calls = m["tool_calls"]
+            if not all((c.get("id") or "") in valid_ids for c in calls):
+                continue
+            out.append({
+                "role": "assistant",
+                "content": m.get("content"),
+                "tool_calls": [
+                    {"id": c.get("id"), "type": c.get("type") or "function",
+                     "function": c.get("function")}
+                    for c in calls
+                ],
+            })
+        elif role == "tool":
+            if m.get("tool_call_id") not in valid_ids:
+                continue
+            out.append({"role": "tool", "tool_call_id": m.get("tool_call_id"),
+                        "content": m.get("content")})
+        elif role in ("user", "assistant", "system"):
+            out.append({"role": role, "content": m.get("content")})
+    return out
+
+
+def _normalize_propose(cmd):
+    """把 propose 的命令规范化为带前缀的完整命令（卡片展示与 pending 登记一致）。
+
+    与 main 的确认卡片口径一致：/sethome、/update、/status 原样，
+    其余补 /sys 前缀；只有前缀没有命令内容返回空串。
+    """
+    c = (cmd or "").strip()
+    if c.startswith(COMMAND_PREFIX + " "):
+        c = c[len(COMMAND_PREFIX):].strip()
+    if not c or c == COMMAND_PREFIX:
+        return ""
+    op = c.split(None, 1)[0].lstrip("/")
+    if op in tuple(k.lstrip("/") for k in OP_COMMANDS):
+        return "/" + op          # 三个动作都是无参的，多余参数丢弃
+    return (COMMAND_PREFIX + " " + c).strip()
+
+
+def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
+    """执行工具回环；respond 与 push 共用。
+
+    persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
+    propose 回 tool 错误、不渲染卡片。最后一轮关闭 tools，保证模型必产摘要。
+    """
+    key = _session_key(ctx)
+    for rnd in range(MAX_TOOL_ROUNDS):
+        allow_tools = rnd < MAX_TOOL_ROUNDS - 1
+        raw = _as_message(chat_message(
+            messages, ctx["cfg"], ctx.get("mock", False), allow_tools=allow_tools))
+        msg = {"role": "assistant", "content": raw.get("content")}
+        if raw.get("tool_calls"):
+            msg["tool_calls"] = raw["tool_calls"]
+        messages.append(msg)
+        if persist:
+            _append_message(key, msg)
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            return [text((msg.get("content") or "").strip())]
+        # 本地兜底：只执行首个 call，其余补 tool 回执（兼容端点可能忽略 parallel_tool_calls:false）
+        for idx, call in enumerate(calls):
+            name, args, call_id = _tool_call_args(call)
+            if idx > 0:
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": "本轮不支持并行调用"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+                continue
+            if name == "probe":
+                # 结果只回喂模型并落 history；不推 IM，不进 undelivered.jsonl
+                result = _exec_probe(args.get("command") or "", ctx)
+                tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+            elif name == "propose":
+                cmd = _normalize_propose(args.get("command") or "")
+                if not cmd:
+                    receipt = "空命令，未渲染确认卡片"
+                    tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
+                    messages.append(tool_msg)
+                    if persist:
+                        _append_message(key, tool_msg)
+                    continue
+                if not allow_confirm:
+                    receipt = "当前渠道不支持确认卡片，未执行运维提议"
+                    tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
+                    messages.append(tool_msg)
+                    if persist:
+                        _append_message(key, tool_msg)
+                    continue
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": "已渲染确认卡片，等待用户确认"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+                # 本轮就此返回卡片，剩下的并行 call 也要补回执，否则悬空
+                for rest in calls[idx + 1:]:
+                    _, _, rest_id = _tool_call_args(rest)
+                    tail = {"role": "tool", "tool_call_id": rest_id,
+                            "content": "本轮不支持并行调用"}
+                    messages.append(tail)
+                    if persist:
+                        _append_message(key, tail)
+                return [confirm(_pend(cmd, ctx), cmd)]
+            else:
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": f"未知工具：{name}"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+    final = "工具调用轮次已达上限，请简化请求。"
+    if persist:
+        _append_message(key, {"role": "assistant", "content": final})
+    return [text(final)]
+
+
 def respond(content, ctx):
     """被动回复。返回动作列表；空列表表示本层决定什么都不发。"""
     content = (content or "").strip()
@@ -244,30 +408,23 @@ def respond(content, ctx):
 
     user_message = _compose_user_message(content, ctx)
     messages = [{"role": "system", "content": _system_prompt(key, ctx)}]
-    messages.extend(store().history(key))
+    messages.extend(_clean_history(store().history(key)))
     messages.append({"role": "user", "content": user_message})
-    out = chat(messages, ctx["cfg"], ctx.get("mock", False))
     _append_history(key, "user", user_message)
-    _append_history(key, "assistant", out)
-
-    proposed = _proposed_command(out)
-    if proposed and ctx.get("confirm_supported"):
-        return [confirm(_pend(proposed, ctx), proposed)]
-
-    # 非命令的普通聊天，原样发出；命令在不支持确认件的渠道不附注解、不降级成文本。
-    return [text(out)]
+    return _run_tool_loop(messages, ctx, allow_confirm=_confirm_supported(ctx), persist=True)
 
 
 def push(prompt, cfg, agent_name=""):
-    """主动推送：单轮，不读写会话历史。"""
+    """主动推送：复用工具回环但不读写历史、不渲染卡片。"""
+    home = _load_home() or {}
+    channel = home.get("name") or "定时任务"
+    chat_id = home.get("chat_id") or ""
+    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id}
     messages = [
-        {
-            "role": "system",
-            "content": build_system_prompt(agent_name=agent_name, channel="定时任务"),
-        },
+        {"role": "system", "content": build_system_prompt(agent_name=agent_name, channel=channel)},
         {"role": "user", "content": prompt},
     ]
-    return [text(chat(messages, cfg, False))]
+    return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
 
 
 # ---------------------------------------------------------------- 确认
@@ -288,7 +445,7 @@ def _prune_pending():
 
 
 def _pend(cmd, ctx):
-    """登记一条待确认命令，返回取件 id。只应在能力检查通过后调用。"""
+    """登记一条待确认的 /sys 动作，返回取件 id。"""
     with _PENDING_LOCK:
         _prune_pending()
         pid = uuid.uuid4().hex[:8]
@@ -312,8 +469,22 @@ def _append_history(key, role, content):
         print(f"[编排层] 会话历史回写失败: {exc}", flush=True)
 
 
+def _append_message(key, msg):
+    """回写完整消息 dict（含 tool_calls / tool_call_id），供原生 Function calling 复现。"""
+    extra = {k: v for k, v in msg.items() if k not in ("role", "content")}
+    try:
+        store().append(key, msg.get("role", "assistant"), msg.get("content"), extra)
+    except TypeError:
+        # 外部存储若仍是 append(key, role, content) 老签名，降级保留文本
+        if extra:
+            print("[编排层] 存储不支持 tool 扩展字段，工具回环可能不完整", flush=True)
+        _append_history(key, msg.get("role", "assistant"), msg.get("content"))
+    except Exception as exc:
+        print(f"[编排层] 会话历史回写失败: {exc}", flush=True)
+
+
 def on_choice(ctx, choice_id, accept=True):
-    """按钮回传。只执行本会话登记过的那条命令，不接受任何渠道回传的命令正文。"""
+    """按钮回传。只执行本会话登记过的那条动作，不接受任何渠道回传的命令正文。"""
     with _PENDING_LOCK:
         item = _PENDING.pop(choice_id, None)
     if item is None or not accept:
@@ -324,11 +495,12 @@ def on_choice(ctx, choice_id, accept=True):
     if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
         print("[编排层] 丢弃跨会话的确认请求", flush=True)
         return []
-    if sender and ctx.get("sender") and sender != ctx.get("sender"):
+    if (sender or "") != (ctx.get("sender") or ""):
         print("[编排层] 丢弃他人代点的确认请求", flush=True)
         return []
-    # 走 match_shell 而不是直接跑 shell：确认件不能绕过授权与渠道开关
-    result = match_shell(cmd, ctx) or ""
+    # 走 match_command 而不是直接跑 shell：确认件不能绕过授权与渠道开关，
+    # /sys 与 /sethome、/update、/status 共用一套入口
+    result = match_command(cmd, ctx) or ""
     # 命令与结果回写历史：命令记为 user（旁白前缀），结果记为 assistant 旁白，
     # 避免中段 system 角色被非首位 system 透传的供应商拒掉；当下不再额外调模型。
     # 流式模式下结果已经推完、这里拿到空串，历史记一句旁白留痕。
@@ -339,31 +511,6 @@ def on_choice(ctx, choice_id, accept=True):
         content=f"【命令执行结果】{result or '（已流式回显到当前会话）'}",
     )
     return [text(result)] if result else []
-
-
-_FENCE_WHOLE = re.compile(r"```[ \t]*[\w+-]*[ \t]*\n(.*?)\n?```", re.S)
-_CMD_LINE = re.compile(
-    r"^(?:" + "|".join(re.escape(c) for c in (COMMAND_PREFIX,) + OP_COMMANDS) + r")(?:\s|$)"
-)
-
-
-def _proposed_command(out):
-    """整条回复就是命令时返回命令文本，否则空串。
-
-    认两种形态：整条是裸命令（可多行）、整条被一个代码块包裹（块内全是命令）。
-    真正的判断依据是「整条」，不是「以什么开头」——夹杂解释文字的不算提议。
-    """
-    text = (out or "").strip()
-    if not text:
-        return ""
-    m = _FENCE_WHOLE.fullmatch(text)
-    body = m.group(1).strip() if m else text
-    lines = [l.strip() for l in body.splitlines() if l.strip()]
-    if not lines or not all(_CMD_LINE.match(l) for l in lines):
-        return ""
-    if all(l == COMMAND_PREFIX for l in lines):
-        return ""       # 只写了 /sys 没跟命令，不算提议
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 未送达
@@ -691,6 +838,22 @@ def _deny_message():
 # ---------------------------------------------------------------- 命令
 
 
+def _exec_probe(command, ctx):
+    """原生 probe 工具调用：不设命令白名单，靠账号权限与网络权限两层硬隔离兜底。
+
+    不走 allow_shell / _sys_allowed（那是人发 /sys 带外命令的授权模型）；
+    shlex.split 只拆词不解释 shell 元字符，argv 直交 systemd-run --，无 sh -c。
+    结果只回喂模型并落 history，不推 IM、不进 undelivered.jsonl。
+    """
+    try:
+        argv = shlex.split(str(command or ""))
+    except ValueError as exc:
+        return f"命令解析失败：{exc}"
+    if not argv:
+        return "（空命令）"
+    return _sandbox_shell(argv, ctx)
+
+
 def match_shell(text, ctx):
     """/sys 通道。返回执行结果文本；非 /sys 消息返回 None（走聊天）。"""
     text = (text or "").strip()
@@ -843,10 +1006,11 @@ def cmd_update():
 
 
 def match_command(content, ctx):
-    """命令总入口：/sys shell + /sethome + /update + /status。
+    """人发 IM 的命令总入口：/sys shell + /sethome + /update + /status。
 
     全部不进 LLM；除 /status 的只读性外，均需渠道开放（allow_shell）且
     发送者在白名单。返回结果文本；非命令消息返回 None（走聊天）。
+    模型侧 observe/运维提议走原生 Function calling，不在这里解析。
     """
     content = (content or "").strip()
     if content.startswith(COMMAND_PREFIX):

@@ -4,7 +4,7 @@
 这里只有原子能力，不含任何"什么时候该说什么"的判断——
 命令路由与会话组装在 orchestrator，渠道报文在各自 adapter。
 
-  chat(history, cfg, mock)        调模型，零工具零执行能力
+  chat(history, cfg, mock)        调模型，原生 Function calling，返回 assistant 消息 dict
   _sys_shell(cmd, ctx)            以服务身份跑 shell，超时/截断/stdin 关闭
   _run_cmd(cmd, timeout)          跑一条命令并拿回 CompletedProcess（给 /update 用）
   _load_home()                    读推送主渠道
@@ -33,19 +33,68 @@ from config import load_config
 
 CHAT_SYSTEM_PROMPT = (
     "你是一个自然、友好、简洁的通用聊天助手。\n"
-    "你有一个 /sys 带外命令通道：当用户需要执行服务器操作（查状态、看日志、"
-    "管理定时任务等）时，生成完整的 /sys 命令让用户复制发送，系统会以用户身份"
-    "执行并回显输出：\n"
-    "- /sys <任意 shell 命令>   如 /sys df -h、/sys systemctl status nopass-agent\n"
-    "- /sethome       把当前会话设为推送/运维主渠道\n"
-    "- /update        从 GitHub 拉最新代码，重打包 deb 并安装\n"
-    "- /status        查看服务运行状态\n"
+    "需要观察服务器或提议运维动作时，调用提供的工具，不要输出斜杠命令文本。\n"
 )
+
+# 原生 Function calling 工具表。probe 不设命令白名单：
+# 能力边界由账号权限（动态用户、只读文件系统）与网络权限（独立 netns）兜底。
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "probe",
+            "description": (
+                "在隔离身份下执行一条服务器观察命令。命令不设白名单，但单元为临时动态账号，"
+                "不落盘、无网络能力、跑完即销。可读 /proc 的进程与内存、挂载与磁盘、可读文件内容；"
+                "无网络、无 systemd 状态、无 journal。结果只回喂模型，不直接推给聊天用户。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要执行的单条命令"}
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose",
+            "description": (
+                "提议一项以服务器身份执行的运维动作，需聊天用户在确认卡片上点接受后才会执行。"
+                "支持两类：一条 shell 命令（写入、改配置、装包等高权限操作，观察类需求改用 probe），"
+                "或 /sethome、/update、/status 三个运维动作；/update 耗时较长且会重启三个连接器服务。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "建议执行的 shell 命令或运维动作"}
+                },
+                "required": ["command"],
+            },
+        },
+    },
+]
 
 SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
 SYS_CWD = "/opt/nopass-agent"
 STREAM_SLICE = 512     # 单行无换行时，攒到这么多字符就先切一段交出去
+
+# 隔离探测：账号权限 + 网络权限两层硬约束，不限制命令本身。
+# RuntimeMaxSec 是服务端粗拍上限（先 60s），到点 systemd 收掉单元；
+# SANDBOX_MAX_OUTPUT 只用于回喂模型的截断，不是 IM 侧限制。
+SANDBOX_TIMEOUT = 60
+SANDBOX_MAX_OUTPUT = 4096
+SANDBOX_MAX_READ_BYTES = 16384   # 读端硬上限，防止父进程被大输出 OOM
+SANDBOX_CWD = "/tmp"             # PrivateTmp 下为私有 tmpfs；不能落在 InaccessiblePaths 里
+INACCESSIBLE_PATHS = (
+    "/opt/nopass-agent",
+    "/etc/nopass-agent",
+    "/var/lib/nopass-agent",
+)
+SANDBOX_UNIT_PREFIX = "nopass-sandbox"
 
 HOME_FILE = "/var/lib/nopass-agent/home.json"
 
@@ -245,6 +294,126 @@ def _run_cmd(cmd, timeout=300):
     )
 
 
+def _kill_sandbox_proc(proc, unit):
+    """按进程组与单元名一起收，避免只杀 sudo 留下 transient service 继续跑。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        subprocess.run(
+            ["sudo", "systemctl", "kill", "--kill-who=all", unit],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def _sandbox_shell(argv, ctx):
+    """在独立 systemd 临时单元里跑一条模型工具调用命令。
+
+    不限制命令本身，靠两层内核级权限兜底：
+      账号权限：DynamicUser=yes（跑完即销、不留静态账号）、PrivateTmp=yes、
+                PrivateIPC=yes（私有 /dev/shm）、NoNewPrivileges=yes（禁提权）、
+                ProtectSystem=strict（根目录整体只读）、InaccessiblePaths 封掉
+                代码/配置/状态目录；无读写豁免。
+      网络权限：PrivateNetwork=yes（独立 netns，只留私有 loopback，
+                不请求自定义外部接口，IMDS 与宿主本机服务均不可达）。
+      RuntimeMaxSec：单元自身到点被 systemd 收掉，不依赖外层 sudo 被杀。
+    读端按字节增量读，读满 SANDBOX_MAX_READ_BYTES 即停读并收单元，
+    不用 capture_output 全量入内存；命令以 argv 直交 `systemd-run --`。
+    临时单元由本体经免密 sudo 起系统级 transient service；执行失败如实返回，
+    不降级成服务身份直跑。
+    """
+    channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
+    setenv = [
+        "PATH=/usr/bin:/bin",
+        f"NOPASS_CHANNEL={channel_key}",
+        f"NOPASS_CHAT_ID={ctx.get('chat_id', '')}",
+    ]
+
+    properties = [
+        "DynamicUser=yes",
+        "PrivateTmp=yes",
+        "PrivateIPC=yes",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateDevices=yes",
+        "PrivateNetwork=yes",
+        f"RuntimeMaxSec={SANDBOX_TIMEOUT}",
+    ] + [f"InaccessiblePaths=-{p}" for p in INACCESSIBLE_PATHS]
+
+    unit = f"{SANDBOX_UNIT_PREFIX}-{os.getpid()}-{time.time_ns() % 100000}"
+    launch = (
+        ["sudo", "systemd-run", "--unit", unit, "--pipe", "--wait", "--quiet"]
+        + [v for p in properties for v in ("-p", p)]
+        + ["--working-directory", SANDBOX_CWD]
+        + [v for e in setenv for v in ("--setenv", e)]
+        + ["--"] + argv
+    )
+    try:
+        proc = subprocess.Popen(
+            launch,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        return f"受控探测启动失败：{exc}"
+
+    buf = bytearray()
+    truncated = False
+
+    def reader():
+        nonlocal truncated
+        try:
+            while True:
+                chunk = proc.stdout.read1(4096)
+                if not chunk:
+                    break
+                room = SANDBOX_MAX_READ_BYTES - len(buf)
+                if len(chunk) > room:
+                    buf.extend(chunk[:room])
+                    truncated = True
+                    _kill_sandbox_proc(proc, unit)
+                    break
+                buf.extend(chunk)
+        except Exception as exc:
+            print(f"[执行层] 读取探测输出异常：{exc}", flush=True)
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    worker = threading.Thread(target=reader, daemon=True)
+    worker.start()
+    try:
+        # 仅作 sudo/systemd-run 异常卡死的兜底，业务上限由 RuntimeMaxSec 控制
+        proc.wait(timeout=SANDBOX_TIMEOUT + 15)
+    except subprocess.TimeoutExpired:
+        _kill_sandbox_proc(proc, unit)
+        proc.wait()
+        return f"受控探测超时（>{SANDBOX_TIMEOUT}s），已终止。"
+    worker.join(timeout=5)
+
+    out = buf.decode("utf-8", "replace").strip() or "(无输出)"
+    if len(out) > SANDBOX_MAX_OUTPUT:
+        out = out[:SANDBOX_MAX_OUTPUT] + f"\n…（输出超过 {SANDBOX_MAX_OUTPUT} 字符，已截断）"
+    if truncated:
+        out += f"\n…（输出超过 {SANDBOX_MAX_READ_BYTES} 字节上限，已终止单元）"
+    if proc.returncode != 0:
+        out += f"\n[exit={proc.returncode}]"
+    return out
+
+
 def _load_home():
     try:
         with open(HOME_FILE) as fh:
@@ -276,22 +445,39 @@ def _targets(cfg):
     return chain
 
 
-def _call_llm(base, key, model, history, cfg):
-    """单次调用。返回 (ok: bool, 内容或错误信息, 是否限流)。"""
+def _call_llm(base, key, model, history, cfg, tools=None):
+    """单次调用。返回 (ok, assistant 消息 dict 或错误文本, 是否限流)。"""
     payload = {
         "model": model,
         "messages": history,
-        "max_tokens": 512,
+        "max_tokens": 1024,
         "temperature": 0.6,
-        # 关键：没有 tools 字段。LLM 无工具、无执行能力。
     }
+    if tools is not None:
+        payload["tools"] = tools
+        payload["parallel_tool_calls"] = False
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    timeout = int(cfg.get("AI_TIMEOUT", "25"))
     resp = requests.post(
-        base + "/chat/completions",
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json=payload,
-        timeout=int(cfg.get("AI_TIMEOUT", "25")),
+        base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
     )
     data = resp.json()
+    # 兼容端点不认 parallel_tool_calls 时单独去掉该字段，保留工具能力
+    if resp.status_code == 400 and "parallel_tool_calls" in str(data).lower():
+        payload.pop("parallel_tool_calls", None)
+        resp = requests.post(
+            base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
+        )
+        data = resp.json()
+    # 少量兼容端点不认 tools：显式降级为无工具，并打日志，不静默吞掉工具能力
+    if resp.status_code == 400 and tools is not None and "tool" in str(data).lower():
+        print(f"[执行层] {model} 不支持 Function calling，降级为无工具调用", flush=True)
+        payload.pop("tools", None)
+        payload.pop("parallel_tool_calls", None)
+        resp = requests.post(
+            base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
+        )
+        data = resp.json()
     # Gemini 等供应商报错时返回 JSON 数组 [{ "error": {...} }]，
     # 不是 OpenAI 的 { "choices": [...] }，必须先判形态，否则真原因会被解析错误盖掉。
     if isinstance(data, list):
@@ -302,29 +488,35 @@ def _call_llm(base, key, model, history, cfg):
         return False, f"HTTP {resp.status_code} {err.get('status', '')} {msg[:200]}".strip(), False
     if not isinstance(data, dict) or "choices" not in data:
         return False, f"HTTP {resp.status_code} 响应异常：{str(data)[:200]}", False
-    content = (data["choices"][0].get("message") or {}).get("content")
-    if not content:
+    message = (data["choices"][0].get("message") or {})
+    # 有 tool_calls 时 content 允许为空，不能按空内容判失败
+    if not message.get("content") and not message.get("tool_calls"):
         return False, "返回空内容", False
-    return True, content.strip(), False
+    return True, message, False
 
 
-def chat(history, cfg, mock):
+def chat(history, cfg, mock, allow_tools=True):
+    """调模型，返回 OpenAI assistant 消息 dict（含 content 与可选 tool_calls）。"""
     if mock:
-        return "（mock 回声）我收到了你的消息：" + history[-1]["content"]
+        last = history[-1]
+        prefix = "（mock 工具结果已收到）" if last.get("role") == "tool" else "（mock 回声）我收到了你的消息："
+        return {"role": "assistant", "content": prefix + str(last.get("content", ""))}
 
     chain = _targets(cfg)
     if not all(chain[0]):
-        return "未配置 AI_BASE_URL / AI_API_KEY / AI_MODEL，请用 --mock 运行，或在 .env 配好。"
+        return {"role": "assistant",
+                "content": "未配置 AI_BASE_URL / AI_API_KEY / AI_MODEL，请用 --mock 运行，或在 .env 配好。"}
 
+    tools = TOOLS if allow_tools else None
     quota_msg = ""
     last_err = ""
     for idx, (base, model, key) in enumerate(chain):
         try:
-            ok, out, limited = _call_llm(base, key, model, history, cfg)
+            ok, out, limited = _call_llm(base, key, model, history, cfg, tools=tools)
             # 限流：短退避重试一次
             if not ok and limited:
                 time.sleep(int(cfg.get("AI_RETRY_DELAY", "3")))
-                ok, out, limited = _call_llm(base, key, model, history, cfg)
+                ok, out, limited = _call_llm(base, key, model, history, cfg, tools=tools)
             if ok:
                 return out
             if limited:
@@ -335,10 +527,9 @@ def chat(history, cfg, mock):
                 quota_msg = (f"当前模型额度已达上限{note}，"
                              f"请约 {int(float(m.group(1)))} 秒后再试。" if m else
                              f"当前模型额度已达上限{note}，请稍后再试。")
-                # 有备选就继续降级
                 if idx < len(chain) - 1:
                     continue
-                return quota_msg
+                return {"role": "assistant", "content": quota_msg}
             last_err = f"{model}：{out}"
             if idx < len(chain) - 1:
                 continue
@@ -346,7 +537,7 @@ def chat(history, cfg, mock):
             last_err = f"{model}：{exc}"
             if idx < len(chain) - 1:
                 continue
-    return f"LLM 调用失败：{last_err or quota_msg}"
+    return {"role": "assistant", "content": f"LLM 调用失败：{last_err or quota_msg}"}
 
 
 # ---------------- 本地渠道（终端 REPL）----------------
