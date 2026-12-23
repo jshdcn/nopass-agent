@@ -287,18 +287,20 @@ def _clean_history(history):
 
 
 def _normalize_propose(cmd):
-    """把 propose 的命令规范化为 (卡片展示文本, pending 登记命令)。
+    """把 propose 的命令规范化为带前缀的完整命令（卡片展示与 pending 登记一致）。
 
-    卡片展示不带斜杠的裸命令；pending 用 match_command 认识的形式：
-    /sethome、/update、/status 原样登记，其余补 /sys 前缀。
+    与 main 的确认卡片口径一致：/sethome、/update、/status 原样，
+    其余补 /sys 前缀；只有前缀没有命令内容返回空串。
     """
     c = (cmd or "").strip()
     if c.startswith(COMMAND_PREFIX + " "):
         c = c[len(COMMAND_PREFIX):].strip()
+    if not c or c == COMMAND_PREFIX:
+        return ""
     op = c.lstrip("/").strip()
     if op in tuple(k.lstrip("/") for k in OP_COMMANDS):
-        return op, "/" + op
-    return c, (COMMAND_PREFIX + " " + c).strip()
+        return "/" + op
+    return (COMMAND_PREFIX + " " + c).strip()
 
 
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
@@ -339,7 +341,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                 if persist:
                     _append_message(key, tool_msg)
             elif name == "propose":
-                cmd = str(args.get("command") or "").strip()
+                cmd = _normalize_propose(args.get("command") or "")
                 if not cmd:
                     receipt = "空命令，未渲染确认卡片"
                     tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
@@ -354,13 +356,12 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                     if persist:
                         _append_message(key, tool_msg)
                     continue
-                card_text, card_cmd = _normalize_propose(cmd)
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": "已渲染确认卡片，等待用户确认"}
                 messages.append(tool_msg)
                 if persist:
                     _append_message(key, tool_msg)
-                return [confirm(_pend(card_cmd, ctx), card_text)]
+                return [confirm(_pend(cmd, ctx), cmd)]
             else:
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": f"未知工具：{name}"}

@@ -135,7 +135,8 @@ git tag v0.1.0 && git push origin v0.1.0
     外层超时只作 `sudo`/`systemd-run` 异常卡死的兜底。临时单元由本体经免密 sudo 起
     系统级 transient service，启动失败如实返回，不降级成服务身份直跑。
 - `propose(command)` — 原生 Function calling 工具：模型提议运维动作，渲染 IM 确认卡片
-  （卡片展示裸命令，不带斜杠前缀），人点接受后走 `match_command` 执行并回显。
+  （卡片展示与 main 一致的带前缀完整命令，如 `/sys df -h`、`/status`），
+  人点接受后走 `match_command` 执行并回显。
   支持一条 shell 命令，或 `/sethome`、`/update`、`/status`（`/update` 耗时较长且会重启
   三个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
 - 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 3 轮、最后一轮关闭

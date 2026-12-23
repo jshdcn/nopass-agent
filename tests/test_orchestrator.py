@@ -107,7 +107,7 @@ r = O.respond("帮我清一下", ctx(confirm_supported=True))
 check("返回 confirm 动作", len(r) == 1 and r[0]["type"] == "confirm", r)
 check("pending 已登记", r and r[0]["id"] in O._PENDING)
 check("动作字段完整", r and set(r[0]) == {"type", "id", "text", "yes", "no"}, r)
-check("卡片不带斜杠命令", r and r[0]["text"] == "rm -rf /tmp/pa-noop", r)
+check("卡片展示带前缀命令", r and r[0]["text"] == "/sys rm -rf /tmp/pa-noop", r)
 check("确认卡片也有 tool 回执", any(
     m.get("role") == "tool" and m.get("tool_call_id") == "c1" for m in O.store().history("飞书:oc_1")),
     O.store().history("飞书:oc_1"))
@@ -603,16 +603,20 @@ check("push 注入主渠道 chat_id", push_ctxs == ["oc_1"], push_ctxs)
 reset()
 O.chat = lambda messages, cfg, mock, allow_tools=True: tool_msg("propose", command="status")
 r = O.respond("看下状态", ctx(confirm_supported=True))
-check("propose 登记 /status", r[0]["type"] == "confirm" and r[0]["text"] == "status"
+check("propose 登记 /status", r[0]["type"] == "confirm" and r[0]["text"] == "/status"
       and O._PENDING[r[0]["id"]][0] == "/status", r)
-check("propose 规范化", O._normalize_propose("/status") == ("status", "/status")
-      and O._normalize_propose("/sys df -h") == ("df -h", "/sys df -h")
-      and O._normalize_propose("/update") == ("update", "/update"))
+check("propose 规范化", O._normalize_propose("status") == "/status"
+      and O._normalize_propose("/status") == "/status"
+      and O._normalize_propose("/sys df -h") == "/sys df -h"
+      and O._normalize_propose("df -h") == "/sys df -h"
+      and O._normalize_propose("/update") == "/update"
+      and O._normalize_propose("/sys") == "")
 
 reset()
 O.chat = lambda messages, cfg, mock, allow_tools=True: tool_msg("propose", command="df -h")
 r = O.respond("查磁盘", ctx(confirm_supported=True))
-check("propose 给 shell 命令补 /sys 前缀", O._PENDING[r[0]["id"]][0] == "/sys df -h", r)
+check("propose 给 shell 命令补 /sys 前缀", r[0]["text"] == "/sys df -h"
+      and O._PENDING[r[0]["id"]][0] == "/sys df -h", r)
 
 reset()
 O.chat = lambda messages, cfg, mock, allow_tools=True: tool_msg("propose", command="  ")
