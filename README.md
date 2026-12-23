@@ -98,11 +98,18 @@ git tag v0.1.0 && git push origin v0.1.0
 ```bash
 升级：apt-get install -y --reinstall /var/lib/nopass-agent/debs/<tag>/*.deb
       → systemctl daemon-reload → restart
-回滚：apt-get install -y --reinstall /var/lib/nopass-agent/debs/<旧tag>/*.deb
+回滚：apt-get install -y --allow-downgrades --reinstall \
+        /var/lib/nopass-agent/debs/<旧tag>/*.deb
 ```
 
-版本号写在打包器里（`0.1.0-1`），同一版本号重装必须带 `--reinstall`，
-否则 apt 会判为「已是最新」直接跳过（`/update` 内部已经带上）。
+两个参数各管一件事，不能互相替代：
+
+- `--reinstall`：版本号相同也要重装。版本号写在打包器里（`0.1.0-1`），不带它 apt 判「已是最新」直接跳过。
+- `--allow-downgrades`：装比当前更低的版本。`-y` 下 apt 没有这个参数会直接拒绝（`E: Packages were downgraded and -y was used without --allow-downgrades`），`--reinstall` 管不到降级。
+
+`/update` 只带 `--reinstall`、故意不带 `--allow-downgrades`：它只向前装最新发布，
+万一最新发布的版本号比本机低（比如手工装过非 Release 的包），apt 会报错中止，
+不会静默把机器降下去。
 
 ## Agent 参与系统管理
 
