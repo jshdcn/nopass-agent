@@ -198,9 +198,10 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 ## 测试
 
 ```bash
-python3 tests/test_orchestrator.py     # 92 项，离线，不碰任何真实渠道
+python3 tests/test_orchestrator.py     # 106 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
+python3 tests/test_dingtalk_card.py   # 20 项，钉钉确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
 ```
 
