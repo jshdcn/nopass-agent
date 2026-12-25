@@ -167,8 +167,8 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   人点接受后走 `match_command` 执行并回显。
   支持一条 shell 命令，或 `/sethome`、`/update`、`/status`（`/update` 耗时较长且会重启
   三个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
-- 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 3 轮、最后一轮关闭
-  `tools` 保证产摘要；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
+- 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 6 轮（前 5 轮
+  允许工具、最后 1 轮关闭 `tools` 保证产摘要）；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
   `role="tool"` 回执；回灌前全局清理悬空 `tool_calls` 与孤儿 `tool`，只保留标准字段。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
   `/etc/cron.d/nopass-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）

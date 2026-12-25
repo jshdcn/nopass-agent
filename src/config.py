@@ -23,7 +23,6 @@ DEFAULTS = {
     "AGENT_ENABLED": "true",
     # anticheat=反作弊模式（默认，不挂 ops 工具）；personal=个人助理模式（挂载自运维工具）
     "AGENT_MODE": "anticheat",
-    "AGENT_MAX_ROUNDS": "4",
     "WORKFLOW_ENABLED": "true",
     "RISK_BATCH_WORKERS": "4",
     "LOCAL_RAG_TOP_K": "3",
