@@ -55,8 +55,9 @@ from nopass_agent import (
 COMMAND_PREFIX = "/sys"
 # 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令（人发 IM 入口）。
 OP_COMMANDS = ("/sethome", "/update", "/status")
-# 工具调用回环上限，防模型反复调 probe 刷 transient unit
-MAX_TOOL_ROUNDS = 3
+# 工具调用回环上限：6 轮总调用 = 前 5 轮允许工具 + 最后 1 轮关闭工具产摘要，
+# 既防模型反复调 probe 刷 transient unit，也给连续排查留出余量。
+MAX_TOOL_ROUNDS = 6
 HEARTBEAT_SEC = 20      # 长命令无输出时的保底回报间隔
 STREAM_PUSH_CHARS = 4096  # 流式回显攒够这么多字符就触发一次推送
 # 单条推送的字节上限。4096 字符按中文 UTF-8 算约 12KB，会超过钉钉（2048 字节）
@@ -314,8 +315,9 @@ def _normalize_propose(cmd):
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
+    最多 6 轮总调用：前 5 轮允许工具，最后 1 轮关闭工具保证产摘要。
     persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
-    propose 回 tool 错误、不渲染卡片。最后一轮关闭 tools，保证模型必产摘要。
+    propose 回 tool 错误、不渲染卡片。
     """
     key = _session_key(ctx)
     for rnd in range(MAX_TOOL_ROUNDS):
