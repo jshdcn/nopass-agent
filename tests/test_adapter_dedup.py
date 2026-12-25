@@ -29,6 +29,11 @@ if "config" not in sys.modules:
 _ding = types.ModuleType("dingtalk_stream")
 _ding.AckMessage = types.SimpleNamespace(STATUS_OK="OK")
 _ding.ChatbotHandler = type("ChatbotHandler", (), {})
+_ding.CallbackHandler = type(
+    "CallbackHandler", (), {"TOPIC_CARD_CALLBACK": "/v1.0/card/instances/callback"}
+)
+_ding.ChatbotMessage = types.SimpleNamespace(from_dict=lambda d: d)
+_ding.CardCallbackMessage = types.SimpleNamespace(from_dict=lambda d: d)
 sys.modules["dingtalk_stream"] = _ding
 
 _aibot = types.ModuleType("aibot")

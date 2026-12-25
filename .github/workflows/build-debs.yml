@@ -63,7 +63,7 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card
+          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, dingtalk_card
           import lark_oapi.ws.client
           import dingtalk_stream
           import aibot
@@ -74,12 +74,13 @@ jobs:
           PY
           command -v nopass-run
 
-      - name: 离线回归（安装布局下跑四套测试）
+      - name: 离线回归（安装布局下跑五套测试）
         run: |
           python3 tests/test_orchestrator.py
           python3 tests/test_stream_echo.py
           python3 tests/test_adapter_dedup.py
           python3 tests/test_feishu_card.py
+          python3 tests/test_dingtalk_card.py
 
       - name: 校验上游载荷已就位
         run: |
