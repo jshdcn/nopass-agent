@@ -26,8 +26,6 @@ DEFAULTS = {
     "AGENT_MODE": "anticheat",
     # 是否开放 /sys 等执行类命令；按 profile 配置，默认关闭
     "AGENT_ALLOW_SHELL": "false",
-    "AGENT_SYS_ALLOWED_USERS": "",
-    "AGENT_CRON_ALLOWED_USERS": "",
     "WORKFLOW_ENABLED": "true",
     "RISK_BATCH_WORKERS": "4",
     "LOCAL_RAG_TOP_K": "3",
