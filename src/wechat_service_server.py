@@ -36,7 +36,6 @@ from config import (
     delete_profile,
     ensure_profile,
     load_profile_config,
-    profile_allows_shell,
 )
 from dedup import make_seen
 from orchestrator import purge_session, respond
@@ -121,7 +120,8 @@ def _ctx_for(profile, pcfg, openid):
     return {
         "cfg": pcfg, "profile": profile, "bot_id": BOT_ID,
         "mock": False, "channel": CHANNEL, "chat_id": openid, "sender": openid,
-        "allow_shell": profile_allows_shell(pcfg),
+        # 服务号渠道整体不给 shell：不看 profile 配置，手工映射到既有 profile 也一样
+        "allow_shell": False,
         "notify": lambda line: send_text(openid, line),
         # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
         "confirm_supported": False,

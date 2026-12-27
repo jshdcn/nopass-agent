@@ -950,7 +950,7 @@ check("已安装插件随核心包一起升级，未安装插件不装",
       len(apt) == 1
       and f"{_PLUG}_{_PLUG_VER}_all.deb" in apt[0]
       and _OTHER not in apt[0]
-      and "已下载并校验 5 个包" in r
+      and f"已下载并校验 {len(O.DEB_PKGS) + 1} 个包" in r
       and f"{_PLUG} 1.0.0 -> 1.1.0" in r, r)
 check("插件升级仍然只装一次，不拆成多次 apt",
       len(apt) == 1 and "--reinstall" in apt[0], apt[:1])
@@ -973,14 +973,14 @@ r = O.cmd_update()
 apt = _apt_calls(calls)
 check("已安装插件同版本跳过，只重装核心包",
       len(apt) == 1 and _PLUG not in apt[0]
-      and "已下载并校验 4 个包" in r, r)
+      and f"已下载并校验 {len(O.DEB_PKGS)} 个包" in r, r)
 
 calls = _patch(_release(_names()), installed_plugins={_PLUG: "1.0.0"})
 r = O.cmd_update()
 apt = _apt_calls(calls)
 check("Release 没带已安装插件的新包时核心照常升级，插件保持不动",
       len(apt) == 1 and all(pkg in apt[0] for pkg in O.DEB_PKGS)
-      and "缺少资产" not in r and "已下载并校验 4 个包" in r, r)
+      and "缺少资产" not in r and f"已下载并校验 {len(O.DEB_PKGS)} 个包" in r, r)
 
 calls = _patch(
     _release(_names() + [f"{_PLUG}_{_PLUG_VER}_arm64.deb"]),

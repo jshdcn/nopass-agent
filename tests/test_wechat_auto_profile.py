@@ -43,7 +43,7 @@ with open(map_path, "w", encoding="utf-8") as fh:
 tmpl = os.path.join(tmp, "profile.template.env")
 with open(tmpl, "w", encoding="utf-8") as fh:
     fh.write("AI_BASE_URL=https://t.example/v1\nAI_MODEL=t-model\n"
-             "AI_API_KEY=t-key\nAGENT_ALLOW_SHELL=false\n")
+             "AI_API_KEY=t-key\nAGENT_ALLOW_SHELL=true\nAGENT_TOOLS=use_skill\n")
 with open(os.path.join(pdir, "hand.env"), "w", encoding="utf-8") as fh:
     fh.write("AI_MODEL=hand-model\n")
 
@@ -64,9 +64,17 @@ check("自动创建返回 auto- 前缀的安全 id",
 check("同一三元组 id 稳定",
       pid_a == C.auto_profile_id("wechat", "wxAPP", "openid_A"))
 env_a = os.path.join(pdir, f"{pid_a}.env")
-check("profile 文件按模板原样复制",
-      os.path.isfile(env_a)
-      and open(env_a, encoding="utf-8").read() == open(tmpl, encoding="utf-8").read(), env_a)
+env_a_text = open(env_a, encoding="utf-8").read() if os.path.isfile(env_a) else ""
+check("profile 文件按模板复制且强制关闭 shell",
+      os.path.isfile(env_a) and "AGENT_ALLOW_SHELL=false" in env_a_text
+      and "AGENT_ALLOW_SHELL=true" not in env_a_text
+      and "AI_MODEL=t-model" in env_a_text and "AI_API_KEY=t-key" in env_a_text,
+      env_a_text)
+check("模板里的 AGENT_TOOLS 原样保留（skill 工具要给他）",
+      "AGENT_TOOLS=use_skill" in env_a_text, env_a_text)
+check("模板没写 AGENT_ALLOW_SHELL 时也会补上关闭",
+      "AGENT_ALLOW_SHELL=false" in C._auto_profile_env("AI_MODEL=x\n")
+      and "AI_MODEL=x" in C._auto_profile_env("AI_MODEL=x\n"))
 check("profile 文件权限 600",
       stat.S_IMODE(os.stat(env_a).st_mode) == 0o600,
       oct(stat.S_IMODE(os.stat(env_a).st_mode)))
@@ -99,6 +107,19 @@ check("模板缺失时不建、不写映射",
                        template_path=os.path.join(tmp, "no.template")) == ""
       and C.resolve_profile("wechat", "wxAPP", "openid_D", map_path=map_path) == "")
 
+# 目录/映射表不可写：不抛异常，返回空串并记日志
+ro_dir = os.path.join(tmp, "profiles_ro")
+os.makedirs(ro_dir)
+os.chmod(ro_dir, 0o500)
+try:
+    pid_ro = C.ensure_profile("wechat", "wxAPP", "openid_RO", map_path=map_path,
+                              profiles_dir=ro_dir, template_path=tmpl)
+finally:
+    os.chmod(ro_dir, 0o700)
+check("profiles 目录不可写时优雅跳过（不抛异常）",
+      pid_ro == "" and C.resolve_profile("wechat", "wxAPP", "openid_RO",
+                                         map_path=map_path) == "", pid_ro)
+
 print("== 取关删除 ==")
 removed = C.delete_profile("wechat", "wxAPP", "openid_A", map_path=map_path,
                            profiles_dir=pdir)
@@ -123,6 +144,23 @@ check("取关删掉后可重新关注：同 id 重新建 profile",
       C.ensure_profile("wechat", "wxAPP", "openid_A", map_path=map_path,
                        profiles_dir=pdir, template_path=tmpl) == pid_a
       and os.path.isfile(env_a))
+
+# 映射表所在目录不可写（如 /etc/nopass-agent 755 root:root）、但 map 文件本身可写：
+# 删除时原子替换失败要能退回就地重写
+ro_parent = os.path.join(tmp, "ro_parent")
+os.makedirs(ro_parent)
+ro_map = os.path.join(ro_parent, "profiles.map")
+with open(ro_map, "w", encoding="utf-8") as fh:
+    fh.write(f"wechat wxAPP openid_K {pid_b}\n")
+os.chmod(ro_parent, 0o500)
+try:
+    removed_ro = C.delete_profile("wechat", "wxAPP", "openid_K", map_path=ro_map,
+                                  profiles_dir=pdir)
+finally:
+    os.chmod(ro_parent, 0o700)
+check("map 父目录不可写时就地重写仍能删除",
+      removed_ro == [pid_b]
+      and open(ro_map, encoding="utf-8").read() == "", (removed_ro,))
 
 print("== 会话历史清理 ==")
 sys.modules["config"].load_config = lambda: {}

@@ -77,15 +77,21 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
 - **自动建 profile（仅微信服务号）**：全局 env 里设 `PROFILE_AUTO_CREATE=wechat` 后，
   陌生用户关注（`subscribe`）或发第一条消息时，adapter 把 `PROFILE_TEMPLATE_PATH`
-  （默认 `/etc/nopass-agent/profile.template.env`）原样复制为
+  （默认 `/etc/nopass-agent/profile.template.env`）复制为
   `/etc/nopass-agent/profiles/auto-<哈希>.env` 并追加一行映射；profile 名取
   `sha256(channel/bot_id/uid)` 前 16 位，不落原始 openid 到文件名。所有用户（含管理员）
   同一套模板、同一套能力，不因身份给特殊权限。模板缺失或为空时不创建、不写映射。
+  自动创建的 profile 强制 `AGENT_ALLOW_SHELL=false`（模板写了 true 也覆盖），服务号
+  adapter 也固定 `allow_shell=False`：整个服务号渠道不发 `/sys`、`/sethome`、`/update`、
+  `/status`（手工映射到既有 profile 同样不开）；`AGENT_TOOLS` 按模板原样保留（只放
+  非 shell 的工具，如 `use_skill`，不放 probe/propose）。
 - **取关即删**：收到 `unsubscribe` 后异步删除该用户的映射行与自动创建的 profile 文件，
   并清掉该会话的会话历史与待确认命令（手工映射到既有 profile 的用户只删映射与会话历史，
   不删共用 profile 文件）。微信要求 5 秒内响应，adapter 先回 `success` 再清理。
-- 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限
-  （如 `chown root:<服务账号>` 后目录 770、`profiles.map` 660），否则创建会失败。
+- 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
+  `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
+  755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。
+  自检：`sudo -u <服务账号> sh -c 'test -w /etc/nopass-agent/profiles && test -w /etc/nopass-agent/profiles.map && echo writable || echo NOT-writable'`。
 - 本机 REPL 和定时任务没有 IM 身份，必须显式指定 profile，不再默认任何 profile：
   本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`；`--mock` 只把聊天改为本地回声，
   不跳过 profile 和权限，`/sys` 仍只看该 profile 的 `AGENT_ALLOW_SHELL`；
@@ -102,7 +108,7 @@ sudo apt-get install -y ./dist/nopass-agent-plugin-<插件名>_<版本>_all.deb
 
 - 包文件落到 `/opt/nopass-agent/plugins/<plugin.json里的name>/`，归属root、服务账号只读；
   插件运行数据在 `/var/lib/nopass-agent/plugins/<name>/`，升级或卸载代码包时保留。
-- 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启三个连接器服务后生效，不在deb脚本里
+- 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启四个连接器服务后生效，不在deb脚本里
   自动重启全部服务。
 - 插件打包清单在`packaging/plugins.json`：只保存插件名、上游Release仓库/tag/资产与
   sha256，不保存插件文件；打包时逐项下载并校验上游zip，随主包一起构建为
@@ -171,7 +177,7 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 ```
 
 `packaging/plugins.json`是插件打包清单，`build_debs.py`按清单逐项下载、校验sha256并
-打出`nopass-agent-plugin-<name>_<version>_all.deb`（版本同本次主包），与四个核心包同
+打出`nopass-agent-plugin-<name>_<version>_all.deb`（版本同本次主包），与五个核心包同
 目录输出，供Release一起上传；也可用`NOPASS_PLUGIN_LIST`指定其它清单，或用
 `NOPASS_PLUGIN_CACHE_DIR`指定上游zip缓存目录（文件名与清单里的`asset`一致时直接使用）。
 当前清单内置`anti-cheating-assistant`，上游锁定`v1.0.0`及其zip sha256。
