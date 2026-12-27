@@ -53,13 +53,13 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 - `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`。
   **私有配置不从全局继承**：模型配置（`AI_BASE_URL`、`AI_MODEL`、`AI_BACKUP_*`、`AI_BACKUP2_*`）、
   各类 API key（`AI_API_KEY`、`AI_BACKUP_API_KEY`、`AI_BACKUP2_API_KEY`、`GOOGLE_API_KEY`、
-  `RAG_API_KEY`）、`AI_SYSTEM_PROMPT`、`AGENT_TOOLS`、`AGENT_ALLOW_SHELL` 都只读当前 profile
+  `RAG_API_KEY`）、`AGENT_TOOLS`、`AGENT_ALLOW_SHELL` 都只读当前 profile
   的 env；没配就是空/默认值，不会用到 `hand` 的模型或额度。
 - `AGENT_TOOLS` 按 profile 配置模型 Function calling 工具列表（逗号或空格分隔，如
   `probe,propose`），默认空=不开放工具；与 `AGENT_ALLOW_SHELL` 解耦：`probe` 是否可用只看
   `AGENT_TOOLS`，`AGENT_ALLOW_SHELL=true` 只管 `/sys` 等命令通道（默认关闭）。
-- 系统提示词按 profile 生成：`AI_SYSTEM_PROMPT` 为空时用通用聊天人设；只有配置了
-  `AGENT_TOOLS` 才追加工具说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明。
+- 系统提示词分段自动生成：基础人设为通用聊天助手；只有配置了 `AGENT_TOOLS` 才追加工具
+  说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，没有对应权限就不出现。
 - 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
 

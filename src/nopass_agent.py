@@ -119,13 +119,13 @@ def configured_tools(cfg):
 
 
 def build_system_prompt(agent_name=None, channel=None, sender=None,
-                        system_prompt=None, has_tools=False, has_shell=False):
-    """构造 system prompt：人设 + 按当前 profile 能力追加的提示 + 运行时上下文。
+                        has_tools=False, has_shell=False):
+    """构造 system prompt：基础人设 + 按当前 profile 能力追加的段落 + 运行时上下文。
 
-    AI_SYSTEM_PROMPT 为空时用内置通用聊天人设；只有确实配置了工具或
-    AGENT_ALLOW_SHELL=true 的 profile，才提示模型工具或 /sys 通道的存在。
+    分段自动生成：只有配置了工具的 profile 才出现工具段，只有
+    AGENT_ALLOW_SHELL=true 的 profile 才出现 /sys 通道段。
     """
-    parts = [((system_prompt or "").strip() or CHAT_SYSTEM_PROMPT).strip()]
+    parts = [CHAT_SYSTEM_PROMPT.strip()]
     if has_tools:
         parts.append(TOOLS_PROMPT.strip())
     if has_shell:

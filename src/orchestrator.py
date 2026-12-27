@@ -230,7 +230,6 @@ def _system_prompt(key, ctx):
         agent_name=(cfg.get("AI_NAME") or "").strip() or None,
         channel=ctx.get("channel"),
         sender=ctx.get("sender"),
-        system_prompt=(cfg.get("AI_SYSTEM_PROMPT") or "").strip() or None,
         has_tools=bool(configured_tools(cfg)),
         has_shell=bool(ctx.get("allow_shell") or ctx.get("local_trust")
                        or profile_allows_shell(cfg)),
@@ -476,7 +475,6 @@ def push(prompt, cfg, agent_name=""):
     messages = [
         {"role": "system", "content": build_system_prompt(
             agent_name=agent_name, channel=channel,
-            system_prompt=(cfg.get("AI_SYSTEM_PROMPT") or "").strip() or None,
             has_tools=bool(configured_tools(cfg)),
             has_shell=profile_allows_shell(cfg))},
         {"role": "user", "content": prompt},

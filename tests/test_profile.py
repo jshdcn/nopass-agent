@@ -40,7 +40,6 @@ with open(base_env, "w", encoding="utf-8") as fh:
              "AI_BACKUP_BASE_URL=https://base-backup.example/v1\n"
              "AI_BACKUP_MODEL=base-backup\n"
              "AI_BACKUP_API_KEY=base-backup-key\n"
-             "AI_SYSTEM_PROMPT=base-prompt\n"
              "AI_TIMEOUT=77\n"
              "AI_NAME=base-name\n"
              "AGENT_ALLOW_SHELL=true\n"
@@ -54,7 +53,6 @@ with open(os.path.join(pdir, "hand.env"), "w", encoding="utf-8") as fh:
              "AI_BACKUP_BASE_URL=https://hand-backup.example/v1\n"
              "AI_BACKUP_MODEL=hand-backup\n"
              "AI_BACKUP_API_KEY=hand-backup-key\n"
-             "AI_SYSTEM_PROMPT=hand-prompt\n"
              "AGENT_ALLOW_SHELL=true\n"
              "AGENT_TOOLS=probe,propose\n"
              "AI_NAME=hand\n")
@@ -63,7 +61,7 @@ with open(os.path.join(pdir, "guest.env"), "w", encoding="utf-8") as fh:
              "AI_MODEL=guest-model\n")
 
 for k in ("AI_BASE_URL", "AI_MODEL", "AI_API_KEY", "AI_BACKUP_BASE_URL",
-          "AI_BACKUP_MODEL", "AI_BACKUP_API_KEY", "AI_SYSTEM_PROMPT",
+          "AI_BACKUP_MODEL", "AI_BACKUP_API_KEY",
           "AI_TIMEOUT", "AGENT_ALLOW_SHELL", "AGENT_TOOLS", "AI_NAME"):
     os.environ.pop(k, None)
 
@@ -107,7 +105,6 @@ check("hand 用自己的模型配置", hand.get("AI_MODEL") == "hand-model" and
       hand.get("AI_BACKUP_MODEL") == "hand-backup", hand)
 check("hand 用自己的 API key", hand.get("AI_API_KEY") == "hand-key" and
       hand.get("AI_BACKUP_API_KEY") == "hand-backup-key", hand)
-check("hand 用自己的系统提示词", hand.get("AI_SYSTEM_PROMPT") == "hand-prompt", hand)
 check("hand 继承全局非敏感项", hand.get("AI_TIMEOUT") == "77", hand)
 check("profile 标记", hand.get("NOPASS_PROFILE") == "hand", hand)
 check("hand 权限开关", C.profile_allows_shell(hand) is True, hand)
@@ -118,7 +115,6 @@ check("guest 用自己的模型配置", guest.get("AI_MODEL") == "guest-model" a
 check("guest 不继承全局 API key", guest.get("AI_API_KEY") == "", guest)
 check("guest 不继承全局备用配置", guest.get("AI_BACKUP_BASE_URL") == "" and
       guest.get("AI_BACKUP_MODEL") == "" and guest.get("AI_BACKUP_API_KEY") == "", guest)
-check("guest 不继承全局系统提示词", guest.get("AI_SYSTEM_PROMPT") == "", guest)
 check("guest 不继承全局权限开关", C.profile_allows_shell(guest) is False, guest)
 check("guest 不继承全局工具列表", guest.get("AGENT_TOOLS") == "", guest)
 check("guest 继承全局非敏感项", guest.get("AI_TIMEOUT") == "77" and
@@ -126,7 +122,7 @@ check("guest 继承全局非敏感项", guest.get("AI_TIMEOUT") == "77" and
 missing = C.load_profile_config("nobody", env_path=base_env, profiles_dir=pdir)
 check("profile 文件缺失时私有项全空",
       missing.get("AI_MODEL") == "" and missing.get("AI_BASE_URL") == "" and
-      missing.get("AI_API_KEY") == "" and missing.get("AI_SYSTEM_PROMPT") == "" and
+      missing.get("AI_API_KEY") == "" and
       missing.get("AGENT_TOOLS") == "" and C.profile_allows_shell(missing) is False,
       missing)
 check("profile 文件缺失仍继承共享项", missing.get("AI_TIMEOUT") == "77", missing)
@@ -295,15 +291,16 @@ check("有工具的 profile 才提示工具", "调用提供的工具" in with_to
       with_tools)
 with_shell = PA.build_system_prompt(has_tools=True, has_shell=True)
 check("有执行权限的 profile 才提示 /sys", "/sys" in with_shell, with_shell)
-custom = PA.build_system_prompt(system_prompt="自定义人设", has_shell=False)
-check("AI_SYSTEM_PROMPT 可覆盖人设", custom.startswith("自定义人设") and "/sys" not in custom,
-      custom)
-
-p_plain = O._system_prompt("k", ctx(cfg={"AI_SYSTEM_PROMPT": "手工人设"},
+p_plain = O._system_prompt("k", ctx(cfg={}, allow_shell=False, local_trust=False))
+check("无工具无执行权限的 profile 提示词不含工具和 /sys",
+      "调用提供的工具" not in p_plain and "/sys" not in p_plain, p_plain)
+p_tools = O._system_prompt("k", ctx(cfg={"AGENT_TOOLS": "probe"},
                                     allow_shell=False, local_trust=False))
-check("worker 提示词按 profile 配置且无 /sys",
-      "手工人设" in p_plain and "/sys" not in p_plain and "调用提供的工具" not in p_plain,
-      p_plain)
+check("有工具的 profile 只出现工具段",
+      "调用提供的工具" in p_tools and "/sys" not in p_tools, p_tools)
+p_shell = O._system_prompt("k", ctx(cfg={}, allow_shell=True, local_trust=False))
+check("有执行权限的 profile 才出现 /sys 段",
+      "/sys" in p_shell and "调用提供的工具" not in p_shell, p_shell)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
