@@ -1,0 +1,126 @@
+"""飞书 Webhook 模式：验签、解密与事件报文转换（纯函数，便于离线测试）。
+
+长连接模式由 lark_oapi SDK 直接产出事件对象；Webhook 模式收到的是飞书 JSON，
+这里负责：
+- 按 Encrypt Key 校验 X-Lark-Signature、解密 encrypt 载荷；
+- 校验 Verification Token；
+- 把原始 JSON 转成与 lark SDK event 同形的对象，复用现有消息/卡片处理逻辑。
+"""
+import base64
+import hashlib
+import hmac
+import json
+from types import SimpleNamespace
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+
+def compute_signature(timestamp, nonce, encrypt_key, body_bytes):
+    """飞书 Webhook 签名：sha256(timestamp + nonce + encrypt_key + 原始 body)。
+
+    必须使用原始请求体字节；加密模式下 body 是 {"encrypt": "..."} 的密文包。
+    """
+    sign_bytes = f"{timestamp}{nonce}{encrypt_key}".encode("utf-8") + body_bytes
+    return hashlib.sha256(sign_bytes).hexdigest()
+
+
+def verify_signature(timestamp, nonce, signature, encrypt_key, body_bytes):
+    """校验飞书签名；缺字段或 Encrypt Key 为空一律拒绝。"""
+    if not (timestamp and nonce and signature and encrypt_key):
+        return False
+    expected = compute_signature(timestamp, nonce, encrypt_key, body_bytes)
+    return hmac.compare_digest(expected, signature)
+
+
+def decrypt_event(encrypt_key, encrypt_b64):
+    """解密飞书 Encrypt Key 密文，返回明文字符串。"""
+    if not encrypt_key or not encrypt_b64:
+        raise ValueError("encrypt_key / encrypt_b64 不能为空")
+    key = hashlib.sha256(encrypt_key.encode("utf-8")).digest()
+    raw = base64.b64decode(encrypt_b64)
+    if len(raw) < 32:
+        raise ValueError("密文长度不足")
+    iv, ciphertext = raw[:16], raw[16:]
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    padded = decryptor.update(ciphertext) + decryptor.finalize()
+    pad_len = padded[-1]
+    if pad_len < 1 or pad_len > 16 or padded[-pad_len:] != bytes([pad_len]) * pad_len:
+        raise ValueError("PKCS7 填充非法")
+    return padded[:-pad_len].decode("utf-8")
+
+
+def verify_token(payload, expected_token):
+    """Verification Token 校验；未配置 expected_token 时放行。"""
+    if not expected_token:
+        return True
+    header = payload.get("header") or {}
+    got = header.get("token") or payload.get("token") or ""
+    return hmac.compare_digest(str(got), str(expected_token))
+
+
+def decrypt_url_verification(encrypt_key, probe):
+    """探查 URL 验证请求，返回解密后的 payload；不是验证请求返回 None。"""
+    if not isinstance(probe, dict):
+        return None
+    if encrypt_key and "encrypt" in probe:
+        try:
+            payload = json.loads(decrypt_event(encrypt_key, probe.get("encrypt", "")))
+        except Exception:
+            return None
+    elif "encrypt" not in probe:
+        payload = probe
+    else:
+        return None
+    if isinstance(payload, dict) and payload.get("type") == "url_verification":
+        return payload
+    return None
+
+
+def to_message_data(payload):
+    """飞书 im.message.receive_v1 JSON -> 与 lark SDK event 同形的对象。"""
+    event = payload.get("event") or {}
+    sender = event.get("sender") or {}
+    sender_id = sender.get("sender_id") or {}
+    message = event.get("message") or {}
+    mentions = [
+        SimpleNamespace(key=(m or {}).get("key", ""))
+        for m in (message.get("mentions") or [])
+    ]
+    return SimpleNamespace(
+        event=SimpleNamespace(
+            sender=SimpleNamespace(
+                sender_id=SimpleNamespace(open_id=sender_id.get("open_id", "") or ""),
+                sender_type=sender.get("sender_type", "") or "",
+            ),
+            message=SimpleNamespace(
+                message_id=message.get("message_id", "") or "",
+                chat_id=message.get("chat_id", "") or "",
+                message_type=message.get("message_type", "text") or "text",
+                content=message.get("content", "") or "",
+                mentions=mentions,
+                parent_id=message.get("parent_id", "") or "",
+                upper_message_id=message.get("upper_message_id", "") or "",
+                root_id=message.get("root_id", "") or "",
+            ),
+        )
+    )
+
+
+def to_card_data(payload):
+    """飞书 card.action.trigger JSON -> 与 lark SDK event 同形的对象。"""
+    event = payload.get("event") or {}
+    operator = event.get("operator") or {}
+    action = event.get("action") or {}
+    context = event.get("context") or {}
+    return SimpleNamespace(
+        event=SimpleNamespace(
+            operator=SimpleNamespace(
+                open_id=operator.get("open_id", "") or event.get("open_id", "") or "",
+            ),
+            action=SimpleNamespace(value=action.get("value")),
+            context=SimpleNamespace(
+                open_chat_id=context.get("open_chat_id", "") or "",
+                open_message_id=context.get("open_message_id", "") or "",
+            ),
+        )
+    )

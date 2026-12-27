@@ -12,9 +12,11 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 2. **模型只通过原生 Function calling 触发执行**：`probe` 在账号权限与网络权限两层硬隔离下观测服务器，
    `propose` 渲染确认卡片由人审批；人发 IM 的 `/sys` 等带外命令在入口处硬编码匹配。
    聊天通道本身不直接执行，模型也不输出斜杠命令文本。
-3. **出站优先走长连接**：企微 WS / 钉钉 Stream / 飞书 WebSocket，无公网入口；唯一例外是
-   微信服务号——平台只支持公网回调 `/wechat`（安全模式验签 + 加解密），由反向代理转发到
-   本机 `127.0.0.1:9002`，验签解密后秒回 `success`，回复走客服消息接口。
+3. **出站优先走长连接**：企微 WS / 钉钉 Stream / 飞书默认 WebSocket，无公网入口。
+   回调模式按渠道配置：微信服务号固定走公网回调 `/wechat`（安全模式验签 + 加解密），
+   由反向代理转发到本机 `127.0.0.1:9002`，验签解密后秒回 `success`，回复走客服消息接口；
+   飞书可设 `FEISHU_MODE=webhook`（或 `both`），走 `/lark` + `X-Lark-Signature`/Encrypt Key
+   验签解密，默认监听 `127.0.0.1:9001`（`FEISHU_WEBHOOK_HOST` / `FEISHU_WEBHOOK_PORT`）。
 4. **调度用系统 cron**（`/etc/cron.d/` + `CRON_TZ=Asia/Shanghai`），不自造调度器。
 
 ## 包结构
@@ -24,7 +26,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 | `python3-nopass-agent` | 主体：chat 核心、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、各渠道共用的报文去重 `dedup` |
 | `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
-| `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
+| `python3-nopass-agent-connector-feishu` | 飞书 WebSocket / Webhook 双模式 adapter + systemd unit |
 | `python3-nopass-agent-connector-wechat-service` | 微信服务号回调 adapter（`/wechat`）+ systemd unit |
 
 连接器精确依赖主体版本。依赖的第三方 SDK（dingtalk-stream、lark-oapi、wecom-aibot 等）
@@ -124,6 +126,12 @@ Hooks排在后续版本。
   并清掉该会话的会话历史、待确认命令，以及自动创建 profile 的长期记忆三表数据
   （手工映射到既有 profile 的用户只删映射与会话历史，不删共用 profile 文件和记忆）。
   微信要求 5 秒内响应，adapter 先回 `success` 再清理。
+- **飞书双模式**：全局 env 里 `FEISHU_MODE` 取 `ws`（默认长连接）/ `webhook`（HTTP 回调）/
+  `both`（同时启动）。`webhook` 模式使用 `/lark` 路径，配置 `/etc/nopass-agent/env` 的
+  `FEISHU_ENCRYPT_KEY`（必需，用于 `X-Lark-Signature` 验签与密文解密）和
+  `FEISHU_VERIFICATION_TOKEN`（可选），监听 `FEISHU_WEBHOOK_HOST`（默认 `127.0.0.1`）:
+  `FEISHU_WEBHOOK_PORT`（默认 `9001`），nginx 把 `/lark` 反代到该地址；消息、引用与确认
+  卡片复用与长连接相同的处理逻辑。
 - 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
   `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
   755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。
