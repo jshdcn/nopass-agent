@@ -443,24 +443,54 @@ def _load_home():
 
 # ---------------- 模型调用 ----------------
 
-def _targets(cfg):
-    """候选模型链：主模型 -> 备选 -> 兜底。
+# 当前只读前 2 个备选（连同主模型共 3 个候选），后续按需放开
+AI_FALLBACKS_MAX = 2
 
-    同级备选（如同一 key 下换模型）能绕开按模型分桶的配额；
-    跨供应商兜底用于整家不可用的情况。任一环节未配置则跳过。
+
+def _fallback_entries(cfg):
+    """解析 AI_FALLBACKS（JSON 数组）；非法配置只告警并忽略，不影响主模型。"""
+    raw = str(cfg.get("AI_FALLBACKS") or "").strip()
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except (TypeError, ValueError):
+        print("[模型] AI_FALLBACKS 不是合法 JSON，已忽略备选模型", flush=True)
+        return []
+    if not isinstance(items, list):
+        print("[模型] AI_FALLBACKS 应为 JSON 数组，已忽略备选模型", flush=True)
+        return []
+    return items[:AI_FALLBACKS_MAX]
+
+
+def _targets(cfg):
+    """候选模型链：主模型 -> AI_FALLBACKS 里的备选（按数组顺序）。
+
+    每项 {"base_url","model","api_key"}：缺 base_url 继承主模型（同供应商换模型绕配额）；
+    base_url 与主模型不同时必须显式给 api_key，否则跳过，避免把主 key 发给别家。
     """
-    base = cfg.get("AI_BASE_URL", "").rstrip("/")
-    key = cfg.get("AI_API_KEY", "")
-    model = cfg.get("AI_MODEL", "")
+    base = str(cfg.get("AI_BASE_URL") or "").rstrip("/")
+    key = str(cfg.get("AI_API_KEY") or "")
+    model = str(cfg.get("AI_MODEL") or "")
     chain = [(base, model, key)]
-    for suffix in ("", "2"):
-        bmodel = cfg.get(f"AI_BACKUP{suffix}_MODEL", "")
-        if bmodel:
-            chain.append((
-                (cfg.get(f"AI_BACKUP{suffix}_BASE_URL", "") or base).rstrip("/"),
-                bmodel,
-                cfg.get(f"AI_BACKUP{suffix}_API_KEY", "") or key,
-            ))
+    for item in _fallback_entries(cfg):
+        if not isinstance(item, dict):
+            print("[模型] AI_FALLBACKS 存在非对象项，已跳过", flush=True)
+            continue
+        bmodel = str(item.get("model") or "").strip()
+        if not bmodel:
+            continue
+        bbase = str(item.get("base_url") or "").strip().rstrip("/") or base
+        bkey = str(item.get("api_key") or "").strip()
+        if not bkey:
+            if bbase != base:
+                print(
+                    "[模型] AI_FALLBACKS 某项 base_url 与主模型不同但缺少 api_key，已跳过",
+                    flush=True,
+                )
+                continue
+            bkey = key
+        chain.append((bbase, bmodel, bkey))
     return chain
 
 

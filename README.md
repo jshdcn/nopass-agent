@@ -51,10 +51,13 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 - `/etc/nopass-agent/env`：全局共享配置，放渠道凭据、监听/进程配置、超时/重试等非敏感项；
   所有 profile 默认继承，profile 需要时可以覆盖。
 - `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`。
-  **私有配置不从全局继承**：模型配置（`AI_BASE_URL`、`AI_MODEL`、`AI_BACKUP_*`、`AI_BACKUP2_*`）、
-  各类 API key（`AI_API_KEY`、`AI_BACKUP_API_KEY`、`AI_BACKUP2_API_KEY`、`GOOGLE_API_KEY`、
-  `RAG_API_KEY`）、`AGENT_TOOLS`、`AGENT_ALLOW_SHELL` 都只读当前 profile
-  的 env；没配就是空/默认值，不会用到 `hand` 的模型或额度。
+  **私有配置不从全局继承**：模型配置（`AI_BASE_URL`、`AI_MODEL`、`AI_FALLBACKS`）、
+  API key（`AI_API_KEY` 及 `AI_FALLBACKS` 内各条的 `api_key`）、`AGENT_TOOLS`、
+  `AGENT_ALLOW_SHELL` 都只读当前 profile 的 env；没配就是空/默认值，
+  不会用到 `hand` 的模型或额度。
+- 备选模型链用 `AI_FALLBACKS` 单行 JSON 数组配置，每项 `{"base_url","model","api_key"}`，
+  按顺序在主模型失败后尝试；当前只读前 2 个备选（连同主模型共 3 个候选）。
+  `base_url` 省略则继承主模型，跨供应商必须显式写 `api_key`，否则该条跳过。
 - `AGENT_TOOLS` 按 profile 配置模型 Function calling 工具列表（逗号或空格分隔，如
   `probe,propose`），默认空=不开放工具；与 `AGENT_ALLOW_SHELL` 解耦：`probe` 是否可用只看
   `AGENT_TOOLS`，`AGENT_ALLOW_SHELL=true` 只管 `/sys` 等命令通道（默认关闭）。

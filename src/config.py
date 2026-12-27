@@ -2,18 +2,8 @@
 import os
 
 DEFAULTS = {
-    "WECHAT_APP_ID": "",
-    "WECHAT_APP_SECRET": "",
-    "WECHAT_TOKEN": "",
-    "WECHAT_ENCODING_AES_KEY": "",
-    "WECHAT_MODE": "safe",
     "FEISHU_APP_ID": "",
     "FEISHU_APP_SECRET": "",
-    "FEISHU_VERIFICATION_TOKEN": "",
-    "FEISHU_ENCRYPT_KEY": "",
-    "LISTEN_HOST": "127.0.0.1",
-    "LISTEN_PORT": "9000",
-    "AI_PRIMARY_NAME": "primary",
     "AI_NAME": "",
     "AI_BASE_URL": "",
     "AI_API_KEY": "",
@@ -21,37 +11,14 @@ DEFAULTS = {
     "AI_TIMEOUT": "25",
     # 429 等限流的短退避秒数
     "AI_RETRY_DELAY": "3",
-    "AGENT_ENABLED": "true",
-    # anticheat=反作弊模式（默认，不挂 ops 工具）；personal=个人助理模式（挂载自运维工具）
-    "AGENT_MODE": "anticheat",
+    # 备选模型链：JSON 数组，每项 {"base_url","model","api_key"}，按顺序尝试；当前只读前 2 项
+    "AI_FALLBACKS": "",
     # /update 通道：release=GitHub Release 已构建包；develop=main 分支源码编译
     "UPDATE_CHANNEL": "release",
     # 是否开放 /sys 等执行类命令；按 profile 配置，默认关闭
     "AGENT_ALLOW_SHELL": "false",
     # 当前 profile 可用的模型工具列表（逗号/空格分隔）；默认空=不开放
     "AGENT_TOOLS": "",
-    "WORKFLOW_ENABLED": "true",
-    "RISK_BATCH_WORKERS": "4",
-    "LOCAL_RAG_TOP_K": "3",
-    "GOOGLE_API_KEY": "",
-    "RAG_API_KEY": "",
-    "AI_BACKUP_NAME": "backup",
-    "AI_BACKUP_BASE_URL": "",
-    "AI_BACKUP_API_KEY": "",
-    "AI_BACKUP_MODEL": "",
-    # 第二备选（兜底）：通常跨供应商
-    "AI_BACKUP2_NAME": "backup2",
-    "AI_BACKUP2_BASE_URL": "",
-    "AI_BACKUP2_API_KEY": "",
-    "AI_BACKUP2_MODEL": "",
-    "WELCOME_TEXT": (
-        "你好，我是一名反作弊专家，可以提供反作弊领域的专业建议。"
-    ),
-    "WORKERS": "4",
-    # 进度心跳：长程任务期间立刻回「已收到」、每 20s 一句进度，任务结束即停。
-    "HEARTBEAT_ENABLED": "true",
-    "HEARTBEAT_INTERVAL": "20",
-    "LOG_LEVEL": "INFO",
 }
 
 PROFILE_MAP_PATH = "/etc/nopass-agent/profiles.map"
@@ -67,14 +34,7 @@ PROFILE_ONLY_KEYS = frozenset({
     "AI_BASE_URL",
     "AI_MODEL",
     "AI_API_KEY",
-    "AI_BACKUP_BASE_URL",
-    "AI_BACKUP_MODEL",
-    "AI_BACKUP_API_KEY",
-    "AI_BACKUP2_BASE_URL",
-    "AI_BACKUP2_MODEL",
-    "AI_BACKUP2_API_KEY",
-    "GOOGLE_API_KEY",
-    "RAG_API_KEY",
+    "AI_FALLBACKS",
     "AGENT_ALLOW_SHELL",
     "AGENT_TOOLS",
 })

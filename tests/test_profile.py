@@ -1,4 +1,5 @@
 """多 profile 配置与隔离的离线回归：映射表、profile env 覆盖、会话键与授权。"""
+import json
 import os
 import sys
 import tempfile
@@ -37,9 +38,7 @@ with open(base_env, "w", encoding="utf-8") as fh:
     fh.write("AI_BASE_URL=https://base.example/v1\n"
              "AI_MODEL=base-model\n"
              "AI_API_KEY=base-key\n"
-             "AI_BACKUP_BASE_URL=https://base-backup.example/v1\n"
-             "AI_BACKUP_MODEL=base-backup\n"
-             "AI_BACKUP_API_KEY=base-backup-key\n"
+             'AI_FALLBACKS=[{"base_url":"https://base-backup.example/v1","model":"base-backup","api_key":"base-backup-key"}]\n'
              "AI_TIMEOUT=77\n"
              "AI_NAME=base-name\n"
              "AGENT_ALLOW_SHELL=true\n"
@@ -50,9 +49,7 @@ with open(os.path.join(pdir, "hand.env"), "w", encoding="utf-8") as fh:
     fh.write("AI_BASE_URL=https://hand.example/v1\n"
              "AI_MODEL=hand-model\n"
              "AI_API_KEY=hand-key\n"
-             "AI_BACKUP_BASE_URL=https://hand-backup.example/v1\n"
-             "AI_BACKUP_MODEL=hand-backup\n"
-             "AI_BACKUP_API_KEY=hand-backup-key\n"
+             'AI_FALLBACKS=[{"base_url":"https://hand-backup.example/v1","model":"hand-backup","api_key":"hand-backup-key"}]\n'
              "AGENT_ALLOW_SHELL=true\n"
              "AGENT_TOOLS=probe,propose\n"
              "AI_NAME=hand\n")
@@ -60,8 +57,7 @@ with open(os.path.join(pdir, "guest.env"), "w", encoding="utf-8") as fh:
     fh.write("AI_BASE_URL=https://guest.example/v1\n"
              "AI_MODEL=guest-model\n")
 
-for k in ("AI_BASE_URL", "AI_MODEL", "AI_API_KEY", "AI_BACKUP_BASE_URL",
-          "AI_BACKUP_MODEL", "AI_BACKUP_API_KEY",
+for k in ("AI_BASE_URL", "AI_MODEL", "AI_API_KEY", "AI_FALLBACKS",
           "AI_TIMEOUT", "AGENT_ALLOW_SHELL", "AGENT_TOOLS", "AI_NAME"):
     os.environ.pop(k, None)
 
@@ -100,11 +96,12 @@ check("全局配置读取", base.get("AI_MODEL") == "base-model" and
       base.get("AGENT_TOOLS") == "probe,propose" and
       C.profile_allows_shell(base) is True, base)
 hand = C.load_profile_config("hand", env_path=base_env, profiles_dir=pdir)
+hand_fb = json.loads(hand.get("AI_FALLBACKS") or "[]")
 check("hand 用自己的模型配置", hand.get("AI_MODEL") == "hand-model" and
       hand.get("AI_BASE_URL") == "https://hand.example/v1" and
-      hand.get("AI_BACKUP_MODEL") == "hand-backup", hand)
+      hand_fb and hand_fb[0].get("model") == "hand-backup", hand)
 check("hand 用自己的 API key", hand.get("AI_API_KEY") == "hand-key" and
-      hand.get("AI_BACKUP_API_KEY") == "hand-backup-key", hand)
+      hand_fb and hand_fb[0].get("api_key") == "hand-backup-key", hand)
 check("hand 继承全局非敏感项", hand.get("AI_TIMEOUT") == "77", hand)
 check("profile 标记", hand.get("NOPASS_PROFILE") == "hand", hand)
 check("hand 权限开关", C.profile_allows_shell(hand) is True, hand)
@@ -113,8 +110,7 @@ guest = C.load_profile_config("guest", env_path=base_env, profiles_dir=pdir)
 check("guest 用自己的模型配置", guest.get("AI_MODEL") == "guest-model" and
       guest.get("AI_BASE_URL") == "https://guest.example/v1", guest)
 check("guest 不继承全局 API key", guest.get("AI_API_KEY") == "", guest)
-check("guest 不继承全局备用配置", guest.get("AI_BACKUP_BASE_URL") == "" and
-      guest.get("AI_BACKUP_MODEL") == "" and guest.get("AI_BACKUP_API_KEY") == "", guest)
+check("guest 不继承全局备选配置", guest.get("AI_FALLBACKS") == "", guest)
 check("guest 不继承全局权限开关", C.profile_allows_shell(guest) is False, guest)
 check("guest 不继承全局工具列表", guest.get("AGENT_TOOLS") == "", guest)
 check("guest 继承全局非敏感项", guest.get("AI_TIMEOUT") == "77" and
@@ -305,6 +301,43 @@ check("有执行权限的 profile 才出现 /sys 段（按 profile 配置判断�
 p_ctx = O._system_prompt("k", ctx(cfg={}, allow_shell=True))
 check("上下文里的 allow_shell 不能替代 profile 的 AGENT_ALLOW_SHELL",
       "/sys" not in p_ctx, p_ctx)
+
+print("== 备选模型链 ==")
+main_cfg = {"AI_BASE_URL": "https://main.example/v1/", "AI_MODEL": "m",
+            "AI_API_KEY": "k"}
+tg = PA._targets(dict(main_cfg))
+check("无 AI_FALLBACKS 只有主模型",
+      tg == [("https://main.example/v1", "m", "k")], tg)
+tg = PA._targets(dict(main_cfg, AI_FALLBACKS=json.dumps([
+    {"model": "same-provider"},
+    {"base_url": "https://other.example/v1", "model": "b2", "api_key": "k2"},
+    {"base_url": "https://third.example/v1", "model": "b3", "api_key": "k3"},
+])))
+check("只读前 2 个备选，连同主模型共 3 个候选",
+      len(tg) == 3
+      and tg[1] == ("https://main.example/v1", "same-provider", "k")
+      and tg[2] == ("https://other.example/v1", "b2", "k2"), tg)
+tg = PA._targets(dict(main_cfg, AI_FALLBACKS=json.dumps([
+    {"base_url": "https://other.example/v1", "model": "b-no-key"},
+])))
+check("跨供应商备选未配 api_key 时跳过，不拿主 key 顶",
+      tg == [("https://main.example/v1", "m", "k")], tg)
+tg = PA._targets(dict(main_cfg, AI_FALLBACKS="{not-json"))
+check("AI_FALLBACKS 非法 JSON 时忽略备选、主模型照常",
+      tg == [("https://main.example/v1", "m", "k")], tg)
+tg = PA._targets(dict(main_cfg, AI_FALLBACKS=json.dumps({"model": "x"})))
+check("AI_FALLBACKS 不是数组时忽略备选",
+      tg == [("https://main.example/v1", "m", "k")], tg)
+check("DEFAULTS 不再保留废弃配置键",
+      not (set(C.DEFAULTS) & {
+          "AI_BACKUP_MODEL", "AI_BACKUP2_MODEL", "GOOGLE_API_KEY", "RAG_API_KEY",
+          "WECHAT_APP_ID", "FEISHU_VERIFICATION_TOKEN", "LISTEN_HOST",
+          "AGENT_MODE", "HEARTBEAT_ENABLED", "LOG_LEVEL", "WELCOME_TEXT"}),
+      sorted(C.DEFAULTS))
+check("PROFILE_ONLY_KEYS 只含 AI_FALLBACKS 一个备选键",
+      "AI_FALLBACKS" in C.PROFILE_ONLY_KEYS
+      and not any(k.startswith("AI_BACKUP") for k in C.PROFILE_ONLY_KEYS),
+      sorted(C.PROFILE_ONLY_KEYS))
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
