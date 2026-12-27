@@ -63,7 +63,7 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, agent_plugins, tool_registry, mcp_client
+          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, agent_plugins, tool_registry, mcp_client, agent_skills
           import lark_oapi.ws.client
           import dingtalk_stream
           import aibot
@@ -84,6 +84,7 @@ jobs:
           python3 tests/test_agent_plugins.py
           python3 tests/test_tool_registry.py
           python3 tests/test_mcp_client.py
+          python3 tests/test_skills.py
 
       - name: 校验上游载荷已就位
         run: |

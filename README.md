@@ -286,6 +286,7 @@ python3 tests/test_profile.py         # 23 项，多 profile 映射、配置覆�
 python3 tests/test_agent_plugins.py   # 30 项，Agent Plugins 1.1 manifest、路径安全与组件隔离
 python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、冲突隔离与编排调用
 python3 tests/test_mcp_client.py       # 29 项，MCP 2026-07-28 stdio/HTTP/SSE与插件注入
+python3 tests/test_skills.py           # 35 项，Agent Skills完整frontmatter、资源与索引注入
 ```
 
 ## 依赖的 apt 包

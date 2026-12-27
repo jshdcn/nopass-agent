@@ -16,6 +16,8 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from agent_skills import Skill, SkillLoadError, load_skill as load_agent_skill
+
 PLUGIN_SCHEMA = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
 MCP_SCHEMA = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
 HOOKS_SCHEMA = "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json"
@@ -54,14 +56,6 @@ _PLACEHOLDER_RE = re.compile(r"\$\{PLUGIN_ROOT\}|\$\{PLUGIN_DATA\}")
 
 class PluginLoadError(Exception):
     """插件包本身不可用：manifest缺失、非法或路径逃逸。"""
-
-
-@dataclass
-class Skill:
-    name: str
-    path: str
-    root: str
-    description: str = ""
 
 
 @dataclass
@@ -167,76 +161,6 @@ def _validate_manifest(data, warnings):
     return {key: value for key, value in data.items() if key in MANIFEST_FIELDS}
 
 
-def _parse_scalar(raw):
-    raw = raw.strip()
-    if not raw:
-        return ""
-    if raw[0] == '"':
-        try:
-            return json.loads(raw)
-        except ValueError:
-            return raw.strip('"')
-    if raw[0] == "'" and raw.endswith("'") and len(raw) >= 2:
-        return raw[1:-1].replace("''", "'")
-    return raw
-
-
-def _parse_frontmatter(content):
-    """解析 Agent Skills 必需的 YAML frontmatter 的最小必要子集。"""
-    lines = content.splitlines()
-    if not lines or lines[0].strip() != "---":
-        raise ValueError("SKILL.md 缺少 frontmatter")
-    try:
-        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
-    except StopIteration:
-        raise ValueError("SKILL.md frontmatter 未闭合")
-    fields = {}
-    i = 1
-    while i < end:
-        line = lines[i]
-        if not line.strip() or line.lstrip().startswith("#"):
-            i += 1
-            continue
-        if line[0].isspace():
-            i += 1
-            continue
-        if ":" not in line:
-            raise ValueError(f"SKILL.md frontmatter 无法解析：{line[:80]}")
-        key, value = line.split(":", 1)
-        key = key.strip()
-        value = value.strip()
-        if not key:
-            raise ValueError("SKILL.md frontmatter 字段名为空")
-        if value in ("|", ">"):
-            block = []
-            i += 1
-            while i < end and (not lines[i].strip() or lines[i][0].isspace()):
-                block.append(lines[i].lstrip())
-                i += 1
-            joiner = "\n" if value == "|" else " "
-            fields[key] = joiner.join(x.strip() for x in block).strip()
-            continue
-        fields[key] = _parse_scalar(value)
-        i += 1
-    return fields
-
-
-def _validate_skill(skill_root, skill_file):
-    with open(skill_file, "r", encoding="utf-8") as fh:
-        fields = _parse_frontmatter(fh.read())
-    name = fields.get("name")
-    desc = fields.get("description")
-    if not isinstance(name, str) or not 1 <= len(name) <= 64:
-        raise ValueError("skill name 必须是1-64个字符")
-    if not _SKILL_NAME_RE.fullmatch(name) or "--" in name:
-        raise ValueError(f"skill name 非法：{name!r}")
-    if name != os.path.basename(os.path.normpath(skill_root)):
-        raise ValueError(f"skill name 与目录名不一致：{name}")
-    if not isinstance(desc, str) or not desc.strip() or len(desc) > 1024:
-        raise ValueError("skill description 必须是1-1024个非空字符")
-    return name, desc
-
-
 def _discover_skills(plugin):
     path = os.path.join(plugin.root, "skills")
     if not os.path.lexists(path):
@@ -264,14 +188,12 @@ def _discover_skills(plugin):
                 plugin.issues.append(f"跳过非法skill文件：{entry.name}/SKILL.md")
             continue
         try:
-            name, desc = _validate_skill(entry.path, skill_md)
-        except Exception as exc:
+            skill = load_agent_skill(entry.path)
+        except SkillLoadError as exc:
             plugin.issues.append(f"跳过无效skill {entry.name}：{exc}")
             continue
-        plugin.skills[name] = Skill(
-            name=name, path=os.path.realpath(skill_md),
-            root=os.path.realpath(entry.path), description=desc,
-        )
+        skill.plugin = plugin.name
+        plugin.skills[skill.name] = skill
 
 
 def _is_loopback_host(host):
