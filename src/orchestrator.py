@@ -83,15 +83,17 @@ PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
 
 DEB_OUT = "/var/lib/nopass-agent/debs"
-DEB_PKGS = (
-    "python3-nopass-agent",
+CORE_PKG = "python3-nopass-agent"
+CONNECTOR_PKGS = (
     "python3-nopass-agent-connector-wecom",
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
 )
+DEB_PKGS = (CORE_PKG,) + CONNECTOR_PKGS
 # /update 双通道，由公共 env 的 UPDATE_CHANNEL 指定（默认 release）：
-# - release：从 GitHub Release 拉已构建包，四个 <包名>_<版本>_all.deb 与 SHA256SUMS 同在
-#   同一份 Release 上，缺一个就不装，校验摘要后安装；
+# - release：从 GitHub Release 拉已构建包，主体 + 已安装连接器的 <包名>_<版本>_all.deb
+#   与 SHA256SUMS 同在一份 Release 上，缺一个就不装，校验摘要后安装；
+#   未安装的连接器和插件不随更新安装；
 # - develop：拉 main 分支最新源码，在服务器上调用 packaging/build_debs.py 编译成 deb 后安装。
 UPDATE_REPO = "jshdcn/nopass-agent"
 UPDATE_GIT_URL = f"https://github.com/{UPDATE_REPO}.git"
@@ -1099,24 +1101,37 @@ def _host_arch():
     return (r.stdout or "").strip()
 
 
-def _installed_plugin_versions():
-    """返回本机已安装的插件包 {包名: 版本}。只认 nopass-agent-plugin-*。"""
+def _installed_pkg_versions():
+    """返回本机已安装的主体/连接器/插件包 {包名: 版本}。"""
     r = _run_cmd(
         "dpkg-query -W -f='${Package}\\t${Version}\\t${Status}\\n' "
-        "'nopass-agent-plugin-*'",
+        "'python3-nopass-agent*' 'nopass-agent-plugin-*'",
         timeout=60,
     )
     installed = {}
+    prefixes = (CORE_PKG, PLUGIN_PKG_PREFIX)
     for line in (r.stdout or "").splitlines():
         parts = line.split()
         if len(parts) < 3:
             continue
         pkg, ver = parts[0], parts[1]
         status = " ".join(parts[2:])
-        if (pkg.startswith(PLUGIN_PKG_PREFIX)
+        if (pkg.startswith(prefixes)
                 and "install ok installed" in status):
             installed[pkg] = ver
     return installed
+
+
+def _plugin_versions(installed):
+    return {
+        pkg: ver for pkg, ver in installed.items()
+        if pkg.startswith(PLUGIN_PKG_PREFIX)
+    }
+
+
+def _target_core_pkgs(installed):
+    """主体总是升级；连接器只升级本机已经安装的。"""
+    return [CORE_PKG] + [pkg for pkg in CONNECTOR_PKGS if pkg in installed]
 
 
 def _pick_plugin_assets(release, installed, host_arch=""):
@@ -1212,11 +1227,13 @@ def _update_from_release(out, token=""):
     out.append(f"发布: {tag}" + (f"（{published}）" if published else ""))
 
     assets = _pick_assets(release)
-    missing = [n for n in DEB_PKGS + (RELEASE_SUMS,) if n not in assets]
+    installed = _installed_pkg_versions()
+    core_pkgs = _target_core_pkgs(installed)
+    missing = [n for n in core_pkgs + [RELEASE_SUMS] if n not in assets]
     if missing:
         return f"{tag} 缺少资产：" + "、".join(missing) + "\n已中止，本机未做任何改动。"
 
-    installed_plugins = _installed_plugin_versions()
+    installed_plugins = _plugin_versions(installed)
     host_arch = _host_arch() if installed_plugins else ""
     plugin_assets = _pick_plugin_assets(release, installed_plugins, host_arch)
 
@@ -1229,7 +1246,7 @@ def _update_from_release(out, token=""):
     except (urllib.error.URLError, OSError) as exc:
         return f"下载 SHA256SUMS 失败：{exc}"
     # 没有摘要的包一律不装：不校验就等于把 Release 上的字节直接提权装进系统。
-    selected = [assets[p][0] for p in DEB_PKGS]
+    selected = [assets[p][0] for p in core_pkgs]
     selected += [item[0] for item in plugin_assets.values()]
     lacks = [name for name in selected if name not in sums]
     if lacks:
@@ -1242,7 +1259,7 @@ def _update_from_release(out, token=""):
     dest = os.path.join(DEB_OUT, re.sub(r"[^A-Za-z0-9._-]", "_", tag))
     os.makedirs(dest, exist_ok=True)
     paths = []
-    download_items = [(assets[pkg][0], assets[pkg][1]) for pkg in DEB_PKGS]
+    download_items = [(assets[pkg][0], assets[pkg][1]) for pkg in core_pkgs]
     download_items += [(item[0], item[1]) for item in plugin_assets.values()]
     for name, url in download_items:
         try:
@@ -1325,21 +1342,22 @@ def _update_from_develop(out, token=""):
     if r.returncode != 0:
         return "打包失败：\n" + (r.stderr or r.stdout)[-800:]
     picked = _local_debs(dest)
-    missing = [pkg for pkg in DEB_PKGS if pkg not in picked]
+    installed = _installed_pkg_versions()
+    core_pkgs = _target_core_pkgs(installed)
+    missing = [pkg for pkg in core_pkgs if pkg not in picked]
     if missing:
         return (
             "打包不完整，缺少：" + "、".join(missing)
             + "\n" + (r.stdout or "")[-400:]
         )
     out.append(f"已编译 {UPDATE_BRANCH} 并生成 {len(picked)} 个包 -> {dest}")
-    installed_plugins = _installed_plugin_versions()
-    plugin_paths = _local_plugin_debs(dest, installed_plugins)
+    plugin_paths = _local_plugin_debs(dest, _plugin_versions(installed))
     if plugin_paths:
         out.append(
             "将升级已安装插件："
             + "、".join(os.path.basename(path) for path in plugin_paths)
         )
-    err = _install_debs([picked[pkg] for pkg in DEB_PKGS] + plugin_paths, out,
+    err = _install_debs([picked[pkg] for pkg in core_pkgs] + plugin_paths, out,
                         allow_downgrades=False)
     if err:
         return err

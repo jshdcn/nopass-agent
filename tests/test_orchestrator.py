@@ -786,7 +786,8 @@ def _release(names):
     }
 
 
-def _patch(release, bad=None, installed_plugins=None, host_arch="amd64"):
+def _patch(release, bad=None, installed_plugins=None, host_arch="amd64",
+           installed_pkgs=None):
     calls = {"run": [], "urls": []}
 
     def fake_http(url, token="", accept="application/octet-stream", timeout=120):
@@ -800,9 +801,12 @@ def _patch(release, bad=None, installed_plugins=None, host_arch="amd64"):
         calls["run"].append(cmd)
         if cmd.startswith("dpkg-query"):
             if "nopass-agent-plugin-*" in cmd:
+                pkgs = (dict(installed_pkgs) if installed_pkgs is not None
+                        else {p: _VER for p in O.DEB_PKGS})
+                pkgs.update(installed_plugins or {})
                 text = "".join(
                     f"{pkg}\t{ver}\tinstall ok installed\n"
-                    for pkg, ver in (installed_plugins or {}).items()
+                    for pkg, ver in pkgs.items()
                 )
                 return _FakeRun(0, text)
             return _FakeRun(0, _VER + "\n")
@@ -892,6 +896,40 @@ check("UPDATE_CHANNEL 非法时明确报错且不访问网络、不执行任何�
       "UPDATE_CHANNEL" in r and not calls["run"] and not calls["urls"], r)
 
 print()
+print()
+print("== /update 只升级已安装连接器")
+_CORE = "python3-nopass-agent"
+_WECOM = "python3-nopass-agent-connector-wecom"
+_DINGTALK = "python3-nopass-agent-connector-dingtalk"
+_FEISHU = "python3-nopass-agent-connector-feishu"
+_INST_SUBSET = {_CORE: _VER, _FEISHU: _VER}
+
+calls = _patch(_release(_names()), installed_pkgs=_INST_SUBSET)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("只安装主体和已安装连接器，未安装连接器不装",
+      len(apt) == 1
+      and f"{_CORE}_{_VER}_all.deb" in apt[0]
+      and f"{_FEISHU}_{_VER}_all.deb" in apt[0]
+      and _WECOM not in apt[0] and _DINGTALK not in apt[0]
+      and "已下载并校验 2 个包" in r, r)
+
+sub_names = [f"{_CORE}_{_VER}_all.deb", f"{_FEISHU}_{_VER}_all.deb",
+             O.RELEASE_SUMS]
+calls = _patch(_release(sub_names), installed_pkgs=_INST_SUBSET)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("Release 不带未安装连接器资产也能正常更新",
+      len(apt) == 1 and f"{_FEISHU}_{_VER}_all.deb" in apt[0]
+      and "缺少资产" not in r, r)
+
+missing_installed = [f"{_CORE}_{_VER}_all.deb", f"{_WECOM}_{_VER}_all.deb",
+                     O.RELEASE_SUMS]
+calls = _patch(_release(missing_installed), installed_pkgs=_INST_SUBSET)
+r = O.cmd_update()
+check("已安装连接器缺资产时中止，不落盘不动系统",
+      "缺少资产" in r and _FEISHU in r and not _apt_calls(calls), r)
+
 print()
 print("== /update 一并升级已安装插件，不安装未安装插件")
 _PLUG = "nopass-agent-plugin-anti-cheating-assistant"
@@ -987,6 +1025,11 @@ def _fake_develop_run(cmd, timeout=None):
                 fh.write("fake")
         return _FakeRun(0, "四包全部完成\n", "")
     if cmd.startswith("dpkg-query"):
+        if "nopass-agent-plugin-*" in cmd:
+            return _FakeRun(0, "".join(
+                f"{p}\t0.1.0-2~dev.20261227100000.abc1234\t"
+                "install ok installed\n" for p in O.DEB_PKGS
+            ))
         return _FakeRun(0, "0.1.0-2~dev.20261227100000.abc1234\n", "")
     return _FakeRun(0, "", "")
 
@@ -1049,7 +1092,12 @@ def _fake_develop_plugin_run(cmd, timeout=None):
         return _FakeRun(0, "四包 + 2 个插件包全部完成\n", "")
     if cmd.startswith("dpkg-query"):
         if "nopass-agent-plugin-*" in cmd:
-            return _FakeRun(0, f"{_PLUG}\t1.0.0\tinstall ok installed\n")
+            return _FakeRun(
+                0,
+                f"{_CORE}\t{_VER}\tinstall ok installed\n"
+                f"{_FEISHU}\t{_VER}\tinstall ok installed\n"
+                f"{_PLUG}\t1.0.0\tinstall ok installed\n",
+            )
         return _FakeRun(0, "0.1.0-2~dev.20261227100000.abc1234\n", "")
     return _FakeRun(0, "", "")
 
@@ -1058,8 +1106,11 @@ O._run_cmd = _fake_develop_plugin_run
 _dcalls["run"].clear()
 r = O.cmd_update({"UPDATE_CHANNEL": "develop"})
 dev_plugin_apt = [c for c in _dcalls["run"] if "apt-get install" in c]
-check("develop 通道只升级已安装插件，未安装插件不装",
+check("develop 通道只升级已安装连接器与插件，未安装的不装",
       len(dev_plugin_apt) == 1
+      and f"{_CORE}_{_VER}_all.deb" in dev_plugin_apt[0]
+      and f"{_FEISHU}_{_VER}_all.deb" in dev_plugin_apt[0]
+      and _WECOM not in dev_plugin_apt[0] and _DINGTALK not in dev_plugin_apt[0]
       and f"{_PLUG}_1.2.0_all.deb" in dev_plugin_apt[0]
       and _OTHER not in dev_plugin_apt[0]
       and "将升级已安装插件" in r, r)
