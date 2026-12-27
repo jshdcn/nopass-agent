@@ -28,12 +28,13 @@ import os
 from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
 
-from config import load_config
+from config import load_config, profile_allows_shell, resolve_profile_config
 from dedup import make_seen
 from orchestrator import respond, texts
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
+CHANNEL_KEY = "wecom"
 
 # 接入层自己防重投：body.msgid 是本次回调的唯一排重标志，只在本渠道去重用，
 # 不上交编排层；headers.req_id 只用于回复时透传关联请求，不参与判重。
@@ -129,8 +130,14 @@ def main():
         if not _seen.first_seen(msgid):
             return
         # 只做单聊：会话 ID 就是对方 userid，与 deliver 的推送口径一致
-        sender = (body.get("from", {}) or {}).get("userid", "")
-        chat_id = sender or "default"
+        sender = ((body.get("from", {}) or {}).get("userid", "") or "").strip()
+        # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议直接结束
+        if not sender:
+            return
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
+        if not profile:
+            return
+        chat_id = sender
 
         # 引用消息：quote 内嵌被引用正文（文本优先）；无正文时不猜内容，不传 ID
         quote = body.get("quote", {}) or {}
@@ -163,8 +170,9 @@ def main():
 
         # respond() 内部同步调模型，丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, content, {
-            **ctx, "channel": CHANNEL, "chat_id": chat_id,
-            "sender": sender, "allow_shell": True,
+            "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+            "mock": False, "channel": CHANNEL, "chat_id": chat_id,
+            "sender": sender, "allow_shell": profile_allows_shell(pcfg),
             "reply_text": reply_text,
             "notify": notify,
             # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm

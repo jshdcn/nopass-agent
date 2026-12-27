@@ -25,12 +25,13 @@ import dingtalk_stream
 from dingtalk_stream import AckMessage
 
 import dingtalk_card
-from config import load_config
+from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
 from orchestrator import on_choice, respond
 
 CHANNEL = "钉钉"
+CHANNEL_KEY = "dingtalk"
 
 # 接入层自己防重投：长连接断线重连 / 上游超时重试会把同一条消息再推一遍。
 # 报文标识（msgId）只在本渠道内去重用，不上交给编排层。
@@ -49,11 +50,9 @@ def send_text(chat_id, text):
 
 
 class BotHandler(dingtalk_stream.ChatbotHandler):
-    def __init__(self, cfg, agent_name):
+    def __init__(self, bot_id):
         super().__init__()
-        self.cfg = cfg
-        self.agent_name = agent_name
-        self.ctx = {"cfg": cfg, "mock": False}
+        self.bot_id = bot_id
 
     def run_actions(self, incoming, actions):
         """执行编排层动作：text 直发；confirm 渲染成确认卡片。"""
@@ -81,9 +80,22 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         if not _seen.first_seen(msg_id):
             return AckMessage.STATUS_OK, "OK"
 
-        # 单聊按 staffId 投递（deliver 的 oToMessages 按 userid 发）；回调报文只
-        # 带 userId，不携带会话 id，所以 ctx 的会话标识与发送人都用这个稳定 id。
-        user_id = incoming.sender_staff_id or incoming.sender_id or "default"
+        # senderStaffId 只在一个企业内唯一：同一个机器人可被多个企业安装，
+        # 所以映射 uid 用 <senderCorpId>:<senderStaffId> 组合，不能只用 staffId；
+        # sender_id 是钉钉加密的机器人侧标识（$:LWCP_v1:$...），不是同一值域，
+        # 也不拿来兜底。拿不到企业或员工身份（含平台测试/探活流量）不进任何 profile。
+        corp_id = (getattr(incoming, "sender_corp_id", "") or "").strip()
+        staff_id = (getattr(incoming, "sender_staff_id", "") or "").strip()
+        if not (corp_id and staff_id):
+            return AckMessage.STATUS_OK, "OK"
+        sender = f"{corp_id}:{staff_id}"
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, self.bot_id, sender)
+        if not profile:
+            return AckMessage.STATUS_OK, "OK"
+
+        # chat_id 用纯 staffId：deliver 的 oToMessages 按 userid 投递；卡片回传
+        # 报文只带 userId（不带会话 id），待确认件按这个 id 才能在回调里对上。
+        chat_id = staff_id
 
         # 被引用消息：SDK 未映射引用字段，回原始报文兜底取。报文若内嵌了引用正文
         # 就一并交给编排层；没有正文时不猜内容，也不把消息 ID 传进编排层。
@@ -98,11 +110,12 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
 
         # respond() 内部同步调模型（requests），丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, text, {
-            **self.ctx, "channel": CHANNEL, "chat_id": user_id,
-            "sender": user_id, "allow_shell": True,
+            "cfg": pcfg, "profile": profile, "bot_id": self.bot_id,
+            "mock": False, "channel": CHANNEL, "chat_id": chat_id,
+            "sender": sender, "allow_shell": profile_allows_shell(pcfg),
             "reply_text": reply_text,
             # 进度回报只能走 deliver：后台线程拿不到 session_webhook
-            "notify": lambda line: send_text(user_id, line),
+            "notify": lambda line: send_text(chat_id, line),
             "confirm_supported": True,
         })
 
@@ -113,25 +126,35 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
 class CardCallbackHandler(dingtalk_stream.CallbackHandler):
     """确认卡片按钮回传：解析 pid/accept，二次授权后执行，结果回发单聊。"""
 
-    def __init__(self, cfg):
+    def __init__(self, bot_id):
         super().__init__()
-        self.cfg = cfg
+        self.bot_id = bot_id
 
     def _handle(self, msg):
         pid, accept = dingtalk_card.parse_card_action(msg)
         if not pid:
             return
-        user_id = msg.user_id or ""
+
+        corp_id = (getattr(msg, "corp_id", "") or "").strip()
+        staff_id = (getattr(msg, "user_id", "") or "").strip()
+        if not (corp_id and staff_id):
+            return
+        sender = f"{corp_id}:{staff_id}"
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, self.bot_id, sender)
+        if not profile:
+            return
+
         ctx = {
-            "cfg": self.cfg, "mock": False, "channel": CHANNEL,
-            "chat_id": user_id, "sender": user_id, "allow_shell": True,
-            "notify": lambda line: send_text(user_id, line),
+            "cfg": pcfg, "profile": profile, "bot_id": self.bot_id,
+            "mock": False, "channel": CHANNEL, "chat_id": staff_id,
+            "sender": sender, "allow_shell": profile_allows_shell(pcfg),
+            "notify": lambda line: send_text(staff_id, line),
             "confirm_supported": True,
         }
         actions = on_choice(ctx, pid, accept)
         for action in actions:
             if action.get("type") == "text" and action.get("text"):
-                send_text(user_id, action["text"])
+                send_text(staff_id, action["text"])
 
     async def process(self, callback):
         try:
@@ -152,15 +175,15 @@ def main():
         return 1
 
     cfg = load_config()
-    agent_name = os.getenv("AI_NAME", "").strip()
 
     credential = dingtalk_stream.Credential(client_id, client_secret)
     client = dingtalk_stream.DingTalkStreamClient(credential)
     client.register_callback_handler(
-        dingtalk_stream.ChatbotMessage.TOPIC, BotHandler(cfg, agent_name)
+        dingtalk_stream.ChatbotMessage.TOPIC, BotHandler(client_id)
     )
     client.register_callback_handler(
-        dingtalk_stream.CallbackHandler.TOPIC_CARD_CALLBACK, CardCallbackHandler(cfg)
+        dingtalk_stream.CallbackHandler.TOPIC_CARD_CALLBACK,
+        CardCallbackHandler(client_id),
     )
 
     print("钉钉 Stream 客户端启动中…", flush=True)

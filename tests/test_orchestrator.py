@@ -599,7 +599,7 @@ def round_probe(messages, cfg, mock, allow_tools=True):
 
 O.chat = round_probe
 r = O.respond("一直查", ctx())
-check("最后一轮不带 tools", seen_tools == [True, True, False], seen_tools)
+check("最后一轮不带 tools", seen_tools == [True, True, True, True, True, False], seen_tools)
 check("收尾文案入 history", any(
     m.get("role") == "assistant" and "轮次已达上限" in (m.get("content") or "")
     for m in O.store().history("飞书:oc_1")), O.store().history("飞书:oc_1"))

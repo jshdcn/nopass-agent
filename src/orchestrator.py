@@ -55,8 +55,9 @@ from nopass_agent import (
 COMMAND_PREFIX = "/sys"
 # 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令（人发 IM 入口）。
 OP_COMMANDS = ("/sethome", "/update", "/status")
-# 工具调用回环上限，防模型反复调 probe 刷 transient unit
-MAX_TOOL_ROUNDS = 3
+# 工具调用回环上限：6 轮总调用 = 前 5 轮允许工具 + 最后 1 轮关闭工具产摘要，
+# 既防模型反复调 probe 刷 transient unit，也给连续排查留出余量。
+MAX_TOOL_ROUNDS = 6
 HEARTBEAT_SEC = 20      # 长命令无输出时的保底回报间隔
 STREAM_PUSH_CHARS = 4096  # 流式回显攒够这么多字符就触发一次推送
 # 单条推送的字节上限。4096 字符按中文 UTF-8 算约 12KB，会超过钉钉（2048 字节）
@@ -197,7 +198,9 @@ def extension():
 
 
 def _session_key(ctx):
-    return f"{ctx.get('channel') or 'local'}:{ctx.get('chat_id') or 'local'}"
+    base = f"{ctx.get('channel') or 'local'}:{ctx.get('chat_id') or 'local'}"
+    profile = (ctx.get("profile") or "").strip()
+    return f"{profile}:{base}" if profile else base
 
 
 REF_MAX_CHARS = 2000    # 引用正文回灌模型的截断长度
@@ -219,8 +222,9 @@ def _compose_user_message(content, ctx):
 
 
 def _system_prompt(key, ctx):
+    cfg = ctx.get("cfg") or {}
     prompt = build_system_prompt(
-        agent_name=(os.getenv("AI_NAME") or "").strip() or None,
+        agent_name=(cfg.get("AI_NAME") or "").strip() or None,
         channel=ctx.get("channel"),
         sender=ctx.get("sender"),
     )
@@ -314,8 +318,9 @@ def _normalize_propose(cmd):
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
+    最多 6 轮总调用：前 5 轮允许工具，最后 1 轮关闭工具保证产摘要。
     persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
-    propose 回 tool 错误、不渲染卡片。最后一轮关闭 tools，保证模型必产摘要。
+    propose 回 tool 错误、不渲染卡片。
     """
     key = _session_key(ctx)
     for rnd in range(MAX_TOOL_ROUNDS):
@@ -459,6 +464,7 @@ def _pend(cmd, ctx):
         _PENDING[pid] = (
             cmd, time.time(), ctx.get("channel", ""),
             ctx.get("chat_id", ""), ctx.get("sender", ""),
+            ctx.get("profile", ""),
         )
     return pid
 
@@ -496,7 +502,8 @@ def on_choice(ctx, choice_id, accept=True):
         item = _PENDING.pop(choice_id, None)
     if item is None or not accept:
         return []
-    cmd, ts, channel, chat_id, sender = item
+    cmd, ts, channel, chat_id, sender = item[:5]
+    profile = item[5] if len(item) > 5 else ""
     if time.time() - ts > PENDING_TTL:
         return []
     if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
@@ -504,6 +511,9 @@ def on_choice(ctx, choice_id, accept=True):
         return []
     if (sender or "") != (ctx.get("sender") or ""):
         print("[编排层] 丢弃他人代点的确认请求", flush=True)
+        return []
+    if (profile or "") != (ctx.get("profile") or ""):
+        print("[编排层] 丢弃跨profile的确认请求", flush=True)
         return []
     # 走 match_command 而不是直接跑 shell：确认件不能绕过授权与渠道开关，
     # /sys 与 /sethome、/update、/status 共用一套入口
@@ -529,7 +539,9 @@ _undelivered_lock = threading.RLock()
 
 
 def _undelivered_key(ctx):
-    return f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
+    base = f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
+    profile = (ctx.get("profile") or "").strip()
+    return f"{profile}|{base}" if profile else base
 
 
 # 每条 /sys 各有一个发送线程，两条长命令重叠时会同时打同一会话。
@@ -815,30 +827,17 @@ def _exec_shell(cmd, ctx):
 
 
 def _sys_allowed(ctx):
-    """命令通道授权：本机交互模式天然可信；其余按白名单校验。
+    """命令通道授权：本机交互模式天然可信；其余只看当前 profile 的 allow_shell。
 
-    每次执行前重读 /etc/nopass-agent/env（override 刷新进程环境），
-    改配置文件立即生效，无需重启服务。
+    profile 本身由映射表 `(bot_id, uid) -> profile` 授权，不再叠一层 sender 白名单。
     """
-    if ctx.get("local_trust"):
-        return True
-    try:
-        from dotenv import load_dotenv
-        load_dotenv("/etc/nopass-agent/env", override=True)
-    except Exception:
-        pass
-    for name in ("AGENT_SYS_ALLOWED_USERS", "AGENT_CRON_ALLOWED_USERS"):
-        allowed = [u.strip() for u in os.getenv(name, "").split(",") if u.strip()]
-        if allowed:
-            return (ctx.get("sender") or "") in allowed
-    return False
+    return bool(ctx.get("local_trust") or ctx.get("allow_shell"))
 
 
 def _deny_message():
     return (
-        "命令通道需要授权。请管理员在 /etc/nopass-agent/env 配置：\n"
-        "AGENT_SYS_ALLOWED_USERS=<你的用户ID，多个用逗号分隔>\n"
-        "每次执行实时读取，改完即生效。"
+        "命令通道未在当前 profile 开放。请管理员在 "
+        "/etc/nopass-agent/profiles/<profile>.env 配置 AGENT_ALLOW_SHELL=true。"
     )
 
 
@@ -1111,8 +1110,8 @@ def cmd_update():
 def match_command(content, ctx):
     """人发 IM 的命令总入口：/sys shell + /sethome + /update + /status。
 
-    全部不进 LLM；除 /status 的只读性外，均需渠道开放（allow_shell）且
-    发送者在白名单。返回结果文本；非命令消息返回 None（走聊天）。
+    全部不进 LLM；除 /status 的只读性外，均需当前 profile 开放 allow_shell。
+    返回结果文本；非命令消息返回 None（走聊天）。
     模型侧 observe/运维提议走原生 Function calling，不在这里解析。
     """
     content = (content or "").strip()

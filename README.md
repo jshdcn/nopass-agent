@@ -38,6 +38,23 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
 ```
 
+## 多 profile（弱隔离）
+
+一个进程内按 `(bot_id, uid)` 分流到虚拟 profile，不新建 OS 用户；所有 profile 共用
+服务身份执行，隔离靠配置表而不是系统权限。
+
+- `/etc/nopass-agent/profiles.map`：每行 `channel bot_id uid profile`，`#` 注释。
+  `channel` 取 `feishu` / `dingtalk` / `wecom`（也认 飞书 / 钉钉 / 企业微信）；
+  `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`；
+  `uid` 是渠道用户标识：飞书 `open_id`、企微 `userid`；
+  钉钉 `senderStaffId` 只在企业内唯一，写成 `<senderCorpId>:<senderStaffId>`（不用加密的 `sender_id` 兜底）。
+- `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`，
+  覆盖全局 `/etc/nopass-agent/env`；`AGENT_ALLOW_SHELL=true` 才开放 `/sys` 等执行类命令
+  （默认关闭）。
+- 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键，模型与人设配置取
+  profile 覆盖后的值。未映射或拿不到用户身份的平台测试/探活流量不进任何 profile，
+  由 adapter 按渠道协议直接确认或忽略。
+
 ## 构建
 
 在目标服务器上（或在 clone 目录里指定 `NOPASS_SRC`）：
@@ -135,8 +152,8 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   渠道本身故障不做兜底——不探测、不重试补报、不跨渠道改投，
   也不靠坏掉的通道解释自己为什么没送到。
   无输出的长命令仍每 20 秒报一次「仍在执行，已 N 秒」。**仅个人助理渠道开放**
-  （wxbot 等对外渠道一律关闭），白名单 `AGENT_SYS_ALLOWED_USERS` 按 sender
-  实时校验；本机交互模式免名单。设计：命令的作者、审批者、执行者三者同一，
+  （wxbot 等对外渠道一律关闭），按当前 profile 的 `AGENT_ALLOW_SHELL` 开关
+  实时校验；本机交互模式免校验。设计：命令的作者、审批者、执行者三者同一，
   每个字都是用户自己输入/复制发送的，优于看不到全文的审批流。
   （没有 `notify` 的调用方——脚本或扩展直接调 `respond`——走一次性返回，
   仍截断 4096 字符；那条路径用 `capture_output` 全量入内存，截断是防 OOM
@@ -167,8 +184,8 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   人点接受后走 `match_command` 执行并回显。
   支持一条 shell 命令，或 `/sethome`、`/update`、`/status`（`/update` 耗时较长且会重启
   三个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
-- 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 3 轮、最后一轮关闭
-  `tools` 保证产摘要；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
+- 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 6 轮（前 5 轮
+  允许工具、最后 1 轮关闭 `tools` 保证产摘要）；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
   `role="tool"` 回执；回灌前全局清理悬空 `tool_calls` 与孤儿 `tool`，只保留标准字段。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
   `/etc/cron.d/nopass-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
@@ -203,6 +220,7 @@ python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配�
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_dingtalk_card.py   # 20 项，钉钉确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
+python3 tests/test_profile.py         # 28 项，多 profile 映射、配置覆盖、会话与授权隔离
 ```
 
 ## 依赖的 apt 包
