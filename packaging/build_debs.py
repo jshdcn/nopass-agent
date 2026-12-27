@@ -133,7 +133,7 @@ JOBS = [
         "deps": "python3, python3-dotenv, python3-requests",
         "desc": "nopass-agent core (chat + /sys commands + cron runner)",
         "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
-                  "orchestrator.py", "dedup.py"],
+                  "orchestrator.py", "dedup.py", "agent_plugins.py"],
         "units": {},
         "examples": True,
         "bins": {"/usr/bin/nopass-run": (

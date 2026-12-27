@@ -136,7 +136,7 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 需要的话请自行实装验证。
 
 流程顺序：打包 → apt 装运行时依赖 → `dpkg -i` 实装 → 安装后导入自检（系统 Python
-下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 可导入）→ 跑四套离线回归 →
+下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 可导入）→ 跑全部离线回归 →
 只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与三个 systemd unit 是否随包就位
 → 上传 artifact。
 
@@ -283,6 +283,7 @@ python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配�
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
 python3 tests/test_profile.py         # 23 项，多 profile 映射、配置覆盖、会话与授权隔离
+python3 tests/test_agent_plugins.py   # 30 项，Agent Plugins 1.1 manifest、路径安全与组件隔离
 ```
 
 ## 依赖的 apt 包
