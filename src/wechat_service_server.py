@@ -9,13 +9,13 @@
   所以验签解密、入队后立刻回 200 success，重活由后台队列处理，
   回复统一走客服消息接口（用户 48 小时内有交互才可发）。
 - 关注/取关事件：subscribe 时若该渠道开了自动建 profile
-  （PROFILE_AUTO_CREATE=wechat）就按模板建一个专属 profile；
+  （PROFILE_AUTO_CREATE=wechat-service）就按模板建一个专属 profile；
   unsubscribe 时按微信隐私要求删除该用户信息（映射行、自动建的 profile、
   会话历史、待确认命令）。
 
 凭据（/etc/nopass-agent/env）：
-  WECHAT_APP_ID / WECHAT_APP_SECRET / WECHAT_TOKEN / WECHAT_ENCODING_AES_KEY
-  WECHAT_LISTEN_HOST（默认 127.0.0.1）/ WECHAT_LISTEN_PORT（默认 9002）
+  WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET / WECHAT_SERVICE_TOKEN / WECHAT_SERVICE_ENCODING_AES_KEY
+  WECHAT_SERVICE_LISTEN_HOST（默认 127.0.0.1）/ WECHAT_SERVICE_LISTEN_PORT（默认 9002）
 
 用法：python3 wechat_service_server.py
 """
@@ -42,11 +42,11 @@ from orchestrator import purge_session, respond
 from wxcrypto import WXBizMsgCrypt
 
 CHANNEL = "微信服务号"
-CHANNEL_KEY = "wechat"
+CHANNEL_KEY = "wechat-service"
 CALLBACK_PATH = "/wechat"
 API_BASE = "https://api.weixin.qq.com/cgi-bin"
 
-log = logging.getLogger("nopass.wechat")
+log = logging.getLogger("nopass.wechat-service")
 
 # 接入层自己防重投：报文 MsgId / 事件 CreateTime 只在本渠道去重用。
 _seen = make_seen(lock=threading.Lock())
@@ -69,8 +69,8 @@ def access_token(force=False):
                 f"{API_BASE}/token",
                 params={
                     "grant_type": "client_credential",
-                    "appid": os.getenv("WECHAT_APP_ID", ""),
-                    "secret": os.getenv("WECHAT_APP_SECRET", ""),
+                    "appid": os.getenv("WECHAT_SERVICE_APP_ID", ""),
+                    "secret": os.getenv("WECHAT_SERVICE_APP_SECRET", ""),
                 },
                 timeout=8,
             )
@@ -291,22 +291,22 @@ def main():
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
     )
-    app_id = os.getenv("WECHAT_APP_ID", "").strip()
-    app_secret = os.getenv("WECHAT_APP_SECRET", "").strip()
-    token = os.getenv("WECHAT_TOKEN", "").strip()
-    aes_key = os.getenv("WECHAT_ENCODING_AES_KEY", "").strip()
+    app_id = os.getenv("WECHAT_SERVICE_APP_ID", "").strip()
+    app_secret = os.getenv("WECHAT_SERVICE_APP_SECRET", "").strip()
+    token = os.getenv("WECHAT_SERVICE_TOKEN", "").strip()
+    aes_key = os.getenv("WECHAT_SERVICE_ENCODING_AES_KEY", "").strip()
     if not (app_id and app_secret and token and aes_key):
-        print("缺少 WECHAT_APP_ID / WECHAT_APP_SECRET / WECHAT_TOKEN / "
-              "WECHAT_ENCODING_AES_KEY，无法接收回调。")
+        print("缺少 WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET / "
+              "WECHAT_SERVICE_TOKEN / WECHAT_SERVICE_ENCODING_AES_KEY，无法接收回调。")
         return 1
     BOT_ID = app_id
     CRYPT = WXBizMsgCrypt(token, aes_key, app_id)
 
     for i in range(2):
-        threading.Thread(target=_worker_loop, name=f"wechat-worker-{i}", daemon=True).start()
+        threading.Thread(target=_worker_loop, name=f"wechat-service-worker-{i}", daemon=True).start()
 
-    host = os.getenv("WECHAT_LISTEN_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    port = int(os.getenv("WECHAT_LISTEN_PORT", "9002") or "9002")
+    host = os.getenv("WECHAT_SERVICE_LISTEN_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.getenv("WECHAT_SERVICE_LISTEN_PORT", "9002") or "9002")
     server = ThreadingHTTPServer((host, port), Handler)
     log.info("微信服务号回调启动 %s:%s path=%s", host, port, CALLBACK_PATH)
     try:

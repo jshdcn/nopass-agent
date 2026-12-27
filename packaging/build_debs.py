@@ -186,12 +186,12 @@ JOBS = [
         "symlinks": {f"{DIST}/Crypto": "Cryptodome"},
     },
     {
-        "name": "python3-nopass-agent-connector-wechat",
+        "name": "python3-nopass-agent-connector-wechat-service",
         "deps": ("python3-nopass-agent (= {ver}), python3-requests, "
                  "python3-cryptography, python3-dotenv"),
         "desc": "WeChat service account adapter (callback webhook)",
         "files": ["wechat_service_server.py", "wxcrypto.py"],
-        "units": {"nopass-agent-wechat.service": UNIT_TEMPLATE.format(
+        "units": {"nopass-agent-wechat-service.service": UNIT_TEMPLATE.format(
             desc="WeChat service account webhook", opt=OPT,
             script="wechat_service_server.py")},
     },

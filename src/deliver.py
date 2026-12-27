@@ -41,7 +41,9 @@ DINGTALK_BASE = "https://api.dingtalk.com"
 ALIASES = {
     "feishu": "feishu", "飞书": "feishu", "lark": "feishu",
     "dingtalk": "dingtalk", "钉钉": "dingtalk",
-    "wecom": "wecom", "企业微信": "wecom", "企微": "wecom", "wechat": "wecom",
+    "wecom": "wecom", "企业微信": "wecom", "企微": "wecom",
+    "wechat-service": "wechat-service", "wechat": "wechat-service",
+    "微信服务号": "wechat-service", "服务号": "wechat-service",
 }
 
 # 令牌缓存：{分支: (令牌, 过期时间戳)}
@@ -200,6 +202,8 @@ def deliver(channel, chat_id, text):
             return _send_feishu(chat_id, text)
         if key == "dingtalk":
             return _send_dingtalk(chat_id, text)
+        if key == "wechat-service":
+            return False, "微信服务号暂不支持主动推送（仅回调回复）"
         return _send_wecom(chat_id, text)
     except Exception as exc:
         return False, f"{key} 推送异常：{exc}"

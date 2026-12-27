@@ -86,7 +86,8 @@ CHANNEL_ALIASES = {
     "feishu": "feishu", "飞书": "feishu",
     "dingtalk": "dingtalk", "钉钉": "dingtalk",
     "wecom": "wecom", "企业微信": "wecom",
-    "wechat": "wechat", "微信服务号": "wechat", "服务号": "wechat",
+    "wechat-service": "wechat-service", "wechat": "wechat-service",
+    "微信服务号": "wechat-service", "服务号": "wechat-service",
 }
 
 
@@ -99,8 +100,8 @@ def resolve_profile(channel, bot_id, uid, map_path=None):
     """(channel, bot_id, uid) -> profile 名；未命中返回空串。
 
     映射表每行四列：channel bot_id uid profile；# 开头为注释。
-    channel 取 feishu / dingtalk / wecom / wechat
-    （也认 飞书 / 钉钉 / 企业微信 / 微信服务号）。
+    channel 取 feishu / dingtalk / wecom / wechat-service
+    （也认 飞书 / 钉钉 / 企业微信 / 微信服务号 / wechat）。
     空 channel / bot_id / uid 直接返回空，平台测试或探活流量不会落到任何 profile。
     """
     channel = _channel_key(channel)

@@ -25,7 +25,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 | `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
-| `python3-nopass-agent-connector-wechat` | 微信服务号回调 adapter（`/wechat`）+ systemd unit |
+| `python3-nopass-agent-connector-wechat-service` | 微信服务号回调 adapter（`/wechat`）+ systemd unit |
 
 连接器精确依赖主体版本。依赖的第三方 SDK（dingtalk-stream、lark-oapi、wecom-aibot 等）
 同样以 deb 装进 `/usr/lib/python3/dist-packages`，全部由 dpkg 管理，无 venv、无 pip。
@@ -49,9 +49,9 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 服务身份执行，隔离靠配置表而不是系统权限。
 
 - `/etc/nopass-agent/profiles.map`：每行 `channel bot_id uid profile`，`#` 注释。
-  `channel` 取 `feishu` / `dingtalk` / `wecom` / `wechat`（也认 飞书 / 钉钉 / 企业微信 / 微信服务号）；
+  `channel` 取 `feishu` / `dingtalk` / `wecom` / `wechat-service`（也认 飞书 / 钉钉 / 企业微信 / 微信服务号 / wechat）；
   `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`、
-  微信服务号 `WECHAT_APP_ID`；
+  微信服务号 `WECHAT_SERVICE_APP_ID`；
   `uid` 是渠道用户标识：飞书 `open_id`、企微 `userid`、微信服务号 `openid`；
   钉钉 `senderStaffId` 只在企业内唯一，写成 `<senderCorpId>:<senderStaffId>`（不用加密的 `sender_id` 兜底）。
 - `/etc/nopass-agent/env`：全局共享配置，放渠道凭据、监听/进程配置、超时/重试等非敏感项；
@@ -75,7 +75,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   没有对应权限就不出现。
 - 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
-- **自动建 profile（仅微信服务号）**：全局 env 里设 `PROFILE_AUTO_CREATE=wechat` 后，
+- **自动建 profile（仅微信服务号）**：全局 env 里设 `PROFILE_AUTO_CREATE=wechat-service` 后，
   陌生用户关注（`subscribe`）或发第一条消息时，adapter 把 `PROFILE_TEMPLATE_PATH`
   （默认 `/etc/nopass-agent/profile.template.env`）复制为
   `/etc/nopass-agent/profiles/auto-<哈希>.env` 并追加一行映射；profile 名取
@@ -158,7 +158,7 @@ sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.template.env.exampl
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now nopass-agent nopass-agent-dingtalk nopass-agent-feishu nopass-agent-wechat
+systemctl enable --now nopass-agent nopass-agent-dingtalk nopass-agent-feishu nopass-agent-wechat-service
 ```
 
 - 主渠道：在 IM 会话里发 `/sethome` 登记当前会话，定时任务推送与运维消息发到这里。

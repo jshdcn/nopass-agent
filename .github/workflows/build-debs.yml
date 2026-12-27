@@ -128,7 +128,7 @@ jobs:
           for f in dist/*.deb; do
             all="$all$(dpkg-deb -c "$f")"$'\n'
           done
-          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service nopass-agent-wechat.service; do
+          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service nopass-agent-wechat-service.service; do
             echo "$all" | grep -q "lib/systemd/system/$u" || { echo "缺少 unit: $u"; exit 1; }
             echo "ok: $u"
           done

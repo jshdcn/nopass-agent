@@ -88,7 +88,7 @@ CONNECTOR_PKGS = (
     "python3-nopass-agent-connector-wecom",
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
-    "python3-nopass-agent-connector-wechat",
+    "python3-nopass-agent-connector-wechat-service",
 )
 DEB_PKGS = (CORE_PKG,) + CONNECTOR_PKGS
 # /update 双通道，由公共 env 的 UPDATE_CHANNEL 指定（默认 release）：
@@ -1001,7 +1001,7 @@ def cmd_status(ctx=None):
     lines = ["【运行状态】"]
     for cn, name in (("企微", "nopass-agent"), ("钉钉", "nopass-agent-dingtalk"),
                      ("飞书", "nopass-agent-feishu"),
-                     ("微信服务号", "nopass-agent-wechat")):
+                     ("微信服务号", "nopass-agent-wechat-service")):
         r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
         lines.append(f"- {cn}服务: {r.stdout.strip()}")
     r = subprocess.run(
@@ -1240,7 +1240,7 @@ def _install_debs(paths, out, allow_downgrades=False):
     # 让本条回复先送达，5 秒后服务再重启。
     _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
              "nopass-agent nopass-agent-dingtalk nopass-agent-feishu "
-             "nopass-agent-wechat) >/dev/null 2>&1 &")
+             "nopass-agent-wechat-service) >/dev/null 2>&1 &")
     out.append("服务将在 5 秒后重启（本条消息先送达）")
     return None
 

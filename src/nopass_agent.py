@@ -66,6 +66,7 @@ CHANNEL_KEYS = {
     "飞书": "feishu",
     "企业微信": "wecom",
     "钉钉": "dingtalk",
+    "微信服务号": "wechat-service",
 }
 
 
