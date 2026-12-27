@@ -26,6 +26,8 @@ DEFAULTS = {
     "AGENT_MODE": "anticheat",
     # 是否开放 /sys 等执行类命令；按 profile 配置，默认关闭
     "AGENT_ALLOW_SHELL": "false",
+    # 该 profile 可用的模型工具列表（逗号/空格分隔，如 probe,propose）；默认空=不开放工具
+    "AGENT_TOOLS": "",
     "WORKFLOW_ENABLED": "true",
     "RISK_BATCH_WORKERS": "4",
     "LOCAL_RAG_TOP_K": "3",
@@ -63,6 +65,7 @@ PROFILES_DIR = "/etc/nopass-agent/profiles"
 PROFILE_SCOPED_PREFIXES = ("AI_",)
 PROFILE_SCOPED_KEYS = frozenset({
     "AGENT_ALLOW_SHELL",
+    "AGENT_TOOLS",
     "AGENT_MODE",
     "AGENT_ENABLED",
     "WORKFLOW_ENABLED",

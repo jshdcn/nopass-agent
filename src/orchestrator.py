@@ -43,8 +43,10 @@ import uuid
 
 from nopass_agent import (
     HOME_FILE,
+    TOOLS,
     build_system_prompt,
     chat,
+    configured_tools,
     _load_home,
     _run_cmd,
     _sandbox_shell,
@@ -315,22 +317,27 @@ def _normalize_propose(cmd):
     return (COMMAND_PREFIX + " " + c).strip()
 
 
-def _tools_allowed(ctx):
-    """Function calling 工具按 profile 授权：本机与 allow_shell 开放者可用。"""
-    return bool(ctx.get("local_trust") or ctx.get("allow_shell"))
+KNOWN_TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
+
+
+def _allowed_tools(ctx):
+    """当前 profile 通过 AGENT_TOOLS 配置开放的工具名集合；与 allow_shell 无关。"""
+    return {t["function"]["name"] for t in configured_tools(ctx.get("cfg") or {})}
 
 
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
     最多 6 轮总调用：前 5 轮允许工具，最后 1 轮关闭工具保证产摘要。
-    工具只对 local_trust 或 allow_shell 开放的 profile 下发；普通聊天 profile
-    不拿工具列表，也不执行任何模型返回的 tool_calls。
+    工具列表只取当前 profile 的 AGENT_TOOLS 配置，默认空=不开放；与 allow_shell
+    （/sys 命令通道权限）互相独立。未配工具的 profile 不拿工具列表，也不执行任何
+    模型返回的 tool_calls。
     persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
     propose 回 tool 错误、不渲染卡片。
     """
     key = _session_key(ctx)
-    tools_ok = _tools_allowed(ctx)
+    allowed_tools = _allowed_tools(ctx)
+    tools_ok = bool(allowed_tools)
     for rnd in range(MAX_TOOL_ROUNDS):
         allow_tools = tools_ok and rnd < MAX_TOOL_ROUNDS - 1
         raw = _as_message(chat_message(
@@ -361,6 +368,15 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
             if idx > 0:
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": "本轮不支持并行调用"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+                continue
+            if name not in KNOWN_TOOL_NAMES or name not in allowed_tools:
+                receipt = (f"未知工具：{name}" if name not in KNOWN_TOOL_NAMES
+                           else f"工具 {name} 未在当前 profile 开放")
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": receipt}
                 messages.append(tool_msg)
                 if persist:
                     _append_message(key, tool_msg)
@@ -450,8 +466,7 @@ def push(prompt, cfg, agent_name=""):
     home = _load_home() or {}
     channel = home.get("name") or "定时任务"
     chat_id = home.get("chat_id") or ""
-    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id,
-           "local_trust": True}
+    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id}
     messages = [
         {"role": "system", "content": build_system_prompt(agent_name=agent_name, channel=channel)},
         {"role": "user", "content": prompt},

@@ -62,7 +62,8 @@ def reset():
 
 def ctx(**kw):
     base = {
-        "cfg": {}, "mock": True, "channel": "飞书", "chat_id": "oc_1",
+        "cfg": {"AGENT_TOOLS": "probe,propose"}, "mock": True,
+        "channel": "飞书", "chat_id": "oc_1",
         "sender": "u1", "allow_shell": True, "local_trust": True,
     }
     base.update(kw)
@@ -360,7 +361,7 @@ check("外部存储保留 assistant tool_calls", any(
     m.get("role") == "assistant" and m.get("tool_calls") for m in hist), hist)
 os.environ.pop("NOPASS_STORE")
 
-# 工具按 profile 授权：allow_shell 开放后 probe 不设命令白名单；关闭时不执行
+# 工具列表由 profile 的 AGENT_TOOLS 决定，与 allow_shell 独立；探测命令本身不设白名单
 reset()
 O._sandbox_shell = fake_sandbox
 sandbox_calls.clear()
@@ -373,17 +374,19 @@ def once_probe(messages, cfg, mock, allow_tools=True):
 
 
 O.chat = once_probe
-r = O.respond("试试", ctx(local_trust=False, sender="stranger", allow_shell=True))
+r = O.respond("试试", ctx(local_trust=False, sender="stranger", allow_shell=False))
+check("AGENT_TOOLS 配了 probe 即可用，不受 allow_shell 限制",
+      sandbox_calls == [["curl", "-s", "http://169.254.169.254/"]], sandbox_calls)
 check("probe 不设命令白名单", sandbox_calls == [["curl", "-s", "http://169.254.169.254/"]], sandbox_calls)
-check("allow_shell 开放时 probe 正常返回", len(r) == 1 and r[0]["text"] == "好的", (sandbox_calls, r))
+check("probe 正常返回", len(r) == 1 and r[0]["text"] == "好的", (sandbox_calls, r))
 
 reset()
 sandbox_calls.clear()
 loop["n"] = 0
 O.chat = once_probe
-r = O.respond("试试", ctx(local_trust=False, sender="stranger", allow_shell=False))
-check("未开放 allow_shell 不执行 probe", sandbox_calls == [], sandbox_calls)
-check("未开放 allow_shell 返回提示",
+r = O.respond("试试", ctx(cfg={}, local_trust=False, sender="stranger", allow_shell=True))
+check("未配置 AGENT_TOOLS 不执行 probe", sandbox_calls == [], sandbox_calls)
+check("未配置工具返回提示",
       len(r) == 1 and "未开放工具" in r[0]["text"], r)
 
 # 人发 IM 的 /probe 文本不再被解析为命令
@@ -640,7 +643,7 @@ O.chat = push_loop
 real_home = O._load_home
 O._load_home = lambda: {"name": "飞书", "chat_id": "oc_1"}
 try:
-    r = O.push("查一下内存", {})
+    r = O.push("查一下内存", {"AGENT_TOOLS": "probe,propose"})
 finally:
     O._load_home = real_home
 check("push 走工具回环不静默丢", len(r) == 1 and r[0]["text"] == "内存充足", r)

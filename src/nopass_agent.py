@@ -77,6 +77,17 @@ TOOLS = [
     },
 ]
 
+def configured_tools(cfg):
+    """按当前 profile 的 AGENT_TOOLS 过滤工具表；未配置则没有工具。"""
+    raw = str((cfg or {}).get("AGENT_TOOLS") or "")
+    names = {
+        part.strip().lower()
+        for part in raw.replace(",", " ").split()
+        if part.strip()
+    }
+    return [t for t in TOOLS if t["function"]["name"].lower() in names]
+
+
 SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
 SYS_CWD = "/opt/nopass-agent"
@@ -507,7 +518,9 @@ def chat(history, cfg, mock, allow_tools=True):
         return {"role": "assistant",
                 "content": "未配置 AI_BASE_URL / AI_API_KEY / AI_MODEL，请用 --mock 运行，或在 .env 配好。"}
 
-    tools = TOOLS if allow_tools else None
+    tools = configured_tools(cfg) if allow_tools else None
+    if not tools:
+        tools = None
     quota_msg = ""
     last_err = ""
     for idx, (base, model, key) in enumerate(chain):
