@@ -25,6 +25,7 @@ sys.path.insert(0, SRC)
 if "config" not in sys.modules:
     _stub = types.ModuleType("config")
     _stub.load_config = lambda: {}
+    _stub.load_profile_config = lambda *_a, **_k: {}
     sys.modules["config"] = _stub
 
 import orchestrator as O
@@ -359,7 +360,7 @@ check("外部存储保留 assistant tool_calls", any(
     m.get("role") == "assistant" and m.get("tool_calls") for m in hist), hist)
 os.environ.pop("NOPASS_STORE")
 
-# 不设命令白名单、不套 /sys 授权：任意命令都直交隔离单元
+# 工具按 profile 授权：allow_shell 开放后 probe 不设命令白名单；关闭时不执行
 reset()
 O._sandbox_shell = fake_sandbox
 sandbox_calls.clear()
@@ -372,9 +373,18 @@ def once_probe(messages, cfg, mock, allow_tools=True):
 
 
 O.chat = once_probe
-r = O.respond("试试", ctx(local_trust=False, sender="stranger", allow_shell=False))
+r = O.respond("试试", ctx(local_trust=False, sender="stranger", allow_shell=True))
 check("probe 不设命令白名单", sandbox_calls == [["curl", "-s", "http://169.254.169.254/"]], sandbox_calls)
-check("不要求 allow_shell 与 sender 白名单", len(r) == 1 and r[0]["text"] == "好的", (sandbox_calls, r))
+check("allow_shell 开放时 probe 正常返回", len(r) == 1 and r[0]["text"] == "好的", (sandbox_calls, r))
+
+reset()
+sandbox_calls.clear()
+loop["n"] = 0
+O.chat = once_probe
+r = O.respond("试试", ctx(local_trust=False, sender="stranger", allow_shell=False))
+check("未开放 allow_shell 不执行 probe", sandbox_calls == [], sandbox_calls)
+check("未开放 allow_shell 返回提示",
+      len(r) == 1 and "未开放工具" in r[0]["text"], r)
 
 # 人发 IM 的 /probe 文本不再被解析为命令
 reset()

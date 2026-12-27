@@ -29,7 +29,7 @@ import time
 
 import requests
 
-from config import load_config
+from config import load_profile_config
 
 CHAT_SYSTEM_PROMPT = (
     "你是一个自然、友好、简洁的通用聊天助手。\n"
@@ -547,7 +547,8 @@ def main():
     from orchestrator import respond, texts
 
     mock = "--mock" in sys.argv
-    cfg = load_config()
+    # 本机交互是管理员通道，默认按 hand profile 读取模型/工具配置
+    cfg = load_profile_config(os.getenv("NOPASS_PROFILE") or "hand")
     # 本机交互模式：终端里的人就是服务器本人，/sys 免白名单
     ctx = {
         "cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True,

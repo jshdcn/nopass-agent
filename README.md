@@ -48,12 +48,16 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`；
   `uid` 是渠道用户标识：飞书 `open_id`、企微 `userid`；
   钉钉 `senderStaffId` 只在企业内唯一，写成 `<senderCorpId>:<senderStaffId>`（不用加密的 `sender_id` 兜底）。
-- `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`，
-  覆盖全局 `/etc/nopass-agent/env`；`AGENT_ALLOW_SHELL=true` 才开放 `/sys` 等执行类命令
-  （默认关闭）。
-- 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键，模型与人设配置取
-  profile 覆盖后的值。未映射或拿不到用户身份的平台测试/探活流量不进任何 profile，
-  由 adapter 按渠道协议直接确认或忽略。
+- `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`。
+  模型、人设、工具类配置（`AI_*`、`GOOGLE_API_KEY`、`RAG_API_KEY`、`AGENT_ALLOW_SHELL` 等）
+  **只从本 profile 的 env 读取，不继承全局 `/etc/nopass-agent/env`**；全局 env 只放渠道凭据、
+  监听地址等共享项。管理员 `hand` 的模型配置放在 `profiles/hand.env`；新建的普通 profile
+  不配模型 key 时就无法调模型，不会用到 `hand` 的额度。
+- `AGENT_ALLOW_SHELL=true` 才开放 `/sys` 等命令以及模型 Function calling 工具（`probe` /
+  `propose`），默认关闭；普通聊天 profile 既不拿工具列表，也不执行模型返回的 tool_calls。
+- 终端 REPL 和定时任务默认按 `hand` profile 读取模型/工具配置，可用 `NOPASS_PROFILE`
+  覆盖。映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
+  用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
 
 ## 构建
 

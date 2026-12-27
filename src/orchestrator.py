@@ -315,18 +315,37 @@ def _normalize_propose(cmd):
     return (COMMAND_PREFIX + " " + c).strip()
 
 
+def _tools_allowed(ctx):
+    """Function calling 工具按 profile 授权：本机与 allow_shell 开放者可用。"""
+    return bool(ctx.get("local_trust") or ctx.get("allow_shell"))
+
+
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
     最多 6 轮总调用：前 5 轮允许工具，最后 1 轮关闭工具保证产摘要。
+    工具只对 local_trust 或 allow_shell 开放的 profile 下发；普通聊天 profile
+    不拿工具列表，也不执行任何模型返回的 tool_calls。
     persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
     propose 回 tool 错误、不渲染卡片。
     """
     key = _session_key(ctx)
+    tools_ok = _tools_allowed(ctx)
     for rnd in range(MAX_TOOL_ROUNDS):
-        allow_tools = rnd < MAX_TOOL_ROUNDS - 1
+        allow_tools = tools_ok and rnd < MAX_TOOL_ROUNDS - 1
         raw = _as_message(chat_message(
             messages, ctx["cfg"], ctx.get("mock", False), allow_tools=allow_tools))
+        if not tools_ok:
+            # 未开放工具的 profile：不保存、不执行模型返回的 tool_calls（双保险），
+            # 避免留下没有 tool 回执的悬空 tool_calls 历史。
+            content = (raw.get("content") or "").strip()
+            if raw.get("tool_calls") and not content:
+                content = "当前 profile 未开放工具调用"
+            msg = {"role": "assistant", "content": content}
+            messages.append(msg)
+            if persist:
+                _append_message(key, msg)
+            return [text(content)]
         msg = {"role": "assistant", "content": raw.get("content")}
         if raw.get("tool_calls"):
             msg["tool_calls"] = raw["tool_calls"]
@@ -431,7 +450,8 @@ def push(prompt, cfg, agent_name=""):
     home = _load_home() or {}
     channel = home.get("name") or "定时任务"
     chat_id = home.get("chat_id") or ""
-    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id}
+    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id,
+           "local_trust": True}
     messages = [
         {"role": "system", "content": build_system_prompt(agent_name=agent_name, channel=channel)},
         {"role": "user", "content": prompt},

@@ -34,11 +34,13 @@ def check(name, cond, detail=""):
 tmp = tempfile.mkdtemp()
 base_env = os.path.join(tmp, "env")
 with open(base_env, "w", encoding="utf-8") as fh:
-    fh.write("AI_MODEL=base-model\nAI_API_KEY=base-key\nAGENT_ALLOW_SHELL=false\n")
+    fh.write("AI_MODEL=base-model\nAI_API_KEY=base-key\nAI_NAME=base-name\n"
+             "AGENT_ALLOW_SHELL=true\n")
 pdir = os.path.join(tmp, "profiles")
 os.makedirs(pdir)
 with open(os.path.join(pdir, "hand.env"), "w", encoding="utf-8") as fh:
-    fh.write("AI_MODEL=hand-model\nAGENT_ALLOW_SHELL=true\nAI_NAME=hand\n")
+    fh.write("AI_MODEL=hand-model\nAI_API_KEY=hand-key\n"
+             "AGENT_ALLOW_SHELL=true\nAI_NAME=hand\n")
 with open(os.path.join(pdir, "guest.env"), "w", encoding="utf-8") as fh:
     fh.write("AI_MODEL=guest-model\n")
 
@@ -73,19 +75,24 @@ check("缺渠道不命中", C.resolve_profile("", "botA", "uid1", map_path=map_p
 check("映射表不存在返回空", C.resolve_profile("feishu", "botA", "uid1",
                                             map_path=os.path.join(tmp, "no.map")) == "")
 
-print("== profile env 覆盖 ==")
+print("== profile env ==")
 base = C.load_config(base_env)
 check("全局配置读取", base.get("AI_MODEL") == "base-model" and
-      C.profile_allows_shell(base) is False, base)
+      base.get("AI_API_KEY") == "base-key" and
+      C.profile_allows_shell(base) is True, base)
 hand = C.load_profile_config("hand", env_path=base_env, profiles_dir=pdir)
 check("profile 覆盖模型", hand.get("AI_MODEL") == "hand-model", hand)
-check("profile 继承未覆盖字段", hand.get("AI_API_KEY") == "base-key", hand)
+check("profile 使用自己的 key", hand.get("AI_API_KEY") == "hand-key", hand)
 check("profile 标记", hand.get("NOPASS_PROFILE") == "hand", hand)
 check("profile 权限开关", C.profile_allows_shell(hand) is True, hand)
 guest = C.load_profile_config("guest", env_path=base_env, profiles_dir=pdir)
-check("未设权限默认关闭", C.profile_allows_shell(guest) is False, guest)
+check("guest 使用自己的模型", guest.get("AI_MODEL") == "guest-model", guest)
+check("guest 不继承全局模型 key", guest.get("AI_API_KEY") == "", guest)
+check("guest 不继承全局权限开关", C.profile_allows_shell(guest) is False, guest)
+check("guest 不继承全局人设名", guest.get("AI_NAME") == "", guest)
 missing = C.load_profile_config("nobody", env_path=base_env, profiles_dir=pdir)
-check("profile 文件缺失回退全局", missing.get("AI_MODEL") == "base-model", missing)
+check("profile 文件缺失不继承全局模型",
+      missing.get("AI_MODEL") == "" and missing.get("AI_API_KEY") == "", missing)
 
 p, cfg = C.resolve_profile_config("feishu", "botA", "uid1", map_path=map_path,
                                   env_path=base_env, profiles_dir=pdir)
@@ -162,6 +169,42 @@ check("alice 登记待确认", bool(r) and r[0]["type"] == "confirm", r)
 pid = r[0]["id"] if r else ""
 res = O.on_choice(ctx(profile="bob", confirm_supported=True), pid)
 check("bob 不能消费 alice 的确认", res == [], res)
+
+print("== 工具按 profile 授权 ==")
+seen = []
+
+
+def record_chat(messages, cfg, mock, allow_tools=True):
+    seen.append(allow_tools)
+    return {"role": "assistant", "content": "好的"}
+
+
+O.chat = record_chat
+O.respond("hi", ctx(profile="guest", allow_shell=False, local_trust=False))
+check("未授权 profile 不下发工具", seen == [False], seen)
+seen.clear()
+O.respond("hi", ctx(profile="hand", allow_shell=True, local_trust=False))
+check("allow_shell profile 下发工具", seen == [True], seen)
+
+called = []
+
+
+def probe_chat(messages, cfg, mock, allow_tools=True):
+    return {
+        "role": "assistant", "content": None,
+        "tool_calls": [{
+            "id": "p1", "type": "function",
+            "function": {"name": "probe", "arguments": '{"command": "id"}'},
+        }],
+    }
+
+
+O._exec_probe = lambda *a, **kw: called.append(a) or "x"
+O.chat = probe_chat
+r = O.respond("查一下", ctx(profile="guest", allow_shell=False, local_trust=False))
+check("未授权 profile 不执行 probe", not called, called)
+check("未授权 profile 收到工具未开放提示",
+      bool(r) and "未开放工具" in r[0].get("text", ""), r)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")

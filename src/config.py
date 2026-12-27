@@ -57,6 +57,24 @@ DEFAULTS = {
 PROFILE_MAP_PATH = "/etc/nopass-agent/profiles.map"
 PROFILES_DIR = "/etc/nopass-agent/profiles"
 
+# 这些配置属于 profile 自己，不能从全局 /etc/nopass-agent/env 继承：
+# 否则一个没单独配置的 profile 会直接用到管理员 profile 的模型 key/工具开关。
+# 全局 env 只保留渠道凭据、监听地址等所有 profile 共用的项。
+PROFILE_SCOPED_PREFIXES = ("AI_",)
+PROFILE_SCOPED_KEYS = frozenset({
+    "AGENT_ALLOW_SHELL",
+    "AGENT_MODE",
+    "AGENT_ENABLED",
+    "WORKFLOW_ENABLED",
+    "LOCAL_RAG_TOP_K",
+    "GOOGLE_API_KEY",
+    "RAG_API_KEY",
+})
+
+
+def _is_profile_scoped(key):
+    return key.startswith(PROFILE_SCOPED_PREFIXES) or key in PROFILE_SCOPED_KEYS
+
 
 def _read_env_file(path):
     values = {}
@@ -132,8 +150,15 @@ def resolve_profile(channel, bot_id, uid, map_path=None):
 
 
 def load_profile_config(profile, env_path=None, profiles_dir=None):
-    """全局配置叠加 profile 自己的 env 文件（profiles/<名>.env）。"""
+    """全局共享配置 + 当前 profile 自己的 env 文件。
+
+    模型、工具、人设等 profile 级配置只从 profiles/<名>.env 读取；
+    全局 env（或进程环境）里的同名项先重置为默认值，避免跨 profile 泄漏。
+    """
     cfg = load_config(env_path)
+    for key in list(cfg):
+        if _is_profile_scoped(key):
+            cfg[key] = DEFAULTS.get(key, "")
     if profile:
         path = os.path.join(profiles_dir or PROFILES_DIR, f"{profile}.env")
         cfg.update(_read_env_file(path))

@@ -26,6 +26,7 @@ sys.path.insert(0, SRC)
 if "config" not in sys.modules:
     _cfg = types.ModuleType("config")
     _cfg.load_config = lambda: {}
+    _cfg.load_profile_config = lambda *_a, **_k: {}
     sys.modules["config"] = _cfg
 
 import nopass_agent as NA
