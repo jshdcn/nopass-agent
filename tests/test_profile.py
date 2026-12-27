@@ -38,13 +38,11 @@ with open(base_env, "w", encoding="utf-8") as fh:
 pdir = os.path.join(tmp, "profiles")
 os.makedirs(pdir)
 with open(os.path.join(pdir, "hand.env"), "w", encoding="utf-8") as fh:
-    fh.write("AI_MODEL=hand-model\nAGENT_ALLOW_SHELL=true\n"
-             "AGENT_SYS_ALLOWED_USERS=ou_owner\nAI_NAME=hand\n")
+    fh.write("AI_MODEL=hand-model\nAGENT_ALLOW_SHELL=true\nAI_NAME=hand\n")
 with open(os.path.join(pdir, "guest.env"), "w", encoding="utf-8") as fh:
     fh.write("AI_MODEL=guest-model\n")
 
-for k in ("AI_MODEL", "AI_API_KEY", "AGENT_ALLOW_SHELL",
-          "AGENT_SYS_ALLOWED_USERS", "AI_NAME"):
+for k in ("AI_MODEL", "AI_API_KEY", "AGENT_ALLOW_SHELL", "AI_NAME"):
     os.environ.pop(k, None)
 
 map_path = os.path.join(tmp, "profiles.map")
@@ -125,10 +123,12 @@ check("无 profile 仍是旧键",
       len(hist_plain) == 2 and hist_plain[0]["content"] == "默认的消息", hist_plain)
 
 print("== profile 命令授权 ==")
-cfg_hand = {"AGENT_SYS_ALLOWED_USERS": "u1"}
-check("白名单内放行", O._sys_allowed(ctx(cfg=cfg_hand, sender="u1", local_trust=False)) is True)
-check("白名单外拒绝", O._sys_allowed(ctx(cfg=cfg_hand, sender="u2", local_trust=False)) is False)
-check("无白名单拒绝", O._sys_allowed(ctx(cfg={}, sender="u1", local_trust=False)) is False)
+check("allow_shell 开放放行",
+      O._sys_allowed(ctx(allow_shell=True, local_trust=False)) is True)
+check("allow_shell 关闭拒绝",
+      O._sys_allowed(ctx(allow_shell=False, local_trust=False)) is False)
+check("关着 allow_shell 不执行 /sys",
+      "未在此渠道开放" in (O.match_shell("/sys id", ctx(allow_shell=False, local_trust=False)) or ""))
 
 print("== 确认卡片按 profile 校验 ==")
 O._PENDING.clear()

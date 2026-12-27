@@ -827,27 +827,17 @@ def _exec_shell(cmd, ctx):
 
 
 def _sys_allowed(ctx):
-    """命令通道授权：本机交互模式天然可信；其余按当前 profile 的配置校验。
+    """命令通道授权：本机交互模式天然可信；其余只看当前 profile 的 allow_shell。
 
-    adapter 每条消息都会重读映射表与 profile env，改完即生效，无需重启服务。
+    profile 本身由映射表 `(bot_id, uid) -> profile` 授权，不再叠一层 sender 白名单。
     """
-    if ctx.get("local_trust"):
-        return True
-    cfg = ctx.get("cfg") or {}
-    for name in ("AGENT_SYS_ALLOWED_USERS", "AGENT_CRON_ALLOWED_USERS"):
-        allowed = [
-            u.strip() for u in str(cfg.get(name) or "").split(",") if u.strip()
-        ]
-        if allowed:
-            return (ctx.get("sender") or "") in allowed
-    return False
+    return bool(ctx.get("local_trust") or ctx.get("allow_shell"))
 
 
 def _deny_message():
     return (
-        "命令通道需要授权。请管理员在 /etc/nopass-agent/env 配置：\n"
-        "AGENT_SYS_ALLOWED_USERS=<你的用户ID，多个用逗号分隔>\n"
-        "每次执行实时读取，改完即生效。"
+        "命令通道未在当前 profile 开放。请管理员在 "
+        "/etc/nopass-agent/profiles/<profile>.env 配置 AGENT_ALLOW_SHELL=true。"
     )
 
 
@@ -1120,8 +1110,8 @@ def cmd_update():
 def match_command(content, ctx):
     """人发 IM 的命令总入口：/sys shell + /sethome + /update + /status。
 
-    全部不进 LLM；除 /status 的只读性外，均需渠道开放（allow_shell）且
-    发送者在白名单。返回结果文本；非命令消息返回 None（走聊天）。
+    全部不进 LLM；除 /status 的只读性外，均需当前 profile 开放 allow_shell。
+    返回结果文本；非命令消息返回 None（走聊天）。
     模型侧 observe/运维提议走原生 Function calling，不在这里解析。
     """
     content = (content or "").strip()
