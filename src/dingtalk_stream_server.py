@@ -119,6 +119,11 @@ def main():
         return 1
 
     cfg = load_config()
+    try:
+        from plugin_runtime import start_plugin_runtime
+        start_plugin_runtime()
+    except Exception as exc:
+        print(f"[插件] 初始化失败：{exc}", flush=True)
 
     credential = dingtalk_stream.Credential(client_id, client_secret)
     client = dingtalk_stream.DingTalkStreamClient(credential)

@@ -33,6 +33,8 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 /opt/nopass-agent/            代码（root 所有，来自 deb）
 /etc/nopass-agent/env         配置与凭据（root:<服务账号> 640，不进 deb）
 /var/lib/nopass-agent/        状态：jobs/（任务提示词）、cron.log、maintenance.log
+/opt/nopass-agent/plugins/    系统级插件目录（管理员或插件 deb 安装，启动时自动加载）
+/var/lib/nopass-agent/plugins/ 插件数据目录（${PLUGIN_DATA}）
 /etc/cron.d/nopass-agent-*    定时任务调度（一行一个任务）
 /usr/lib/systemd/system/        连接器 unit（来自 deb）
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
@@ -287,6 +289,7 @@ python3 tests/test_agent_plugins.py   # 30 项，Agent Plugins 1.1 manifest、�
 python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、冲突隔离与编排调用
 python3 tests/test_mcp_client.py       # 29 项，MCP 2026-07-28 stdio/HTTP/SSE与插件注入
 python3 tests/test_skills.py           # 35 项，Agent Skills完整frontmatter、资源与索引注入
+python3 tests/test_plugin_runtime.py   # 17 项，插件运行态发现、技能索引、MCP工具与主流程注入
 ```
 
 ## 依赖的 apt 包

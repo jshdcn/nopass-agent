@@ -231,8 +231,18 @@ def _compose_user_message(content, ctx):
     return f"【引用消息】\n{ref}\n——\n{content}"
 
 
+def _ensure_plugin_runtime():
+    try:
+        from plugin_runtime import ensure_plugin_runtime
+        return ensure_plugin_runtime()
+    except Exception as exc:
+        print(f"[编排层] 插件运行态不可用：{exc}", flush=True)
+        return None
+
+
 def _system_prompt(key, ctx):
     cfg = ctx.get("cfg") or {}
+    runtime = _ensure_plugin_runtime()
     prompt = build_system_prompt(
         agent_name=(cfg.get("AI_NAME") or "").strip() or None,
         channel=ctx.get("channel"),
@@ -240,6 +250,7 @@ def _system_prompt(key, ctx):
         has_tools=bool(configured_tools(cfg)),
         has_shell=profile_allows_shell(cfg),
         max_tool_rounds=MAX_TOOL_ROUNDS,
+        skills_prompt=runtime.skill_prompt() if runtime is not None else None,
     )
     ext = extension()
     hook = getattr(ext, "context", None) if ext is not None else None
@@ -478,12 +489,14 @@ def push(prompt, cfg, agent_name=""):
     chat_id = home.get("chat_id") or ""
     ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id,
            "allow_shell": profile_allows_shell(cfg)}
+    runtime = _ensure_plugin_runtime()
     messages = [
         {"role": "system", "content": build_system_prompt(
             agent_name=agent_name, channel=channel,
             has_tools=bool(configured_tools(cfg)),
             has_shell=profile_allows_shell(cfg),
-            max_tool_rounds=MAX_TOOL_ROUNDS)},
+            max_tool_rounds=MAX_TOOL_ROUNDS,
+            skills_prompt=runtime.skill_prompt() if runtime is not None else None)},
         {"role": "user", "content": prompt},
     ]
     return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)

@@ -291,6 +291,11 @@ def main():
         return 1
 
     cfg = load_config()
+    try:
+        from plugin_runtime import start_plugin_runtime
+        start_plugin_runtime()
+    except Exception as exc:
+        print(f"[插件] 初始化失败：{exc}", flush=True)
     agent_name = os.getenv("AI_NAME", "").strip()
     bot_id = app_id
     _lark_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()

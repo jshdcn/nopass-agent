@@ -53,6 +53,11 @@ def main(argv):
               "例如 NOPASS_PROFILE=<名> nopass-run <任务名>")
         return 2
     cfg = load_profile_config(profile)
+    try:
+        from plugin_runtime import start_plugin_runtime
+        start_plugin_runtime()
+    except Exception as exc:
+        print(f"[插件] 初始化失败：{exc}", flush=True)
     actions = push(prompt, cfg, (cfg.get("AI_NAME") or "").strip())
     out = texts(actions)
 

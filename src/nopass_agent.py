@@ -70,11 +70,26 @@ CHANNEL_KEYS = {
 
 
 def configured_tools(cfg):
-    """按当前 profile 的 AGENT_TOOLS 过滤动态工具表；未配置则没有工具。"""
-    names = default_registry().parse_names((cfg or {}).get("AGENT_TOOLS"))
-    if not names:
-        return []
-    return default_registry().specs(names)
+    """返回当前 profile 可用的工具声明。
+
+    AGENT_TOOLS决定开放哪些内置工具（probe/propose）；管理员安装的插件工具
+    由插件运行态统一启用，不受AGENT_TOOLS限制。
+    """
+    registry = default_registry()
+    names = registry.parse_names((cfg or {}).get("AGENT_TOOLS"))
+    specs = registry.specs(names) if names else []
+    seen = {(spec.get("function") or {}).get("name") for spec in specs}
+    try:
+        from plugin_runtime import loaded_tool_specs
+        plugin_specs = loaded_tool_specs()
+    except Exception:
+        plugin_specs = []
+    for spec in plugin_specs:
+        name = (spec.get("function") or {}).get("name")
+        if name and name not in seen:
+            specs.append(spec)
+            seen.add(name)
+    return specs
 
 
 def build_system_prompt(agent_name=None, channel=None, sender=None,
@@ -582,6 +597,11 @@ def main():
         print("本机 REPL 需要显式指定 profile：--profile <名> 或 NOPASS_PROFILE=<名>。")
         return 2
     cfg = load_profile_config(profile)
+    try:
+        from plugin_runtime import start_plugin_runtime
+        start_plugin_runtime()
+    except Exception as exc:
+        print(f"[插件] 初始化失败：{exc}", flush=True)
     # 权限只按当前 profile 的 AGENT_ALLOW_SHELL，本机 REPL 不额外提权
     ctx = {
         "cfg": cfg, "mock": mock, "allow_shell": profile_allows_shell(cfg),

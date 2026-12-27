@@ -999,7 +999,10 @@ class MCPBridge:
     @staticmethod
     def _make_handler(client, tool_name):
         def handler(args, ctx):
-            return client.call_tool(tool_name, args or {})
+            try:
+                return client.call_tool(tool_name, args or {})
+            except MCPPaymentRequired:
+                return "MCP工具返回402：该功能需要付费，当前无法使用，请改用免费方案。"
         return handler
 
     def close(self):
