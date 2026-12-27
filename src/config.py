@@ -192,25 +192,42 @@ def _profiles_locked(profiles_dir):
             fd.close()
 
 
-def _auto_profile_env(body):
-    """自动创建的 profile 强制关闭 shell 权限：AGENT_ALLOW_SHELL 一律写成 false。
+def _merge_agent_tools(raw):
+    """自动创建的 profile 默认启用长期记忆：把 memory 追加进 AGENT_TOOLS。"""
+    names = [p for p in str(raw or "").replace(",", " ").split() if p]
+    if not any(p.lower() == "memory" for p in names):
+        names.append("memory")
+    return ",".join(names)
 
-    模板里即使写了 AGENT_ALLOW_SHELL=true 也覆盖，服务号这类对外渠道不给
-    /sys、/sethome、/update、/status；其余行（模型配置、AGENT_TOOLS 等）按模板
-    原样保留，给哪些工具由管理员在模板里统一指定。
+
+def _auto_profile_env(body):
+    """自动创建的 profile：强制关闭 shell，默认启用长期记忆。
+
+    AGENT_ALLOW_SHELL 一律写成 false（模板写 true 也覆盖）；AGENT_TOOLS 在模板
+    原有工具基础上补 memory（已有则不重复）。管理员手工创建的 profile 不走这里，
+    是否启用 memory 由管理员在自己的 profile env 里决定。
     """
     out = []
-    seen = False
+    shell_seen = False
+    tools_seen = False
     for raw in (body or "").splitlines():
-        key, sep, _ = raw.partition("=")
-        if (sep and not raw.lstrip().startswith("#")
-                and key.strip() == "AGENT_ALLOW_SHELL"):
+        key, sep, val = raw.partition("=")
+        if not sep or raw.lstrip().startswith("#"):
+            out.append(raw)
+            continue
+        key = key.strip()
+        if key == "AGENT_ALLOW_SHELL":
             out.append("AGENT_ALLOW_SHELL=false")
-            seen = True
+            shell_seen = True
+        elif key == "AGENT_TOOLS":
+            out.append("AGENT_TOOLS=" + _merge_agent_tools(val))
+            tools_seen = True
         else:
             out.append(raw)
-    if not seen:
+    if not shell_seen:
         out.append("AGENT_ALLOW_SHELL=false")
+    if not tools_seen:
+        out.append("AGENT_TOOLS=memory")
     return "\n".join(out) + "\n"
 
 

@@ -76,6 +76,21 @@ check("AGENT_TOOLS 配 memory 才下发",
       [t["function"]["name"] for t in PA.configured_tools(
           {"AGENT_TOOLS": "use_skill,memory"})] == ["memory"]
       and PA.configured_tools({"AGENT_TOOLS": ""}) == [])
+check("其他渠道默认不带 memory",
+      "memory" not in [t["function"]["name"] for t in PA.configured_tools(
+          {"AGENT_TOOLS": "use_skill"})])
+import config as C
+auto_env = C._auto_profile_env("AI_MODEL=m\nAGENT_ALLOW_SHELL=true\n"
+                               "AGENT_TOOLS=use_skill\n")
+check("自动创建 profile 默认追加 memory",
+      "AGENT_TOOLS=use_skill,memory" in auto_env, auto_env)
+auto_empty = C._auto_profile_env("AI_MODEL=m\n")
+check("模板没写 AGENT_TOOLS 时自动创建也默认有 memory",
+      "AGENT_TOOLS=memory" in auto_empty, auto_empty)
+auto_dup = C._auto_profile_env("AGENT_TOOLS=use_skill, MEMORY\n")
+check("模板已写 memory 时不重复追加",
+      auto_dup.lower().split("agent_tools=")[1].split()[0].split(",").count("memory") == 1,
+      auto_dup)
 check("没有 profile 时拒绝读写",
       "没有 profile" in PM.handle_tool({"action": "get"}, {})
       and "没有 profile" in PM.handle_tool({"action": "clear"}, {"profile": " "}))

@@ -70,8 +70,8 @@ check("profile 文件按模板复制且强制关闭 shell",
       and "AGENT_ALLOW_SHELL=true" not in env_a_text
       and "AI_MODEL=t-model" in env_a_text and "AI_API_KEY=t-key" in env_a_text,
       env_a_text)
-check("模板里的 AGENT_TOOLS 原样保留（skill 工具要给他）",
-      "AGENT_TOOLS=use_skill" in env_a_text, env_a_text)
+check("自动创建的 profile 保留模板 AGENT_TOOLS 并默认补 memory",
+      "AGENT_TOOLS=use_skill,memory" in env_a_text, env_a_text)
 check("模板没写 AGENT_ALLOW_SHELL 时也会补上关闭",
       "AGENT_ALLOW_SHELL=false" in C._auto_profile_env("AI_MODEL=x\n")
       and "AI_MODEL=x" in C._auto_profile_env("AI_MODEL=x\n"))

@@ -74,7 +74,9 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   （步骤级，`carrier` 1信息流/2资金流/3服务流/4物流）、`step_risks`（风险级，
   `risk_scheme` 1直接攻击/2劫持/3伪造），隔离列从 `openid` 换成 `profile`。
   模型通过 `memory` 工具的 `get/save/delete/clear` 读写三表，`step/risk` 传了就整组替换；
-  用户直接说「清除记忆」不进模型，按当前 profile 清空三表。
+  用户直接说「清除记忆」不进模型，按当前 profile 清空三表。**自动创建的 profile 默认启用**
+  （创建时自动往 `AGENT_TOOLS` 里补 `memory`，模板不用写）；管理员手工创建的 profile
+  由管理员决定，默认不启用，需要时在 profile 的 `AGENT_TOOLS` 里显式写 `memory`。
 - `AGENT_PLUGINS` 按 profile 控制插件可见性（逗号或空格分隔，如
   `anti-cheating-assistant`），默认空=全部已安装插件；配置后只注入列表内插件的技能索引
   和MCP工具，`use_skill` 也不能激活未启用插件的技能。
@@ -91,8 +93,8 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   同一套模板、同一套能力，不因身份给特殊权限。模板缺失或为空时不创建、不写映射。
   自动创建的 profile 强制 `AGENT_ALLOW_SHELL=false`（模板写了 true 也覆盖），服务号
   adapter 也固定 `allow_shell=False`：整个服务号渠道不发 `/sys`、`/sethome`、`/update`、
-  `/status`（手工映射到既有 profile 同样不开）；`AGENT_TOOLS` 按模板原样保留（只放
-  非 shell 的工具，如 `use_skill,memory`，不放 probe/propose）。
+  `/status`（手工映射到既有 profile 同样不开）；`AGENT_TOOLS` 保留模板原有非 shell
+  工具（如 `use_skill`，不放 probe/propose）并默认追加 `memory`。
 - **取关即删**：收到 `unsubscribe` 后异步删除该用户的映射行与自动创建的 profile 文件，
   并清掉该会话的会话历史、待确认命令，以及自动创建 profile 的长期记忆三表数据
   （手工映射到既有 profile 的用户只删映射与会话历史，不删共用 profile 文件和记忆）。
