@@ -21,7 +21,9 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(os.path.dirname(HERE), "src")
+SRC = os.environ.get("NOPASS_SRC", "").strip() or os.path.join(
+    os.path.dirname(HERE), "src"
+)
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 

@@ -17,6 +17,9 @@
   NOPASS_VER     显式指定正式版本号（如 0.1.0-2）；缺省走开发快照号
                  BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希，低于即将发布的 BASE_VER 且高于
                  上一个正式版，保证后打的快照号更大、可回溯提交
+  NOPASS_PLUGIN_SRC 可选插件源码根目录，默认仓库内 plugins/；其下每个含
+                 plugin.json 的子目录会按自身版本号额外打成
+                 nopass-agent-plugin-<name>_<version>_all.deb，和核心包同目录输出
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
 16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
@@ -382,12 +385,41 @@ def build(job):
     print(f"built: {deb} ({os.path.getsize(deb)} bytes)")
 
 
+def build_plugins():
+    """把仓库 plugins/ 下每个插件目录按自身 plugin.json 版本打成独立 deb。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    plugin_root = os.environ.get(
+        "NOPASS_PLUGIN_SRC", os.path.join(root, "plugins")
+    )
+    if not os.path.isdir(plugin_root):
+        return []
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from build_plugin_deb import build_plugin_deb
+
+    built = []
+    for entry in sorted(os.listdir(plugin_root)):
+        plugin_dir = os.path.join(plugin_root, entry)
+        if (not os.path.isdir(plugin_dir)
+                or not os.path.isfile(os.path.join(plugin_dir, "plugin.json"))):
+            continue
+        deb = build_plugin_deb(plugin_dir, out_dir=OUT)
+        built.append(deb)
+        print(f"built plugin: {deb} ({os.path.getsize(deb)} bytes)")
+    return built
+
+
 if __name__ == "__main__":
     try:
         for item in JOBS:
             build(item)
+        plugins = build_plugins()
     finally:
         # 无论成功失败都清掉临时目录，避免每次打包在磁盘上遗留约 100M
         shutil.rmtree(WORK, ignore_errors=True)
-    print("四包全部完成")
+    if plugins:
+        print(f"四包 + {len(plugins)} 个插件包全部完成")
+    else:
+        print("四包全部完成")
     sys.exit(0)

@@ -89,6 +89,10 @@ sudo apt-get install -y ./dist/nopass-agent-plugin-<插件名>_<版本>_all.deb
   插件运行数据在 `/var/lib/nopass-agent/plugins/<name>/`，升级或卸载代码包时保留。
 - 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启三个连接器服务后生效，不在deb脚本里
   自动重启全部服务。
+- `/update` 会同时升级本机**已经安装**的 `nopass-agent-plugin-*`：release 通道从同一份
+  Release 资产里按包名挑选对应插件 deb 并校验 `SHA256SUMS`，develop 通道在源码包内
+  `plugins/` 有插件源时把它一起打包；未安装的插件不会因此被安装，插件版本与主程序
+  版本各自独立，同版本跳过。
 - `/status` 会列出已加载插件版本、技能/MCP/工具数量、当前profile是否启用及加载失败项；
   单个插件或组件损坏只跳过该项，不影响其它插件。
 - MCP子进程只继承清理后的基础环境（PATH/语言/时区），不继承服务进程的API key等凭据；
@@ -145,6 +149,10 @@ python3 packaging/build_debs.py
 NOPASS_SRC=./src python3 packaging/build_debs.py
 ```
 
+仓库内 `plugins/<插件目录>/plugin.json` 存在时，`build_debs.py` 会按各插件
+`plugin.json` 的版本号额外打出 `nopass-agent-plugin-<name>_<version>_all.deb`，与四个
+核心包同目录输出，供 Release 一起上传；也可用 `NOPASS_PLUGIN_SRC` 指定其它插件根目录。
+
 产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 的 Release 下载留档在
 `/var/lib/nopass-agent/debs/<tag>/`，develop 编译产物留档在
 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`）。
@@ -165,7 +173,8 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 → 上传 artifact。
 
 - `release-debs.yml` — 只认 `v*` tag 或手动指定一个已存在的 tag：同样的打包步骤，另加
-  `SHA256SUMS`，四个 deb 与校验文件一起发布到 Release 资产；同名 release 已存在时追加覆盖。
+  `SHA256SUMS`，四个核心 deb（以及仓库 `plugins/` 打出的插件 deb）与校验文件一起发布到
+  Release 资产；同名 release 已存在时追加覆盖。
 
 发版：
 
@@ -185,15 +194,16 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 `/update` 按公共 env `/etc/nopass-agent/env` 的 `UPDATE_CHANNEL` 选择通道，默认 `release`：
 
 - `UPDATE_CHANNEL=release`：从 GitHub Release 取**已构建好的**包，不在服务器上拉源码、不调用打包器。
-  - 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑四个包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
-  - 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
-  - 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
+  - 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑四个核心包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
+  - 同时查询本机已安装的 `nopass-agent-plugin-*`，只挑这些已安装包在 Release 里对应架构、且版本不同的插件 deb；未安装插件即使有资产也不动，同版本跳过
+  - 每个选中包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
+  - 核心包与选中的插件包一起校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
   - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
   - 安装带 `--allow-downgrades`，这样从 develop 快照切回当前已发布的旧版 release 时不会被 apt 拒绝（下一次正式版发布后，正式版版本号已高于快照，不再需要降级）
 - `UPDATE_CHANNEL=develop`：拉 `main` 分支最新源码编译。
   - 源码检出目录 `/var/lib/nopass-agent/repo`：没有就 `git clone --depth 1 --branch main`，已有就重置 origin 后 `fetch --depth 1 origin main` 并强制切到 `FETCH_HEAD`
-  - 调用 `packaging/build_debs.py` 在服务器上打出四个快照版 deb，留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
-  - 编译成功后安装，同样延迟 5 秒 `daemon-reload` + 重启三个连接器；任一阶段失败即中止，不进入下一步
+  - 调用 `packaging/build_debs.py` 在服务器上打出四个快照版 deb（源码里有 `plugins/` 时一并打插件 deb），留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
+  - 编译成功后安装；只安装其中本机已安装插件的插件 deb，未安装插件不装；同样延迟 5 秒 `daemon-reload` + 重启三个连接器；任一阶段失败即中止，不进入下一步
 - `UPDATE_CHANNEL` 其它值直接报错，不访问网络、不改动本机。
 
 公开仓库匿名读即可；机器在共享出口 IP 上时匿名 API 额度（60 次/小时）可能被打满，

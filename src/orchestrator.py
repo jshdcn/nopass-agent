@@ -101,6 +101,11 @@ UPDATE_CHANNELS = ("release", "develop")
 RELEASE_REPO = UPDATE_REPO
 RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases"
 RELEASE_SUMS = "SHA256SUMS"
+PLUGIN_PKG_PREFIX = "nopass-agent-plugin-"
+_PLUGIN_DEB_RE = re.compile(
+    r"^(nopass-agent-plugin-[a-z0-9][a-z0-9+.-]*)_"
+    r"([0-9][A-Za-z0-9.+~-]*)_(all|amd64|arm64|armhf|i386)\.deb$"
+)
 
 
 # ---------------------------------------------------------------- 动作
@@ -1088,6 +1093,61 @@ def _parse_sums(raw):
     return sums
 
 
+def _host_arch():
+    """本机 dpkg 架构；拿不到时返回空串，调用方只接受 Architecture: all。"""
+    r = _run_cmd("dpkg --print-architecture", timeout=30)
+    return (r.stdout or "").strip()
+
+
+def _installed_plugin_versions():
+    """返回本机已安装的插件包 {包名: 版本}。只认 nopass-agent-plugin-*。"""
+    r = _run_cmd(
+        "dpkg-query -W -f='${Package}\\t${Version}\\t${Status}\\n' "
+        "'nopass-agent-plugin-*'",
+        timeout=60,
+    )
+    installed = {}
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        pkg, ver = parts[0], parts[1]
+        status = " ".join(parts[2:])
+        if (pkg.startswith(PLUGIN_PKG_PREFIX)
+                and "install ok installed" in status):
+            installed[pkg] = ver
+    return installed
+
+
+def _pick_plugin_assets(release, installed, host_arch=""):
+    """只从 Release 里挑本机已安装插件的 deb，返回 {包名: (文件名, 地址, 版本)}。
+
+    未安装的插件即使 Release 里有资产也不选；同版本不重装；非 all 包要求架构匹配。
+    """
+    wanted = {}
+    for asset in release.get("assets") or []:
+        name = (asset.get("name") or "").strip()
+        url = (asset.get("browser_download_url") or "").strip()
+        if not name or not url:
+            continue
+        m = _PLUGIN_DEB_RE.fullmatch(name)
+        if not m:
+            continue
+        pkg, ver, arch = m.groups()
+        old = installed.get(pkg)
+        if old is None or ver == old:
+            continue
+        if arch != "all" and arch != host_arch:
+            continue
+        prev = wanted.get(pkg)
+        if prev is not None and prev[2] == ver:
+            prev_is_all = prev[0].endswith("_all.deb")
+            if arch == "all" or prev_is_all:
+                continue
+        wanted[pkg] = (name, url, ver)
+    return wanted
+
+
 def _local_debs(dest):
     """从本地打包目录按 <包名>_<版本>_all.deb 挑包，返回 {包名: 路径}。"""
     picked = {}
@@ -1097,6 +1157,16 @@ def _local_debs(dest):
             if pkg not in picked and re.fullmatch(re.escape(pkg) + r"_.+_all\.deb", name):
                 picked[pkg] = path
     return picked
+
+
+def _local_plugin_debs(dest, installed):
+    """从本地打包目录挑已安装插件的 deb，返回 [路径]。未安装插件不选。"""
+    paths = []
+    for path in sorted(glob.glob(os.path.join(dest, "*.deb"))):
+        m = _PLUGIN_DEB_RE.fullmatch(os.path.basename(path))
+        if m and m.group(1) in installed:
+            paths.append(path)
+    return paths
 
 
 def _install_debs(paths, out, allow_downgrades=False):
@@ -1146,6 +1216,10 @@ def _update_from_release(out, token=""):
     if missing:
         return f"{tag} 缺少资产：" + "、".join(missing) + "\n已中止，本机未做任何改动。"
 
+    installed_plugins = _installed_plugin_versions()
+    host_arch = _host_arch() if installed_plugins else ""
+    plugin_assets = _pick_plugin_assets(release, installed_plugins, host_arch)
+
     try:
         sums = _parse_sums(
             _http_get_bytes(assets[RELEASE_SUMS][1], timeout=60).decode(
@@ -1155,19 +1229,22 @@ def _update_from_release(out, token=""):
     except (urllib.error.URLError, OSError) as exc:
         return f"下载 SHA256SUMS 失败：{exc}"
     # 没有摘要的包一律不装：不校验就等于把 Release 上的字节直接提权装进系统。
-    lacks = [assets[p][0] for p in DEB_PKGS if assets[p][0] not in sums]
+    selected = [assets[p][0] for p in DEB_PKGS]
+    selected += [item[0] for item in plugin_assets.values()]
+    lacks = [name for name in selected if name not in sums]
     if lacks:
         return (
             "SHA256SUMS 里没有这些包的摘要：" + "、".join(lacks)
             + "\n已中止，本机未做任何改动。"
         )
 
-    # 按 tag 分子目录留档：回滚时可以直接拿上一版的四个包重装。
+    # 按 tag 分子目录留档：回滚时可以直接拿上一版的包重装。
     dest = os.path.join(DEB_OUT, re.sub(r"[^A-Za-z0-9._-]", "_", tag))
     os.makedirs(dest, exist_ok=True)
     paths = []
-    for pkg in DEB_PKGS:
-        name, url = assets[pkg]
+    download_items = [(assets[pkg][0], assets[pkg][1]) for pkg in DEB_PKGS]
+    download_items += [(item[0], item[1]) for item in plugin_assets.values()]
+    for name, url in download_items:
         try:
             data = _http_get_bytes(url)
         except (urllib.error.URLError, OSError) as exc:
@@ -1183,6 +1260,14 @@ def _update_from_release(out, token=""):
             fh.write(data)
         paths.append(path)
     out.append(f"已下载并校验 {len(paths)} 个包 -> {dest}")
+    if plugin_assets:
+        out.append(
+            "将升级已安装插件："
+            + "、".join(
+                f"{pkg} {installed_plugins[pkg]} -> {meta[2]}"
+                for pkg, meta in plugin_assets.items()
+            )
+        )
     err = _install_debs(paths, out, allow_downgrades=True)
     if err:
         return err
@@ -1247,7 +1332,14 @@ def _update_from_develop(out, token=""):
             + "\n" + (r.stdout or "")[-400:]
         )
     out.append(f"已编译 {UPDATE_BRANCH} 并生成 {len(picked)} 个包 -> {dest}")
-    err = _install_debs([picked[pkg] for pkg in DEB_PKGS], out,
+    installed_plugins = _installed_plugin_versions()
+    plugin_paths = _local_plugin_debs(dest, installed_plugins)
+    if plugin_paths:
+        out.append(
+            "将升级已安装插件："
+            + "、".join(os.path.basename(path) for path in plugin_paths)
+        )
+    err = _install_debs([picked[pkg] for pkg in DEB_PKGS] + plugin_paths, out,
                         allow_downgrades=False)
     if err:
         return err
