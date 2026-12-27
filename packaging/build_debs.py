@@ -175,9 +175,10 @@ JOBS = [
         "name": "python3-nopass-agent-connector-feishu",
         "deps": ("python3-nopass-agent (= {ver}), python3-httpx, "
                  "python3-requests, python3-requests-toolbelt, "
-                 "python3-pycryptodome, python3-websockets, python3-dotenv"),
-        "desc": "Feishu websocket adapter (vendored lark_oapi)",
-        "files": ["feishu_ws_server.py", "feishu_card.py"],
+                 "python3-pycryptodome, python3-cryptography, "
+                 "python3-websockets, python3-dotenv"),
+        "desc": "Feishu connector (WebSocket / Webhook, vendored lark_oapi)",
+        "files": ["feishu_ws_server.py", "feishu_card.py", "feishu_webhook.py"],
         "units": {"nopass-agent-feishu.service": UNIT_TEMPLATE.format(
             desc="Feishu long connection", opt=OPT, script="feishu_ws_server.py")},
         "vendor": ["lark_oapi"],

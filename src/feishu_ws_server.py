@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""飞书智能机器人 - 长连接（WebSocket）模式入口。
+"""飞书智能机器人 - 长连接（WebSocket）/ Webhook 双模式入口。
 
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-为什么用长连接而不是回调：
-- 出站 wss，无需公网入口、无需 nginx 反代、无需 Encrypt Key 解密。
-- 与钉钉渠道保持一致的部署形态。
+模式由 FEISHU_MODE 选择：ws（默认长连接）/ webhook（HTTP 回调）/ both。
+长连接出站 wss，无需公网入口；Webhook 模式监听本机 /lark，由 nginx 反代，
+用 Encrypt Key 验签解密后复用同一套消息与卡片处理逻辑。
 
 注意：飞书长连接同一应用可多客户端并存，消息会分发。
       本进程上线前，Hermes 侧飞书渠道必须已下线。
@@ -21,6 +21,8 @@ import json
 import os
 import sys
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
@@ -37,6 +39,14 @@ from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
 from feishu_card import build_confirm_card, parse_card_action
+from feishu_webhook import (
+    decrypt_event,
+    decrypt_url_verification,
+    to_card_data,
+    to_message_data,
+    verify_signature,
+    verify_token,
+)
 from orchestrator import on_choice, respond
 
 CHANNEL = "飞书"
@@ -46,6 +56,8 @@ cfg = {}
 agent_name = ""
 bot_id = ""
 _lark_client = None
+WEBHOOK_ENCRYPT_KEY = ""
+WEBHOOK_VERIFICATION_TOKEN = ""
 
 # 接入层自己防重投：报文 message_id 只在本渠道去重用，不上交编排层。
 # 飞书每条消息起独立线程处理，去重表带锁，检查与写入在临界区内完成。
@@ -280,14 +292,146 @@ def on_card_action(data):
     )
 
 
+class WebhookHandler(BaseHTTPRequestHandler):
+    """飞书 Webhook 回调：/lark 接收事件，/health 探活。"""
+
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, code, body="", ctype="text/plain; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False),
+                   "application/json; charset=utf-8")
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/health":
+            self._send(200, "ok mode=webhook")
+            return
+        if path == "/lark":
+            self._send(405, "method not allowed")
+            return
+        self._send(404, "not found")
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/lark":
+            self._send(404, "not found")
+            return
+        try:
+            self._handle_post()
+        except Exception as exc:
+            print(f"[飞书 webhook] 处理异常: {exc}", flush=True)
+            try:
+                self._send_json(200, {"code": 0})
+            except OSError:
+                pass
+
+    def _handle_post(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 2 * 1024 * 1024:
+            self._send(400, "bad request")
+            return
+        body_bytes = self.rfile.read(length)
+        try:
+            raw_text = body_bytes.decode("utf-8", errors="replace")
+            outer = json.loads(raw_text)
+        except Exception:
+            self._send(400, "bad json")
+            return
+        if not isinstance(outer, dict):
+            self._send(400, "bad json")
+            return
+
+        # URL 验证：飞书后台保存回调地址时会发，官方请求不带签名头。
+        verify_payload = decrypt_url_verification(WEBHOOK_ENCRYPT_KEY, outer)
+        if verify_payload is not None:
+            if not verify_token(verify_payload, WEBHOOK_VERIFICATION_TOKEN):
+                self._send(403, "forbidden")
+                return
+            print("[飞书 webhook] URL 验证通过", flush=True)
+            self._send_json(200, {"challenge": verify_payload.get("challenge", "")})
+            return
+
+        # 事件与卡片回传：必须用原始 body 验签，再解密。
+        timestamp = self.headers.get("X-Lark-Request-Timestamp", "")
+        nonce = self.headers.get("X-Lark-Request-Nonce", "")
+        signature = self.headers.get("X-Lark-Signature", "")
+        if not verify_signature(timestamp, nonce, signature,
+                                WEBHOOK_ENCRYPT_KEY, body_bytes):
+            print("[飞书 webhook] 签名校验失败", flush=True)
+            self._send(403, "forbidden")
+            return
+
+        if "encrypt" in outer:
+            if not WEBHOOK_ENCRYPT_KEY:
+                self._send(403, "forbidden")
+                return
+            try:
+                payload = json.loads(decrypt_event(WEBHOOK_ENCRYPT_KEY, outer.get("encrypt", "")))
+            except Exception as exc:
+                print(f"[飞书 webhook] 解密失败: {exc}", flush=True)
+                self._send(400, "bad encrypt")
+                return
+        else:
+            payload = outer
+        if not isinstance(payload, dict):
+            self._send(400, "bad payload")
+            return
+        if not verify_token(payload, WEBHOOK_VERIFICATION_TOKEN):
+            self._send(403, "forbidden")
+            return
+
+        header = payload.get("header") or {}
+        event_type = header.get("event_type") or ""
+        if event_type == "im.message.receive_v1":
+            on_message(to_message_data(payload))
+            self._send_json(200, {"code": 0})
+            return
+        if event_type == "card.action.trigger":
+            data = to_card_data(payload)
+            threading.Thread(target=_handle_card_action, args=(data,), daemon=True).start()
+            self._send_json(200, {"toast": {"type": "info", "content": "已收到"}})
+            return
+        self._send_json(200, {"code": 0})
+
+
+def _resolve_mode(raw):
+    value = (raw or "").strip().lower()
+    if value in ("", "ws", "websocket", "long", "long-connection", "长连接"):
+        return "ws"
+    if value in ("webhook", "callback", "http", "回调"):
+        return "webhook"
+    if value in ("both", "dual", "双模式"):
+        return "both"
+    return ""
+
+
 def main():
     global cfg, agent_name, bot_id, _lark_client
+    global WEBHOOK_ENCRYPT_KEY, WEBHOOK_VERIFICATION_TOKEN
     load_dotenv("/etc/nopass-agent/env")
 
     app_id = os.getenv("FEISHU_APP_ID", "").strip()
     app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
     if not (app_id and app_secret):
-        print("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET，无法建立长连接。")
+        print("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET，无法启动飞书连接器。")
+        return 1
+
+    mode = _resolve_mode(os.getenv("FEISHU_MODE", "ws"))
+    if not mode:
+        print("FEISHU_MODE 只支持 ws / webhook / both。")
         return 1
 
     cfg = load_config()
@@ -300,22 +444,56 @@ def main():
     bot_id = app_id
     _lark_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
 
-    event_handler = (
-        lark.EventDispatcherHandler.builder("", "")
-        .register_p2_im_message_receive_v1(on_message)
-        .register_p2_card_action_trigger(on_card_action)
-        .build()
-    )
+    webhook_host = "127.0.0.1"
+    webhook_port = 9001
+    if mode in ("webhook", "both"):
+        WEBHOOK_ENCRYPT_KEY = os.getenv("FEISHU_ENCRYPT_KEY", "").strip()
+        WEBHOOK_VERIFICATION_TOKEN = os.getenv("FEISHU_VERIFICATION_TOKEN", "").strip()
+        if not WEBHOOK_ENCRYPT_KEY:
+            print("Webhook 模式缺少 FEISHU_ENCRYPT_KEY，无法验签。")
+            return 1
+        webhook_host = os.getenv("FEISHU_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        try:
+            webhook_port = int(os.getenv("FEISHU_WEBHOOK_PORT", "9001") or "9001")
+        except ValueError:
+            print("FEISHU_WEBHOOK_PORT 不是合法端口。")
+            return 1
 
-    ws_client = lark.ws.Client(
-        app_id,
-        app_secret,
-        event_handler=event_handler,
-        log_level=lark.LogLevel.INFO,
-    )
+    ws_client = None
+    if mode in ("ws", "both"):
+        event_handler = (
+            lark.EventDispatcherHandler.builder("", "")
+            .register_p2_im_message_receive_v1(on_message)
+            .register_p2_card_action_trigger(on_card_action)
+            .build()
+        )
+        ws_client = lark.ws.Client(
+            app_id,
+            app_secret,
+            event_handler=event_handler,
+            log_level=lark.LogLevel.INFO,
+        )
 
-    print("飞书长连接启动中…", flush=True)
-    ws_client.start()
+    if mode == "ws":
+        print("飞书长连接启动中…", flush=True)
+        ws_client.start()
+        return 0
+
+    if mode == "both":
+        def _run_ws():
+            print("飞书长连接启动中…", flush=True)
+            try:
+                ws_client.start()
+            except Exception as exc:
+                print(f"[飞书] 长连接线程异常: {exc}", flush=True)
+        threading.Thread(target=_run_ws, name="feishu-ws", daemon=True).start()
+
+    server = ThreadingHTTPServer((webhook_host, webhook_port), WebhookHandler)
+    print(f"飞书 Webhook 启动中 {webhook_host}:{webhook_port} path=/lark mode={mode}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
     return 0
 
 
