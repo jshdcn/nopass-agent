@@ -29,12 +29,14 @@ import time
 
 import requests
 
-from config import load_config
+from config import load_profile_config
 
-CHAT_SYSTEM_PROMPT = (
-    "你是一个自然、友好、简洁的通用聊天助手。\n"
-    "需要观察服务器或提议运维动作时，调用提供的工具，不要输出斜杠命令文本。\n"
-)
+CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手。\n"
+
+# 仅在当前 profile 确实开了对应能力时才追加的提示，避免普通用户被模型提示
+# 自己去用不存在的工具或 /sys 通道。
+TOOLS_PROMPT = "需要观察服务器或提议运维动作时，调用提供的工具，不要输出斜杠命令文本。\n"
+SHELL_PROMPT = "当前用户可使用 /sys <命令> 执行 shell，以及 /sethome、/update、/status 运维命令。\n"
 
 # 原生 Function calling 工具表。probe 不设命令白名单：
 # 能力边界由账号权限（动态用户、只读文件系统）与网络权限（独立 netns）兜底。
@@ -105,20 +107,36 @@ CHANNEL_KEYS = {
 }
 
 
-def build_system_prompt(agent_name=None, channel=None, sender=None):
-    """构造 system prompt：基础人设 + 运行时上下文。
+def configured_tools(cfg):
+    """按当前 profile 的 AGENT_TOOLS 过滤工具表；未配置则没有工具。"""
+    raw = str((cfg or {}).get("AGENT_TOOLS") or "")
+    names = {
+        part.strip().lower()
+        for part in raw.replace(",", " ").split()
+        if part.strip()
+    }
+    return [t for t in TOOLS if t["function"]["name"].lower() in names]
 
-    agent_name / channel / sender 都由接入层（adapter）传入，代码里不写死；
-    哪个为空就不加哪句，避免引入不存在的身份信息。
+
+def build_system_prompt(agent_name=None, channel=None, sender=None,
+                        system_prompt=None, has_tools=False, has_shell=False):
+    """构造 system prompt：人设 + 按当前 profile 能力追加的提示 + 运行时上下文。
+
+    AI_SYSTEM_PROMPT 为空时用内置通用聊天人设；只有确实配置了工具或
+    AGENT_ALLOW_SHELL=true 的 profile，才提示模型工具或 /sys 通道的存在。
     """
-    parts = [CHAT_SYSTEM_PROMPT]
+    parts = [((system_prompt or "").strip() or CHAT_SYSTEM_PROMPT).strip()]
+    if has_tools:
+        parts.append(TOOLS_PROMPT.strip())
+    if has_shell:
+        parts.append(SHELL_PROMPT.strip())
     if agent_name:
         parts.append(f"你的名字是「{agent_name}」。")
     if channel:
         parts.append(f"你当前通过{channel}与用户对话。")
     if sender:
         parts.append(f"对方标识：{sender}。")
-    return "".join(parts)
+    return "\n".join(p for p in parts if p) + "\n"
 
 
 def _sys_shell(cmd, ctx):
@@ -507,7 +525,9 @@ def chat(history, cfg, mock, allow_tools=True):
         return {"role": "assistant",
                 "content": "未配置 AI_BASE_URL / AI_API_KEY / AI_MODEL，请用 --mock 运行，或在 .env 配好。"}
 
-    tools = TOOLS if allow_tools else None
+    tools = configured_tools(cfg) if allow_tools else None
+    if not tools:
+        tools = None
     quota_msg = ""
     last_err = ""
     for idx, (base, model, key) in enumerate(chain):
@@ -547,7 +567,8 @@ def main():
     from orchestrator import respond, texts
 
     mock = "--mock" in sys.argv
-    cfg = load_config()
+    # 本机交互是管理员通道，默认按 hand profile 读取模型/工具配置
+    cfg = load_profile_config(os.getenv("NOPASS_PROFILE") or "hand")
     # 本机交互模式：终端里的人就是服务器本人，/sys 免白名单
     ctx = {
         "cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True,

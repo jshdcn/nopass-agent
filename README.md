@@ -48,12 +48,20 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`；
   `uid` 是渠道用户标识：飞书 `open_id`、企微 `userid`；
   钉钉 `senderStaffId` 只在企业内唯一，写成 `<senderCorpId>:<senderStaffId>`（不用加密的 `sender_id` 兜底）。
-- `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`，
-  覆盖全局 `/etc/nopass-agent/env`；`AGENT_ALLOW_SHELL=true` 才开放 `/sys` 等执行类命令
-  （默认关闭）。
-- 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键，模型与人设配置取
-  profile 覆盖后的值。未映射或拿不到用户身份的平台测试/探活流量不进任何 profile，
-  由 adapter 按渠道协议直接确认或忽略。
+- `/etc/nopass-agent/env`：全局共享配置，放渠道凭据、监听/进程配置、超时/重试等非敏感项；
+  所有 profile 默认继承，profile 需要时可以覆盖。
+- `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`。
+  **私有配置不从全局继承**：模型配置（`AI_BASE_URL`、`AI_MODEL`、`AI_BACKUP_*`、`AI_BACKUP2_*`）、
+  各类 API key（`AI_API_KEY`、`AI_BACKUP_API_KEY`、`AI_BACKUP2_API_KEY`、`GOOGLE_API_KEY`、
+  `RAG_API_KEY`）、`AI_SYSTEM_PROMPT`、`AGENT_TOOLS`、`AGENT_ALLOW_SHELL` 都只读当前 profile
+  的 env；没配就是空/默认值，不会用到 `hand` 的模型或额度。
+- `AGENT_TOOLS` 按 profile 配置模型 Function calling 工具列表（逗号或空格分隔，如
+  `probe,propose`），默认空=不开放工具；与 `AGENT_ALLOW_SHELL` 解耦：`probe` 是否可用只看
+  `AGENT_TOOLS`，`AGENT_ALLOW_SHELL=true` 只管 `/sys` 等命令通道（默认关闭）。
+- 系统提示词按 profile 生成：`AI_SYSTEM_PROMPT` 为空时用通用聊天人设；只有配置了
+  `AGENT_TOOLS` 才追加工具说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明。
+- 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
+  用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
 
 ## 构建
 

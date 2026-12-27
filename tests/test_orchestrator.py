@@ -25,6 +25,10 @@ sys.path.insert(0, SRC)
 if "config" not in sys.modules:
     _stub = types.ModuleType("config")
     _stub.load_config = lambda: {}
+    _stub.load_profile_config = lambda *_a, **_k: {}
+    _stub.profile_allows_shell = lambda cfg: str(
+        (cfg or {}).get("AGENT_ALLOW_SHELL") or "").strip().lower() in (
+            "1", "true", "yes", "on")
     sys.modules["config"] = _stub
 
 import orchestrator as O
@@ -61,7 +65,8 @@ def reset():
 
 def ctx(**kw):
     base = {
-        "cfg": {}, "mock": True, "channel": "飞书", "chat_id": "oc_1",
+        "cfg": {"AGENT_TOOLS": "probe,propose"}, "mock": True,
+        "channel": "飞书", "chat_id": "oc_1",
         "sender": "u1", "allow_shell": True, "local_trust": True,
     }
     base.update(kw)
@@ -630,7 +635,7 @@ O.chat = push_loop
 real_home = O._load_home
 O._load_home = lambda: {"name": "飞书", "chat_id": "oc_1"}
 try:
-    r = O.push("查一下内存", {})
+    r = O.push("查一下内存", {"AGENT_TOOLS": "probe,propose"})
 finally:
     O._load_home = real_home
 check("push 走工具回环不静默丢", len(r) == 1 and r[0]["text"] == "内存充足", r)

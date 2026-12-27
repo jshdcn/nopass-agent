@@ -41,10 +41,13 @@ import urllib.error
 import urllib.request
 import uuid
 
+from config import profile_allows_shell
 from nopass_agent import (
     HOME_FILE,
+    TOOLS,
     build_system_prompt,
     chat,
+    configured_tools,
     _load_home,
     _run_cmd,
     _sandbox_shell,
@@ -227,6 +230,10 @@ def _system_prompt(key, ctx):
         agent_name=(cfg.get("AI_NAME") or "").strip() or None,
         channel=ctx.get("channel"),
         sender=ctx.get("sender"),
+        system_prompt=(cfg.get("AI_SYSTEM_PROMPT") or "").strip() or None,
+        has_tools=bool(configured_tools(cfg)),
+        has_shell=bool(ctx.get("allow_shell") or ctx.get("local_trust")
+                       or profile_allows_shell(cfg)),
     )
     ext = extension()
     hook = getattr(ext, "context", None) if ext is not None else None
@@ -315,18 +322,42 @@ def _normalize_propose(cmd):
     return (COMMAND_PREFIX + " " + c).strip()
 
 
+KNOWN_TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
+
+
+def _allowed_tools(ctx):
+    """当前 profile 通过 AGENT_TOOLS 配置开放的工具名集合；与 allow_shell 无关。"""
+    return {t["function"]["name"] for t in configured_tools(ctx.get("cfg") or {})}
+
+
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
     最多 6 轮总调用：前 5 轮允许工具，最后 1 轮关闭工具保证产摘要。
+    工具列表只取当前 profile 的 AGENT_TOOLS 配置，默认空=不开放；与 allow_shell
+    （/sys 命令通道权限）互相独立。未配工具的 profile 不拿工具列表，也不执行任何
+    模型返回的 tool_calls。
     persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
     propose 回 tool 错误、不渲染卡片。
     """
     key = _session_key(ctx)
+    allowed_tools = _allowed_tools(ctx)
+    tools_ok = bool(allowed_tools)
     for rnd in range(MAX_TOOL_ROUNDS):
-        allow_tools = rnd < MAX_TOOL_ROUNDS - 1
+        allow_tools = tools_ok and rnd < MAX_TOOL_ROUNDS - 1
         raw = _as_message(chat_message(
             messages, ctx["cfg"], ctx.get("mock", False), allow_tools=allow_tools))
+        if not tools_ok:
+            # 未配置工具的 profile：不保存、不执行模型返回的 tool_calls（双保险），
+            # 避免留下没有 tool 回执的悬空 tool_calls 历史。
+            content = (raw.get("content") or "").strip()
+            if raw.get("tool_calls") and not content:
+                content = "当前 profile 未开放工具调用"
+            msg = {"role": "assistant", "content": content}
+            messages.append(msg)
+            if persist:
+                _append_message(key, msg)
+            return [text(content)]
         msg = {"role": "assistant", "content": raw.get("content")}
         if raw.get("tool_calls"):
             msg["tool_calls"] = raw["tool_calls"]
@@ -342,6 +373,15 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
             if idx > 0:
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": "本轮不支持并行调用"}
+                messages.append(tool_msg)
+                if persist:
+                    _append_message(key, tool_msg)
+                continue
+            if name not in KNOWN_TOOL_NAMES or name not in allowed_tools:
+                receipt = (f"未知工具：{name}" if name not in KNOWN_TOOL_NAMES
+                           else f"工具 {name} 未在当前 profile 开放")
+                tool_msg = {"role": "tool", "tool_call_id": call_id,
+                            "content": receipt}
                 messages.append(tool_msg)
                 if persist:
                     _append_message(key, tool_msg)
@@ -431,9 +471,14 @@ def push(prompt, cfg, agent_name=""):
     home = _load_home() or {}
     channel = home.get("name") or "定时任务"
     chat_id = home.get("chat_id") or ""
-    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id}
+    ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id,
+           "allow_shell": profile_allows_shell(cfg)}
     messages = [
-        {"role": "system", "content": build_system_prompt(agent_name=agent_name, channel=channel)},
+        {"role": "system", "content": build_system_prompt(
+            agent_name=agent_name, channel=channel,
+            system_prompt=(cfg.get("AI_SYSTEM_PROMPT") or "").strip() or None,
+            has_tools=bool(configured_tools(cfg)),
+            has_shell=profile_allows_shell(cfg))},
         {"role": "user", "content": prompt},
     ]
     return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)

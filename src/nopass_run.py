@@ -42,13 +42,14 @@ def main(argv):
 
     from dotenv import load_dotenv
     load_dotenv(ENV_PATH)
-    from config import load_config
+    from config import load_profile_config
     from deliver import deliver
     from orchestrator import push, texts
     from nopass_agent import _load_home
 
-    cfg = load_config()
-    actions = push(prompt, cfg, os.getenv("AI_NAME", "").strip())
+    # 定时任务属于管理员通道，默认按 hand profile 读取模型/工具配置
+    cfg = load_profile_config(os.getenv("NOPASS_PROFILE") or "hand")
+    actions = push(prompt, cfg, (cfg.get("AI_NAME") or "").strip())
     out = texts(actions)
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
