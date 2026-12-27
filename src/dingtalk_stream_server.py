@@ -67,8 +67,10 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         if not _seen.first_seen(msg_id):
             return AckMessage.STATUS_OK, "OK"
 
-        # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议确认即可
-        sender = (incoming.sender_staff_id or incoming.sender_id or "").strip()
+        # senderStaffId 是企业内员工 staffId；sender_id 是钉钉加密的机器人侧标识
+        # （$:LWCP_v1:$...），两者不是同一值域，不能互相兜底。
+        # 拿不到 senderStaffId（含平台测试/探活流量）不进任何 profile，按协议确认即可
+        sender = (incoming.sender_staff_id or "").strip()
         if not sender:
             return AckMessage.STATUS_OK, "OK"
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, self.bot_id, sender)
