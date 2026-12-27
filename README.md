@@ -12,17 +12,20 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 2. **模型只通过原生 Function calling 触发执行**：`probe` 在账号权限与网络权限两层硬隔离下观测服务器，
    `propose` 渲染确认卡片由人审批；人发 IM 的 `/sys` 等带外命令在入口处硬编码匹配。
    聊天通道本身不直接执行，模型也不输出斜杠命令文本。
-3. **全部出站长连接**：企微 WS / 钉钉 Stream / 飞书 WebSocket，无公网入口、无回调加解密。
+3. **出站优先走长连接**：企微 WS / 钉钉 Stream / 飞书 WebSocket，无公网入口；唯一例外是
+   微信服务号——平台只支持公网回调 `/wechat`（安全模式验签 + 加解密），由反向代理转发到
+   本机 `127.0.0.1:9002`，验签解密后秒回 `success`，回复走客服消息接口。
 4. **调度用系统 cron**（`/etc/cron.d/` + `CRON_TZ=Asia/Shanghai`），不自造调度器。
 
 ## 包结构
 
 | deb | 内容 |
 |---|---|
-| `python3-nopass-agent` | 主体：chat 核心、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、三端共用的报文去重 `dedup` |
+| `python3-nopass-agent` | 主体：chat 核心、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、各渠道共用的报文去重 `dedup` |
 | `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
 | `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
 | `python3-nopass-agent-connector-feishu` | 飞书 WebSocket adapter + systemd unit |
+| `python3-nopass-agent-connector-wechat` | 微信服务号回调 adapter（`/wechat`）+ systemd unit |
 
 连接器精确依赖主体版本。依赖的第三方 SDK（dingtalk-stream、lark-oapi、wecom-aibot 等）
 同样以 deb 装进 `/usr/lib/python3/dist-packages`，全部由 dpkg 管理，无 venv、无 pip。
@@ -46,9 +49,10 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 服务身份执行，隔离靠配置表而不是系统权限。
 
 - `/etc/nopass-agent/profiles.map`：每行 `channel bot_id uid profile`，`#` 注释。
-  `channel` 取 `feishu` / `dingtalk` / `wecom`（也认 飞书 / 钉钉 / 企业微信）；
-  `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`；
-  `uid` 是渠道用户标识：飞书 `open_id`、企微 `userid`；
+  `channel` 取 `feishu` / `dingtalk` / `wecom` / `wechat`（也认 飞书 / 钉钉 / 企业微信 / 微信服务号）；
+  `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`、
+  微信服务号 `WECHAT_APP_ID`；
+  `uid` 是渠道用户标识：飞书 `open_id`、企微 `userid`、微信服务号 `openid`；
   钉钉 `senderStaffId` 只在企业内唯一，写成 `<senderCorpId>:<senderStaffId>`（不用加密的 `sender_id` 兜底）。
 - `/etc/nopass-agent/env`：全局共享配置，放渠道凭据、监听/进程配置、超时/重试等非敏感项；
   所有 profile 默认继承，profile 需要时可以覆盖。
@@ -71,6 +75,17 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   没有对应权限就不出现。
 - 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
+- **自动建 profile（仅微信服务号）**：全局 env 里设 `PROFILE_AUTO_CREATE=wechat` 后，
+  陌生用户关注（`subscribe`）或发第一条消息时，adapter 把 `PROFILE_TEMPLATE_PATH`
+  （默认 `/etc/nopass-agent/profile.template.env`）原样复制为
+  `/etc/nopass-agent/profiles/auto-<哈希>.env` 并追加一行映射；profile 名取
+  `sha256(channel/bot_id/uid)` 前 16 位，不落原始 openid 到文件名。所有用户（含管理员）
+  同一套模板、同一套能力，不因身份给特殊权限。模板缺失或为空时不创建、不写映射。
+- **取关即删**：收到 `unsubscribe` 后异步删除该用户的映射行与自动创建的 profile 文件，
+  并清掉该会话的会话历史与待确认命令（手工映射到既有 profile 的用户只删映射与会话历史，
+  不删共用 profile 文件）。微信要求 5 秒内响应，adapter 先回 `success` 再清理。
+- 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限
+  （如 `chown root:<服务账号>` 后目录 770、`profiles.map` 660），否则创建会失败。
 - 本机 REPL 和定时任务没有 IM 身份，必须显式指定 profile，不再默认任何 profile：
   本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`；`--mock` 只把聊天改为本地回声，
   不跳过 profile 和权限，`/sys` 仍只看该 profile 的 `AGENT_ALLOW_SHELL`；
@@ -104,14 +119,15 @@ sudo apt-get install -y ./dist/nopass-agent-plugin-<插件名>_<版本>_all.deb
 
 ## 安装后配置
 
-deb 只铺代码、上游 SDK 和 unit，不含凭据与映射表。装完从样例落地三份配置，样例在
+deb 只铺代码、上游 SDK 和 unit，不含凭据与映射表。装完从样例落地四份配置，样例在
 `/usr/share/doc/python3-nopass-agent/examples/`。
 
 | 样例 | 目标位置 | 内容 |
 |---|---|---|
-| `env.example` | `/etc/nopass-agent/env` | 全局渠道凭据与共享运行项 |
+| `env.example` | `/etc/nopass-agent/env` | 全局渠道凭据与共享运行项（含 `PROFILE_AUTO_CREATE`） |
 | `profiles.map.example` | `/etc/nopass-agent/profiles.map` | `channel bot_id uid profile` 映射 |
 | `profile.env.example` | `/etc/nopass-agent/profiles/<profile>.env` | 单 profile 模型链、备选与执行开关 |
+| `profile.template.env.example` | `/etc/nopass-agent/profile.template.env` | 自动创建 profile 时复制的模板 |
 
 落地步骤：
 
@@ -120,6 +136,7 @@ sudo mkdir -p /etc/nopass-agent/profiles /var/lib/nopass-agent
 sudo cp /usr/share/doc/python3-nopass-agent/examples/env.example /etc/nopass-agent/env
 sudo cp /usr/share/doc/python3-nopass-agent/examples/profiles.map.example /etc/nopass-agent/profiles.map
 sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.env.example /etc/nopass-agent/profiles/hand.env
+sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.template.env.example /etc/nopass-agent/profile.template.env
 ```
 
 编辑填值（样例占位一律 `CHANGE_ME`）：
@@ -135,7 +152,7 @@ sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.env.example /etc/no
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now nopass-agent nopass-agent-dingtalk nopass-agent-feishu
+systemctl enable --now nopass-agent nopass-agent-dingtalk nopass-agent-feishu nopass-agent-wechat
 ```
 
 - 主渠道：在 IM 会话里发 `/sethome` 登记当前会话，定时任务推送与运维消息发到这里。
@@ -174,12 +191,12 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 需要的话请自行实装验证。
 
 流程顺序：打包 → apt 装运行时依赖 → `dpkg -i` 实装 → 安装后导入自检（系统 Python
-下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 可导入）→ 跑全部离线回归 →
-只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与三个 systemd unit 是否随包就位
+下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 与微信加解密模块可导入）→ 跑全部离线回归 →
+只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与四个 systemd unit 是否随包就位
 → 上传 artifact。
 
 - `release-debs.yml` — 只认 `v*` tag 或手动指定一个已存在的 tag：同样的打包步骤，另加
-  `SHA256SUMS`，四个核心 deb（以及`packaging/plugins.json`清单打出的插件 deb）与校验文件
+  `SHA256SUMS`，五个核心 deb（以及`packaging/plugins.json`清单打出的插件 deb）与校验文件
   一起发布到Release资产；同名release已存在时追加覆盖。
 
 发版：
@@ -190,7 +207,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 
 版本号规则：
 
-- **正式发布**：`release-debs.yml` 从 tag 剥掉前导 `v` 传入 `NOPASS_VER`（`v0.1.0-2` → `0.1.0-2`），四个包的版本号与连接器 `deps` 互锁都取这个值
+- **正式发布**：`release-debs.yml` 从 tag 剥掉前导 `v` 传入 `NOPASS_VER`（`v0.1.0-2` → `0.1.0-2`），五个包的版本号与连接器 `deps` 互锁都取这个值
 - **开发快照包**（CI / 自测）：不传 `NOPASS_VER`，打包器派生 `BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希`，如 `0.1.0-2~dev.20261227031500.abc1234`；`~` 让快照按 Debian 规则排在上一个正式版之后、`BASE_VER` 之前，UTC时间串按秒递增保证后打的号更大，短哈希用于回溯提交
 - 同一个上游重打（打包修复、上游未变）只增修订号：`0.1.0-1` → `0.1.0-2`；上游有改动再增上游版本
 - 快照号严格低于同基线的正式版：例如 `0.1.0-1 < 0.1.0-2~dev.<时间>.<哈希> < 0.1.0-2`。因此每次发完正式版后，要把 main 上的 `BASE_VER` 升到下一个计划发布的版本，否则下一轮 develop 快照会低于已安装的正式版
@@ -204,13 +221,13 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   - 未安装的连接器不装，Release 里没有它的资产也不影响；已安装连接器缺资产则中止，避免主体升级后连接器的同版本依赖失配
   - 同时查询本机已安装的 `nopass-agent-plugin-*`，只挑这些已安装包在 Release 里对应架构、且版本不同的插件 deb；未安装插件即使有资产也不动，同版本跳过
   - 每个选中包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
-  - 主体、已安装连接器与选中的插件包一起校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
+  - 主体、已安装连接器与选中的插件包一起校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启四个连接器
   - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
   - 安装带 `--allow-downgrades`，这样从 develop 快照切回当前已发布的旧版 release 时不会被 apt 拒绝（下一次正式版发布后，正式版版本号已高于快照，不再需要降级）
 - `UPDATE_CHANNEL=develop`：拉 `main` 分支最新源码编译。
   - 源码检出目录 `/var/lib/nopass-agent/repo`：没有就 `git clone --depth 1 --branch main`，已有就重置 origin 后 `fetch --depth 1 origin main` 并强制切到 `FETCH_HEAD`
-  - 调用 `packaging/build_debs.py` 在服务器上打出四个快照版 deb（并按仓库插件打包清单打出插件deb），留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
-  - 编译成功后安装主体 + 本机已安装连接器 + 本机已安装插件的 deb；未安装连接器和未安装插件都不装；同样延迟 5 秒 `daemon-reload` + 重启三个连接器；任一阶段失败即中止，不进入下一步
+  - 调用 `packaging/build_debs.py` 在服务器上打出五个快照版 deb（并按仓库插件打包清单打出插件deb），留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
+  - 编译成功后安装主体 + 本机已安装连接器 + 本机已安装插件的 deb；未安装连接器和未安装插件都不装；同样延迟 5 秒 `daemon-reload` + 重启四个连接器；任一阶段失败即中止，不进入下一步
 - `UPDATE_CHANNEL` 其它值直接报错，不访问网络、不改动本机。
 
 公开仓库匿名读即可；机器在共享出口 IP 上时匿名 API 额度（60 次/小时）可能被打满，
@@ -286,7 +303,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   （卡片展示与 main 一致的带前缀完整命令，如 `/sys df -h`、`/status`），
   人点接受后走 `match_command` 执行并回显。
   支持一条 shell 命令，或 `/sethome`、`/update`、`/status`（`/update` 耗时较长且会重启
-  三个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
+  四个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
 - 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 6 轮（前 5 轮
   允许工具、最后 1 轮关闭 `tools` 保证产摘要）；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
   `role="tool"` 回执；回灌前全局清理悬空 `tool_calls` 与孤儿 `tool`，只保留标准字段。

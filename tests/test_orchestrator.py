@@ -866,7 +866,7 @@ calls = _patch(_release(_names()))
 r = O.cmd_update()
 apt = _apt_calls(calls)
 joined = "\n".join(calls["run"])
-check("正常路径：一次 apt 装上四个包",
+check("正常路径：一次 apt 装上全部包",
       len(apt) == 1 and all(f"{p}_{_VER}_all.deb" in apt[0] for p in O.DEB_PKGS), apt[:1])
 check("正常路径：同版本重装带 --reinstall", apt and "--reinstall" in apt[0], apt[:1])
 check("release 通道允许降级，便于从 develop 切回",
@@ -876,7 +876,7 @@ check("不再从源码打包：命令里没有 git / build_debs",
       "git" not in joined and "build_debs" not in joined, joined[:200])
 check("重启仍是延迟异步执行", "sleep 5" in joined, joined[:200])
 check("结果里带版本变化与下载落点",
-      "已下载并校验 4 个包" in r and f"{_VER} -> {_VER}" in r, r)
+      f"已下载并校验 {len(O.DEB_PKGS)} 个包" in r and f"{_VER} -> {_VER}" in r, r)
 
 
 def _http_404(url, token="", accept="application/octet-stream", timeout=120):
@@ -1024,7 +1024,7 @@ def _fake_develop_run(cmd, timeout=None):
         for pkg in O.DEB_PKGS:
             with open(os.path.join(dest, f"{pkg}_{_VER}_all.deb"), "w") as fh:
                 fh.write("fake")
-        return _FakeRun(0, "四包全部完成\n", "")
+        return _FakeRun(0, "五包全部完成\n", "")
     if cmd.startswith("dpkg-query"):
         if "nopass-agent-plugin-*" in cmd:
             return _FakeRun(0, "".join(
@@ -1053,12 +1053,12 @@ check("develop 通道调用打包器从源码构建",
       and f"NOPASS_SRC={_DEVREPO}/src" in dev_joined
       and f"packaging/build_debs.py" in dev_joined, dev_joined[:500])
 check("develop 通道不访问 Release 元数据", not _dcalls["release"], _dcalls["release"])
-check("develop 通道安装本地编译出的四个包",
+check("develop 通道安装本地编译出的全部包",
       len(dev_apt) == 1 and all(pkg in dev_apt[0] for pkg in O.DEB_PKGS)
       and "--reinstall" in dev_apt[0], dev_apt[:1])
 check("develop 通道不走降级标志", dev_apt and "--allow-downgrades" not in dev_apt[0], dev_apt[:1])
 check("develop 结果带通道、编译产物与版本变化",
-      "通道: develop" in r and "已编译 main 并生成 4 个包" in r
+      "通道: develop" in r and f"已编译 main 并生成 {len(O.DEB_PKGS)} 个包" in r
       and " -> 0.1.0-2~dev.20261227100000.abc1234" in r, r)
 check("develop 重启仍是延迟异步执行", "sleep 5" in dev_joined, dev_joined[-300:])
 

@@ -88,6 +88,7 @@ CONNECTOR_PKGS = (
     "python3-nopass-agent-connector-wecom",
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
+    "python3-nopass-agent-connector-wechat",
 )
 DEB_PKGS = (CORE_PKG,) + CONNECTOR_PKGS
 # /update 双通道，由公共 env 的 UPDATE_CHANNEL 指定（默认 release）：
@@ -161,6 +162,10 @@ class MemoryStore:
 
     def history(self, key):
         return [dict(m) for m in self._dialogue.get(key, [])]
+
+    def clear(self, key):
+        """删除某个会话的全部历史（取消关注等需要删除用户信息时调用）。"""
+        self._dialogue.pop(key, None)
 
 
 _STORE = None
@@ -564,6 +569,30 @@ def _append_message(key, msg):
         _append_history(key, msg.get("role", "assistant"), msg.get("content"))
     except Exception as exc:
         print(f"[编排层] 会话历史回写失败: {exc}", flush=True)
+
+
+def purge_session(profile, channel, chat_id):
+    """删除某个会话的全部历史与待确认命令（渠道侧要求删除用户信息时调用）。
+
+    返回是否清掉了历史存储。外部存储若未实现 clear()/delete()，历史无法删除，
+    返回 False，由调用方记录告警。
+    """
+    key = _session_key({"profile": profile, "channel": channel, "chat_id": chat_id})
+    st = store()
+    fn = getattr(st, "clear", None) or getattr(st, "delete", None)
+    cleared = False
+    if callable(fn):
+        try:
+            fn(key)
+            cleared = True
+        except Exception as exc:
+            print(f"[编排层] 清除会话历史失败: {exc}", flush=True)
+    with _PENDING_LOCK:
+        for pid, item in list(_PENDING.items()):
+            if (len(item) >= 6 and item[5] == profile
+                    and item[2] == channel and item[3] == chat_id):
+                del _PENDING[pid]
+    return cleared
 
 
 def on_choice(ctx, choice_id, accept=True):
@@ -971,7 +1000,8 @@ def cmd_sethome(ctx):
 def cmd_status(ctx=None):
     lines = ["【运行状态】"]
     for cn, name in (("企微", "nopass-agent"), ("钉钉", "nopass-agent-dingtalk"),
-                     ("飞书", "nopass-agent-feishu")):
+                     ("飞书", "nopass-agent-feishu"),
+                     ("微信服务号", "nopass-agent-wechat")):
         r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
         lines.append(f"- {cn}服务: {r.stdout.strip()}")
     r = subprocess.run(
@@ -1065,7 +1095,7 @@ def _pick_assets(release):
 
     版本号由发布流水线写进文件名，这里不做任何拼接，认最新的那份 Release 自报的名字。
     包名之间本身是前缀关系，所以包名后面必须紧跟 `_`，否则 python3-nopass-agent
-    会把四个连接器包也吃进来。
+    会把各连接器包也吃进来。
     """
     picked = {}
     for asset in release.get("assets") or []:
@@ -1209,7 +1239,8 @@ def _install_debs(paths, out, allow_downgrades=False):
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。
     _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu) >/dev/null 2>&1 &")
+             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu "
+             "nopass-agent-wechat) >/dev/null 2>&1 &")
     out.append("服务将在 5 秒后重启（本条消息先送达）")
     return None
 
