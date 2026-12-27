@@ -62,9 +62,9 @@ deb 只铺代码、上游 SDK 和 unit，不含凭据与映射表。装完从样
 
 | 样例 | 目标位置 | 内容 |
 |---|---|---|
-| `env.example` | `/etc/nopass-agent/env` | 全局渠道凭据、主模型与共享运行项 |
+| `env.example` | `/etc/nopass-agent/env` | 全局渠道凭据与共享运行项 |
 | `profiles.map.example` | `/etc/nopass-agent/profiles.map` | `channel bot_id uid profile` 映射 |
-| `profile.env.example` | `/etc/nopass-agent/profiles/<profile>.env` | 单 profile 模型链与执行开关 |
+| `profile.env.example` | `/etc/nopass-agent/profiles/<profile>.env` | 单 profile 模型链、备选与执行开关 |
 
 落地步骤：
 
@@ -77,9 +77,9 @@ sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.env.example /etc/no
 
 编辑填值（样例占位一律 `CHANGE_ME`）：
 
-- `env`：填接入渠道的凭据和主模型；备选/兜底模型不用就留空注释。
+- `env`：只填接入渠道的凭据和共享运行项；模型与 API key 不要写这里。
 - `profiles.map`：每行一条映射，`bot_id` 填对应渠道凭据，`uid` 填用户标识；钉钉写成 `<corpId>:<staffId>`。
-- `profiles/<profile>.env`：模型 key 和 `AGENT_ALLOW_SHELL` 只写本文件，不从全局继承；文件名与映射最后一列一致。
+- `profiles/<profile>.env`：主模型、`AI_FALLBACKS` 备选链、`AGENT_TOOLS` 与 `AGENT_ALLOW_SHELL` 只写本文件，不从全局继承；文件名与映射最后一列一致。
 
 权限：配置文件 `root:<服务账号> 640`，`profiles/` 目录 `root:<服务账号> 750`；
 状态目录 `/var/lib/nopass-agent/` 属服务账号。服务账号以 unit 的 `User=` 为准（线上为 ubuntu）。
