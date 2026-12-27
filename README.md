@@ -67,7 +67,9 @@ python3 packaging/build_debs.py
 NOPASS_SRC=./src python3 packaging/build_debs.py
 ```
 
-产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 的下载留档在 `/var/lib/nopass-agent/debs/<tag>/`）。
+产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 的 Release 下载留档在
+`/var/lib/nopass-agent/debs/<tag>/`，develop 编译产物留档在
+`/var/lib/nopass-agent/debs/develop-<UTC时间>/`）。
 本工具**只打包、不安装**，安装是调用方的事。
 
 ## CI 与发布
@@ -102,12 +104,19 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 
 ## 升级 / 回滚
 
-`/update` 只从 GitHub Release 取**已构建好的**包，不在服务器上拉源码、不调用打包器：
+`/update` 按公共 env `/etc/nopass-agent/env` 的 `UPDATE_CHANNEL` 选择通道，默认 `release`：
 
-- 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑四个包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
-- 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
-- 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
-- 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
+- `UPDATE_CHANNEL=release`：从 GitHub Release 取**已构建好的**包，不在服务器上拉源码、不调用打包器。
+  - 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑四个包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
+  - 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
+  - 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
+  - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
+  - 安装带 `--allow-downgrades`，这样从 develop 的较高快照版本切回 release 时不会被 apt 拒绝
+- `UPDATE_CHANNEL=develop`：拉 `main` 分支最新源码编译。
+  - 源码检出目录 `/var/lib/nopass-agent/repo`：没有就 `git clone --depth 1 --branch main`，已有就重置 origin 后 `fetch --depth 1 origin main` 并强制切到 `FETCH_HEAD`
+  - 调用 `packaging/build_debs.py` 在服务器上打出四个快照版 deb，留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
+  - 编译成功后安装，同样延迟 5 秒 `daemon-reload` + 重启三个连接器；任一阶段失败即中止，不进入下一步
+- `UPDATE_CHANNEL` 其它值直接报错，不访问网络、不改动本机。
 
 公开仓库匿名读即可；机器在共享出口 IP 上时匿名 API 额度（60 次/小时）可能被打满，
 此时报 `HTTP 403（API rate limit exceeded）`，配 `GITHUB_TOKEN` 即可提高额度。
@@ -116,10 +125,10 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 手工装同一批包：
 
 ```bash
-升级：apt-get install -y --reinstall /var/lib/nopass-agent/debs/<tag>/*.deb
+升级：apt-get install -y --reinstall /var/lib/nopass-agent/debs/<tag或develop-时间>/*.deb
       → systemctl daemon-reload → restart
 回滚：apt-get install -y --allow-downgrades --reinstall \
-        /var/lib/nopass-agent/debs/<旧tag>/*.deb
+        /var/lib/nopass-agent/debs/<旧tag或develop-时间>/*.deb
 ```
 
 两个参数各管一件事，不能互相替代：
@@ -127,9 +136,8 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 - `--reinstall`：版本号相同也要重装。不带它 apt 判「已是最新」直接跳过。
 - `--allow-downgrades`：装比当前更低的版本。`-y` 下 apt 没有这个参数会直接拒绝（`E: Packages were downgraded and -y was used without --allow-downgrades`），`--reinstall` 管不到降级。
 
-`/update` 只带 `--reinstall`、故意不带 `--allow-downgrades`：它只向前装最新发布，
-万一最新发布的版本号比本机低（比如手工装过非 Release 的包），apt 会报错中止，
-不会静默把机器降下去。
+`/update` 始终带 `--reinstall`；`release` 通道另带 `--allow-downgrades` 以支持从 develop 快照切回，
+`develop` 通道只向快照版本递增安装，不带降级参数。
 
 ## Agent 参与系统管理
 
