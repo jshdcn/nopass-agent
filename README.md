@@ -288,8 +288,6 @@ python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、
 python3 tests/test_mcp_client.py       # 29 项，MCP 2026-07-28 stdio/HTTP/SSE与插件注入
 ```
 
-可选互通验证：测试环境安装官方`mcp` v2后，用`tests/test_mcp_official_sdk.py`对官方stdio和Streamable HTTP服务端各跑一遍。未安装时脚本自动跳过，不进入运行时依赖。
-
 ## 依赖的 apt 包
 
 python3 (>=3.14)、python3-dotenv、python3-requests、python3-aiohttp、
