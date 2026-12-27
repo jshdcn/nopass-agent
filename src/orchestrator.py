@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from config import profile_allows_shell
+from config import load_config, profile_allows_shell
 from nopass_agent import (
     HOME_FILE,
     TOOLS,
@@ -89,9 +89,16 @@ DEB_PKGS = (
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
 )
-# /update 只认 Release 里已构建好的包：四个 <包名>_<版本>_all.deb 与 SHA256SUMS 同在
-# 同一份 Release 上，缺一个就不装，不在机器上编译。
-RELEASE_REPO = "jshdcn/nopass-agent"
+# /update 双通道，由公共 env 的 UPDATE_CHANNEL 指定（默认 release）：
+# - release：从 GitHub Release 拉已构建包，四个 <包名>_<版本>_all.deb 与 SHA256SUMS 同在
+#   同一份 Release 上，缺一个就不装，校验摘要后安装；
+# - develop：拉 main 分支最新源码，在服务器上调用 packaging/build_debs.py 编译成 deb 后安装。
+UPDATE_REPO = "jshdcn/nopass-agent"
+UPDATE_GIT_URL = f"https://github.com/{UPDATE_REPO}.git"
+UPDATE_BRANCH = "main"
+UPDATE_DIR = "/var/lib/nopass-agent/repo"
+UPDATE_CHANNELS = ("release", "develop")
+RELEASE_REPO = UPDATE_REPO
 RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases"
 RELEASE_SUMS = "SHA256SUMS"
 
@@ -1064,14 +1071,49 @@ def _parse_sums(raw):
     return sums
 
 
-def cmd_update():
-    """从 GitHub Release 取已构建的 deb -> 校验 sha256 -> 安装 -> 延迟重启。
+def _local_debs(dest):
+    """从本地打包目录按 <包名>_<版本>_all.deb 挑包，返回 {包名: 路径}。"""
+    picked = {}
+    for path in glob.glob(os.path.join(dest, "*.deb")):
+        name = os.path.basename(path)
+        for pkg in DEB_PKGS:
+            if pkg not in picked and re.fullmatch(re.escape(pkg) + r"_.+_all\.deb", name):
+                picked[pkg] = path
+    return picked
 
-    不在机器上拉源码、不调用打包器：机器装上的字节和 Release 上的字节必须一致。
-    """
-    out = []
-    # 公开仓库匿名读即可；配了 GITHUB_TOKEN 只是抬高 API 额度（留作切回私有仓库的开关）。
-    token = (os.getenv("GITHUB_TOKEN") or "").strip()
+
+def _install_debs(paths, out, allow_downgrades=False):
+    """安装给定 deb 并延迟重启；成功返回 None，失败返回错误文案。"""
+    before = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
+    before_ver = (before.stdout or "").strip() or "未安装"
+
+    # 同版本号重装时 apt 会判「已是最新」直接跳过，必须 --reinstall，
+    # 否则 /update 报成功但机器上什么都没换。release 通道允许降级，
+    # 否则从 develop 快照包切回 release 时会因版本号更高被 apt 拒绝。
+    opts = "-y --reinstall --no-install-recommends"
+    if allow_downgrades:
+        opts += " --allow-downgrades"
+    r = _run_cmd(
+        f"sudo apt-get install {opts} "
+        + " ".join(shlex.quote(p) for p in paths),
+        timeout=600,
+    )
+    if r.returncode != 0:
+        return "安装失败：\n" + (r.stderr or r.stdout)[-800:]
+    after = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
+    after_ver = (after.stdout or "").strip() or "未知"
+    out.append(f"已安装 {len(paths)} 个包：{before_ver} -> {after_ver}")
+
+    # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
+    # 让本条回复先送达，5 秒后服务再重启。
+    _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
+             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu) >/dev/null 2>&1 &")
+    out.append("服务将在 5 秒后重启（本条消息先送达）")
+    return None
+
+
+def _update_from_release(out, token=""):
+    """release 通道：GitHub Release 取已构建 deb -> 校验 sha256 -> 安装。"""
     try:
         release = _release_json(token)
     except _ReleaseError as exc:
@@ -1124,30 +1166,92 @@ def cmd_update():
             fh.write(data)
         paths.append(path)
     out.append(f"已下载并校验 {len(paths)} 个包 -> {dest}")
-
-    before = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
-    before_ver = (before.stdout or "").strip() or "未安装"
-
-    # 同版本号重装时 apt 会判「已是最新」直接跳过，必须 --reinstall，
-    # 否则 /update 报成功但机器上什么都没换。
-    r = _run_cmd(
-        "sudo apt-get install -y --reinstall --no-install-recommends "
-        + " ".join(shlex.quote(p) for p in paths),
-        timeout=600,
-    )
-    if r.returncode != 0:
-        return "安装失败：\n" + (r.stderr or r.stdout)[-800:]
-    after = _run_cmd("dpkg-query -W -f='${Version}' python3-nopass-agent", timeout=60)
-    after_ver = (after.stdout or "").strip() or "未知"
-    out.append(f"已安装 {len(paths)} 个包：{before_ver} -> {after_ver}")
-
-    # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
-    # 让本条回复先送达，5 秒后服务再重启。
-    _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu) >/dev/null 2>&1 &")
-    out.append("服务将在 5 秒后重启（本条消息先送达）")
+    err = _install_debs(paths, out, allow_downgrades=True)
+    if err:
+        return err
     return "\n".join(out)
 
+
+def _update_from_develop(out, token=""):
+    """develop 通道：拉 main 最新源码 -> 编译成 deb -> 安装。"""
+    repo_url = UPDATE_GIT_URL
+    if token:
+        repo_url = f"https://x-access-token:{token}@github.com/{UPDATE_REPO}.git"
+    qrepo = shlex.quote(UPDATE_DIR)
+    qurl = shlex.quote(repo_url)
+    if not os.path.isdir(os.path.join(UPDATE_DIR, ".git")):
+        os.makedirs(os.path.dirname(UPDATE_DIR), exist_ok=True)
+        r = _run_cmd(
+            f"git clone --depth 1 --single-branch --branch {UPDATE_BRANCH} "
+            f"{qurl} {qrepo}",
+            timeout=600,
+        )
+        if r.returncode != 0:
+            return "clone 失败：\n" + (r.stderr or r.stdout)[-800:]
+        out.append(f"已 clone {UPDATE_BRANCH} 分支")
+    else:
+        # 旧包 clone 时可能把过期 PAT 内嵌进 origin URL，pull 会直接 401/403；
+        # 每次更新前按当前策略重设 origin，避免卡在旧凭据上。
+        _run_cmd(f"git -C {qrepo} remote set-url origin {qurl}", timeout=60)
+        r = _run_cmd(
+            f"git -C {qrepo} fetch --depth 1 origin {UPDATE_BRANCH}", timeout=300
+        )
+        if r.returncode != 0:
+            return f"拉取 {UPDATE_BRANCH} 失败：\n" + (r.stderr or r.stdout)[-800:]
+        r = _run_cmd(
+            f"git -C {qrepo} checkout -f -B {UPDATE_BRANCH} FETCH_HEAD", timeout=60
+        )
+        if r.returncode != 0:
+            return "更新工作区失败：\n" + (r.stderr or r.stdout)[-800:]
+        r = _run_cmd(f"git -C {qrepo} rev-parse --short HEAD", timeout=30)
+        out.append(
+            f"已更新 {UPDATE_BRANCH} 分支: " + ((r.stdout or "").strip() or "未知提交")
+        )
+
+    stamp = time.strftime("develop-%Y%m%d-%H%M%S", time.gmtime())
+    dest = os.path.join(DEB_OUT, stamp)
+    os.makedirs(dest, exist_ok=True)
+    src_dir = os.path.join(UPDATE_DIR, "src")
+    builder = os.path.join(UPDATE_DIR, "packaging", "build_debs.py")
+    # 清掉可能从进程环境继承的 NOPASS_VER，让打包器按快照号生成递增版本。
+    r = _run_cmd(
+        "env -u NOPASS_VER "
+        f"NOPASS_SRC={shlex.quote(src_dir)} NOPASS_OUT={shlex.quote(dest)} "
+        f"/usr/bin/python3 {shlex.quote(builder)}",
+        timeout=900,
+    )
+    if r.returncode != 0:
+        return "打包失败：\n" + (r.stderr or r.stdout)[-800:]
+    picked = _local_debs(dest)
+    missing = [pkg for pkg in DEB_PKGS if pkg not in picked]
+    if missing:
+        return (
+            "打包不完整，缺少：" + "、".join(missing)
+            + "\n" + (r.stdout or "")[-400:]
+        )
+    out.append(f"已编译 {UPDATE_BRANCH} 并生成 {len(picked)} 个包 -> {dest}")
+    err = _install_debs([picked[pkg] for pkg in DEB_PKGS], out,
+                        allow_downgrades=False)
+    if err:
+        return err
+    return "\n".join(out)
+
+
+def cmd_update(cfg=None):
+    """按公共 env 的 UPDATE_CHANNEL 选择 release / develop 通道执行更新。"""
+    if cfg is None:
+        cfg = load_config()
+    raw = str((cfg or {}).get("UPDATE_CHANNEL") or "release").strip().lower()
+    if raw not in UPDATE_CHANNELS:
+        return (
+            f"UPDATE_CHANNEL 配置无效：{raw or '空'}"
+            f"（只能 {' / '.join(UPDATE_CHANNELS)}）\n已中止，本机未做任何改动。"
+        )
+    token = (os.getenv("GITHUB_TOKEN") or "").strip()
+    out = [f"通道: {raw}"]
+    if raw == "release":
+        return _update_from_release(out, token)
+    return _update_from_develop(out, token)
 
 def match_command(content, ctx):
     """人发 IM 的命令总入口：/sys shell + /sethome + /update + /status。
@@ -1170,7 +1274,7 @@ def match_command(content, ctx):
     if content == "/sethome":
         return cmd_sethome(ctx)
     if content == "/update":
-        return cmd_update()
+        return cmd_update(ctx.get("cfg"))
     if content == "/status":
         return cmd_status(ctx)
     return None
