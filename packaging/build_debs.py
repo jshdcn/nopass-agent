@@ -17,9 +17,10 @@
   NOPASS_VER     显式指定正式版本号（如 0.1.0-2）；缺省走开发快照号
                  BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希，低于即将发布的 BASE_VER 且高于
                  上一个正式版，保证后打的快照号更大、可回溯提交
-  NOPASS_PLUGIN_RECIPES 可选插件打包脚本目录，默认 packaging/plugins/；
-                 每个 *.py 打包脚本接收 --out、--version <主包版本>，从上游
-                 Release 取包、校验摘要并产出 nopass-agent-plugin-*.deb
+  NOPASS_PLUGIN_LIST 可选插件打包清单，默认 packaging/plugins.json；
+                 每项记录插件名、上游Release仓库/tag/资产/sha256，
+                 逐项校验摘要并产出 nopass-agent-plugin-*.deb
+  NOPASS_PLUGIN_CACHE_DIR 可选上游插件zip缓存目录，存在与asset同名的文件时直接使用
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
 16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
@@ -386,40 +387,20 @@ def build(job):
 
 
 def build_plugins():
-    """运行 packaging/plugins/ 下每个打包配方，按本次主包版本产出插件deb。"""
+    """按 packaging/plugins.json 清单构建插件deb，版本与本次主包一致。"""
     here = os.path.dirname(os.path.abspath(__file__))
-    recipe_root = os.environ.get(
-        "NOPASS_PLUGIN_RECIPES", os.path.join(here, "plugins")
+    plugin_list = os.environ.get(
+        "NOPASS_PLUGIN_LIST", os.path.join(here, "plugins.json")
     )
-    if not os.path.isdir(recipe_root):
+    if not os.path.isfile(plugin_list):
         return []
-    built = []
-    for entry in sorted(os.listdir(recipe_root)):
-        if not entry.endswith(".py") or entry.startswith("_"):
-            continue
-        recipe = os.path.join(recipe_root, entry)
-        if not os.path.isfile(recipe):
-            continue
-        r = subprocess.run(
-            [sys.executable, recipe, "--out", OUT, "--version", VERSION],
-            capture_output=True, text=True,
-        )
-        if r.stdout:
-            print(r.stdout, end="")
-        if r.stderr:
-            print(r.stderr, end="", file=sys.stderr)
-        if r.returncode != 0:
-            raise SystemExit(
-                f"插件打包失败（{entry}）：\n{(r.stdout or '')[-800:]}\n"
-                f"{(r.stderr or '')[-800:]}")
-        paths = [
-            line.split("built:", 1)[1].strip()
-            for line in (r.stdout or "").splitlines()
-            if line.startswith("built:")
-        ]
-        if not paths:
-            raise SystemExit(f"插件打包脚本未输出deb路径：{entry}")
-        built.extend(paths)
+    from upstream_plugin import build_plugins_from_list
+    built = build_plugins_from_list(
+        plugin_list, OUT, VERSION,
+        cache_dir=os.environ.get("NOPASS_PLUGIN_CACHE_DIR") or None,
+    )
+    for path in built:
+        print(f"built: {path}")
     return built
 
 

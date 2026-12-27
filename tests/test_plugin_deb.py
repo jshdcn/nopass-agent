@@ -1,8 +1,8 @@
 """R8插件deb构建回归：目录校验、包元数据、安装路径与运行数据隔离。"""
 import hashlib
-import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -121,19 +121,24 @@ r4 = subprocess.run([sys.executable, BUILDER, bad_plugin, "--out", out],
                     capture_output=True, text=True)
 check("组件有问题的插件拒绝打包", r4.returncode != 0, r4.stderr)
 
-print("== anti-cheating-assistant打包配方 ==")
-recipe_path = os.path.join(
-    ROOT, "packaging", "plugins", "anti-cheating-assistant.py")
-spec = importlib.util.spec_from_file_location("ac_recipe", recipe_path)
-recipe = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(recipe)
-check("配方锁定上游Release与摘要",
-      recipe.UPSTREAM_URL.endswith(
-          "/releases/download/v1.0.0/"
-          "anti-cheating-assistant-agent-plugins-1.0.0.zip")
-      and recipe.UPSTREAM_SHA256 ==
+print("== 打包插件清单与通用构建 ==")
+PACKAGING = os.path.join(ROOT, "packaging")
+if PACKAGING not in sys.path:
+    sys.path.insert(0, PACKAGING)
+import upstream_plugin as UP
+
+plugin_list_path = os.path.join(PACKAGING, "plugins.json")
+entries = UP.load_plugins(plugin_list_path)
+ac = next((entry for entry in entries
+           if entry["name"] == "anti-cheating-assistant"), None)
+check("清单锁定anti-cheating-assistant上游Release与摘要",
+      ac is not None
+      and ac["repo"] == "jshdcn/anti-cheating-assistant"
+      and ac["tag"] == "v1.0.0"
+      and ac["asset"] == "anti-cheating-assistant-agent-plugins-1.0.0.zip"
+      and ac["sha256"] ==
       "0fbfc539c06f042cc247922b4b2b5c0db940c21f1c7aa60ee547e40636b49785",
-      (recipe.UPSTREAM_URL, recipe.UPSTREAM_SHA256))
+      ac)
 
 upstream_zip = os.path.join(tmp, "upstream.zip")
 with zipfile.ZipFile(upstream_zip, "w") as zf:
@@ -156,30 +161,32 @@ with zipfile.ZipFile(upstream_zip, "w") as zf:
 with open(upstream_zip, "rb") as fh:
     upstream_sha = hashlib.sha256(fh.read()).hexdigest()
 recipe_out = os.path.join(tmp, "recipe-out")
-deb = recipe.build_from_zip(upstream_zip, upstream_sha, recipe_out, "9.9.9-1")
+deb = UP.build_from_zip(
+    upstream_zip, upstream_sha, recipe_out, "9.9.9-1",
+    expected_name="anti-cheating-assistant")
 repo_deb = os.path.join(
     recipe_out, "nopass-agent-plugin-anti-cheating-assistant_9.9.9-1_all.deb")
-check("配方按主包版本构建插件deb",
+check("按主包版本构建插件deb",
       os.path.isfile(deb) and deb == repo_deb, deb)
 version = subprocess.run(
     ["dpkg-deb", "-f", repo_deb, "Version"],
     capture_output=True, text=True).stdout.strip()
-check("配方产物版本与主包一致", version == "9.9.9-1", version)
+check("产物版本与主包一致", version == "9.9.9-1", version)
 extract = os.path.join(tmp, "recipe-extract")
 subprocess.run(["dpkg-deb", "-x", repo_deb, extract], check=True)
 installed = os.path.join(
     extract, "opt/nopass-agent/plugins/anti-cheating-assistant")
 loaded = AP.load_plugin(installed)
-check("配方产物可被加载器读取",
+check("产物可被加载器读取",
       loaded.name == "anti-cheating-assistant"
       and list(loaded.skills) == ["anti-cheating-assistant"]
       and set(loaded.mcp_servers) == {"rag"}
       and not loaded.issues, loaded.issues)
 try:
-    recipe.build_from_zip(upstream_zip, "0" * 64, recipe_out, "9.9.9-1")
-    check("配方拒绝摘要不符的上游zip", False)
+    UP.build_from_zip(upstream_zip, "0" * 64, recipe_out, "9.9.9-1")
+    check("拒绝摘要不符的上游zip", False)
 except SystemExit as exc:
-    check("配方拒绝摘要不符的上游zip", "sha256不符" in str(exc), str(exc))
+    check("拒绝摘要不符的上游zip", "sha256不符" in str(exc), str(exc))
 
 evil_zip = os.path.join(tmp, "evil.zip")
 with zipfile.ZipFile(evil_zip, "w") as zf:
@@ -187,30 +194,51 @@ with zipfile.ZipFile(evil_zip, "w") as zf:
 with open(evil_zip, "rb") as fh:
     evil_sha = hashlib.sha256(fh.read()).hexdigest()
 try:
-    recipe.build_from_zip(evil_zip, evil_sha, recipe_out, "9.9.9-1")
-    check("配方拒绝路径逃逸的上游zip", False)
+    UP.build_from_zip(evil_zip, evil_sha, recipe_out, "9.9.9-1")
+    check("拒绝路径逃逸的上游zip", False)
 except SystemExit as exc:
-    check("配方拒绝路径逃逸的上游zip", "逃逸" in str(exc), str(exc))
+    check("拒绝路径逃逸的上游zip", "逃逸" in str(exc), str(exc))
 
-print("== build_debs执行插件配方 ==")
-fake_recipes = os.path.join(tmp, "recipes")
-write(os.path.join(fake_recipes, "demo.py"), """\
-import argparse, os
-p = argparse.ArgumentParser()
-p.add_argument("--out")
-p.add_argument("--version")
-a = p.parse_args()
-os.makedirs(a.out, exist_ok=True)
-path = os.path.join(a.out, f"nopass-agent-plugin-demo_{a.version}_all.deb")
-open(path, "w").write("fake")
-print("built: " + path)
-""")
+try:
+    UP.build_from_zip(upstream_zip, upstream_sha, recipe_out, "9.9.9-1",
+                      expected_name="other-name")
+    check("拒绝清单插件名与plugin.json不符", False)
+except SystemExit as exc:
+    check("拒绝清单插件名与plugin.json不符", "上游插件名不符" in str(exc),
+          str(exc))
+
+print("== build_debs按插件清单构建 ==")
+demo_zip = os.path.join(tmp, "demo-agent-plugins-1.0.0.zip")
+with zipfile.ZipFile(demo_zip, "w") as zf:
+    zf.writestr("plugin.json", json.dumps({
+        "$schema": AP.PLUGIN_SCHEMA,
+        "name": "demo",
+        "version": "1.0.0",
+        "description": "demo",
+    }))
+    zf.writestr("skills/demo/SKILL.md",
+                "---\nname: demo\ndescription: demo\n---\n")
+with open(demo_zip, "rb") as fh:
+    demo_sha = hashlib.sha256(fh.read()).hexdigest()
+cache_dir = os.path.join(tmp, "cache")
+os.makedirs(cache_dir, exist_ok=True)
+shutil.copyfile(demo_zip, os.path.join(
+    cache_dir, "demo-agent-plugins-1.0.0.zip"))
+fake_list = os.path.join(tmp, "plugins.json")
+write(fake_list, json.dumps([{
+    "name": "demo",
+    "repo": "example/demo",
+    "tag": "v1.0.0",
+    "asset": "demo-agent-plugins-1.0.0.zip",
+    "sha256": demo_sha,
+}]))
 recipe_out2 = os.path.join(tmp, "orchestrated-out")
-env = dict(os.environ, NOPASS_PLUGIN_RECIPES=fake_recipes,
+env = dict(os.environ, NOPASS_PLUGIN_LIST=fake_list,
+           NOPASS_PLUGIN_CACHE_DIR=cache_dir,
            NOPASS_OUT=recipe_out2, NOPASS_VER="9.9.9-2")
 code = (
     "import shutil, sys\n"
-    f"sys.path.insert(0, {os.path.join(ROOT, 'packaging')!r})\n"
+    f"sys.path.insert(0, {PACKAGING!r})\n"
     "import build_debs\n"
     "try:\n"
     "    print('\\n'.join(build_debs.build_plugins()))\n"
@@ -221,7 +249,7 @@ r6 = subprocess.run([sys.executable, "-c", code], env=env,
                     capture_output=True, text=True)
 demo_deb = os.path.join(
     recipe_out2, "nopass-agent-plugin-demo_9.9.9-2_all.deb")
-check("build_debs执行配方并传入主包版本",
+check("build_debs按清单构建并传入主包版本",
       r6.returncode == 0 and os.path.isfile(demo_deb)
       and demo_deb in r6.stdout, r6.stdout + r6.stderr)
 
