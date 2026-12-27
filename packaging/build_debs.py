@@ -15,7 +15,7 @@
   NOPASS_OUT     产物目录，默认 /tmp
   NOPASS_WHEELS  上游 wheel 缓存目录，默认 <本脚本>/../third_party
   NOPASS_VER     显式指定正式版本号（如 0.1.0-2）；缺省走开发快照号
-                 BASE_VER~dev.UTC时间戳.短哈希，低于即将发布的 BASE_VER 且高于
+                 BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希，低于即将发布的 BASE_VER 且高于
                  上一个正式版，保证后打的快照号更大、可回溯提交
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
@@ -51,10 +51,10 @@ def _git_shortsha():
 
 
 def _snapshot_version():
-    """开发快照号：BASE_VER~dev.UTC时间戳.短哈希。
+    """开发快照号：BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希。
 
     Debian 版本排序里 `~` 低于正式版：上一个正式版 < 本轮所有快照 < BASE_VER。
-    时间戳单调递增保证后打的快照号更大，短哈希用于回溯提交。
+    UTC时间串按秒递增保证后打的快照号更大，短哈希用于回溯提交。
     """
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
     return f"{BASE_VER}~dev.{ts}.{_git_shortsha()}"
