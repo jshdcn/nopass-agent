@@ -101,7 +101,7 @@ for invalid in (None, {}, {"type": "function"},
 
 print("== 与nopass_agent集成 ==")
 PA_TOOLS = [t["function"]["name"] for t in PA.TOOLS]
-check("内置工具仍为probe/propose", PA_TOOLS == ["probe", "propose"], PA_TOOLS)
+check("内置工具为probe/propose/memory", PA_TOOLS == ["probe", "propose", "memory"], PA_TOOLS)
 check("configured_tools仍按AGENT_TOOLS过滤",
       [t["function"]["name"] for t in PA.configured_tools({"AGENT_TOOLS": "PROBE"})] == ["probe"]
       and PA.configured_tools({"AGENT_TOOLS": ""}) == [])

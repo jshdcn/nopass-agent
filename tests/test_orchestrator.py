@@ -541,8 +541,9 @@ finally:
     PA.requests.post = real_post
 check("请求带 tools 声明", captured_post["json"].get("tools") == PA.TOOLS, captured_post["json"])
 check("解析 tool_calls", llm_ok and message.get("tool_calls")[0]["function"]["name"] == "probe", message)
-check("tool 表含 probe 与 propose",
-      [t["function"]["name"] for t in PA.TOOLS] == ["probe", "propose"], PA.TOOLS)
+check("tool 表含 probe、propose 与 memory",
+      [t["function"]["name"] for t in PA.TOOLS] == ["probe", "propose", "memory"],
+      PA.TOOLS)
 
 # 并行 tool_calls：只执行首个，其余补 tool 回执
 reset()

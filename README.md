@@ -65,8 +65,16 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   按顺序在主模型失败后尝试；当前只读前 2 个备选（连同主模型共 3 个候选）。
   `base_url` 省略则继承主模型，跨供应商必须显式写 `api_key`，否则该条跳过。
 - `AGENT_TOOLS` 按 profile 配置模型 Function calling 工具列表（逗号或空格分隔，如
-  `probe,propose`），默认空=不开放工具；与 `AGENT_ALLOW_SHELL` 解耦：`probe` 是否可用只看
-  `AGENT_TOOLS`，`AGENT_ALLOW_SHELL=true` 只管 `/sys` 等命令通道（默认关闭）。
+  `probe,propose` 或对外渠道的 `use_skill,memory`），默认空=不开放工具；与
+  `AGENT_ALLOW_SHELL` 解耦：`probe` 是否可用只看 `AGENT_TOOLS`，`AGENT_ALLOW_SHELL=true`
+  只管 `/sys` 等命令通道（默认关闭）。
+- **长期记忆（`memory` 工具）**：按 profile 隔离存入 `/var/lib/nopass-agent/memory.db`
+  （`NOPASS_MEMORY_DB` 可覆盖，权限 600）。不做自由文本 facts，只用三张结构化表，
+  表名与字段沿用 risk-agent-extension：`customer_businesses`（业务级）、`business_steps`
+  （步骤级，`carrier` 1信息流/2资金流/3服务流/4物流）、`step_risks`（风险级，
+  `risk_scheme` 1直接攻击/2劫持/3伪造），隔离列从 `openid` 换成 `profile`。
+  模型通过 `memory` 工具的 `get/save/delete/clear` 读写三表，`step/risk` 传了就整组替换；
+  用户直接说「清除记忆」不进模型，按当前 profile 清空三表。
 - `AGENT_PLUGINS` 按 profile 控制插件可见性（逗号或空格分隔，如
   `anti-cheating-assistant`），默认空=全部已安装插件；配置后只注入列表内插件的技能索引
   和MCP工具，`use_skill` 也不能激活未启用插件的技能。
@@ -84,10 +92,11 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   自动创建的 profile 强制 `AGENT_ALLOW_SHELL=false`（模板写了 true 也覆盖），服务号
   adapter 也固定 `allow_shell=False`：整个服务号渠道不发 `/sys`、`/sethome`、`/update`、
   `/status`（手工映射到既有 profile 同样不开）；`AGENT_TOOLS` 按模板原样保留（只放
-  非 shell 的工具，如 `use_skill`，不放 probe/propose）。
+  非 shell 的工具，如 `use_skill,memory`，不放 probe/propose）。
 - **取关即删**：收到 `unsubscribe` 后异步删除该用户的映射行与自动创建的 profile 文件，
-  并清掉该会话的会话历史与待确认命令（手工映射到既有 profile 的用户只删映射与会话历史，
-  不删共用 profile 文件）。微信要求 5 秒内响应，adapter 先回 `success` 再清理。
+  并清掉该会话的会话历史、待确认命令，以及自动创建 profile 的长期记忆三表数据
+  （手工映射到既有 profile 的用户只删映射与会话历史，不删共用 profile 文件和记忆）。
+  微信要求 5 秒内响应，adapter 先回 `success` 再清理。
 - 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
   `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
   755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。
@@ -330,7 +339,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 | `NOPASS_EXTENSION` | `handle(content, ctx)` 返回动作列表或 `None`；可选 `context(key, ctx)` 返回追加进 system prompt 的文本 | 没有扩展钩子，只有命令与聊天 |
 | `NOPASS_STORE` | `open_store()`，返回对象需有 `append` / `history` | 进程内存，重启即清 |
 
-出口由模型的原生 Function calling 决定：`probe` 在隔离单元执行并回喂模型，`propose` 渲染确认卡片（仅实现了卡片渲染的渠道发出），其余 → 普通文本。不支持确认卡片的渠道不发确认件，也不附命令注解。
+出口由模型的原生 Function calling 决定：`probe` 在隔离单元执行并回喂模型，`propose` 渲染确认卡片（仅实现了卡片渲染的渠道发出），`memory` 读写当前 profile 的三张长期记忆表，其余 → 普通文本。不支持确认卡片的渠道不发确认件，也不附命令注解。
 
 确认接受后：命令记为 `user`（带【已执行命令】前缀）、结果记为 `assistant` 旁白（带【命令执行结果】前缀）回写会话历史，当条只回显结果，当下不再额外调模型；下一条消息进来时模型读历史即可看到上一步结果。拒绝不留痕、不调模型。
 

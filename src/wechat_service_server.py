@@ -39,6 +39,7 @@ from config import (
 )
 from dedup import make_seen
 from orchestrator import purge_session, respond
+from profile_memory import clear_profile_memory
 from wxcrypto import WXBizMsgCrypt
 
 CHANNEL = "微信服务号"
@@ -156,6 +157,8 @@ def _process_task(task):
         for profile in removed:
             if not purge_session(profile, CHANNEL, openid):
                 log.warning("取关清理：历史存储未删除 profile=%s", profile)
+            if profile.startswith("auto-") and not clear_profile_memory(profile):
+                log.warning("取关清理：长期记忆未删除 profile=%s", profile)
         log.info("取关事件已清理 profile 数=%s", len(removed))
     else:
         _process_message(openid, task.get("text", ""))

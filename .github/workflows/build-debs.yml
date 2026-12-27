@@ -108,6 +108,7 @@ jobs:
           python3 tests/test_plugin_runtime.py
           python3 tests/test_plugin_deb.py
           python3 tests/test_wechat_auto_profile.py
+          python3 tests/test_profile_memory.py
 
       - name: 校验上游载荷已就位
         run: |

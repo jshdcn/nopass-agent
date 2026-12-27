@@ -73,7 +73,7 @@ CHANNEL_KEYS = {
 def configured_tools(cfg):
     """返回当前 profile 可用的工具声明。
 
-    AGENT_TOOLS决定开放哪些内置工具（probe/propose）；管理员安装的插件工具
+    AGENT_TOOLS决定开放哪些内置工具（probe/propose/memory）；管理员安装的插件工具
     由插件运行态统一启用，不受AGENT_TOOLS限制。
     """
     registry = default_registry()

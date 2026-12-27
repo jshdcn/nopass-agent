@@ -23,6 +23,8 @@
                        不推 IM、不进 undelivered.jsonl；无命令白名单。
   propose(command)     渲染确认卡片给人点确认，接受后走 match_command 执行并回显；
                        支持一条 shell 命令，或 /sethome、/update、/status。
+  memory(action, ...)  按 profile 读写三张结构化长期记忆表（customer_businesses /
+                       business_steps / step_risks），实现见 profile_memory.py。
 接入层自报支持确认卡片才发卡片；不支持的渠道不发确认件，也不附任何命令注解。
 
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
@@ -81,6 +83,8 @@ PUSH_RETRY = 1              # 渠道抖动时重试次数，重试成功就不�
 PUSH_RETRY_GAP = 0.5        # 重试间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
+# 长期记忆清除口令：不进模型，直接按当前 profile 删除三张表里的记录。
+CLEAR_MEMORY_WORDS = ("清除记忆", "清除长期记忆", "清空记忆", "忘记我的记忆")
 
 DEB_OUT = "/var/lib/nopass-agent/debs"
 CORE_PKG = "python3-nopass-agent"
@@ -474,6 +478,19 @@ def respond(content, ctx):
     if command_out is not None:
         # 空串表示内容已经流式推完，本层不再补发
         return [text(command_out)] if command_out else []
+
+    if content.rstrip("。.!！ ").strip() in CLEAR_MEMORY_WORDS:
+        profile = str(ctx.get("profile") or "").strip()
+        if not profile:
+            return [text("当前会话没有 profile，无法清除长期记忆。")]
+        try:
+            from profile_memory import clear_profile_memory
+            ok = clear_profile_memory(profile)
+        except Exception as exc:
+            print(f"[编排层] 清除长期记忆异常：{exc}", flush=True)
+            ok = False
+        return [text("已清除你的长期记忆。" if ok
+                     else "清除长期记忆失败，请稍后再试。")]
 
     ext = extension()
     handler = getattr(ext, "handle", None) if ext is not None else None
