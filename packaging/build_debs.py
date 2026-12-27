@@ -18,7 +18,7 @@
                  BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希，低于即将发布的 BASE_VER 且高于
                  上一个正式版，保证后打的快照号更大、可回溯提交
   NOPASS_PLUGIN_SRC 可选插件源码根目录，默认仓库内 plugins/；其下每个含
-                 plugin.json 的子目录会按自身版本号额外打成
+                 plugin.json 的子目录会按本次主包版本号额外打成
                  nopass-agent-plugin-<name>_<version>_all.deb，和核心包同目录输出
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
@@ -386,7 +386,7 @@ def build(job):
 
 
 def build_plugins():
-    """把仓库 plugins/ 下每个插件目录按自身 plugin.json 版本打成独立 deb。"""
+    """把仓库 plugins/ 下每个插件目录按本次主包版本号打成独立 deb。"""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     plugin_root = os.environ.get(
         "NOPASS_PLUGIN_SRC", os.path.join(root, "plugins")
@@ -404,7 +404,7 @@ def build_plugins():
         if (not os.path.isdir(plugin_dir)
                 or not os.path.isfile(os.path.join(plugin_dir, "plugin.json"))):
             continue
-        deb = build_plugin_deb(plugin_dir, out_dir=OUT)
+        deb = build_plugin_deb(plugin_dir, out_dir=OUT, version=VERSION)
         built.append(deb)
         print(f"built plugin: {deb} ({os.path.getsize(deb)} bytes)")
     return built

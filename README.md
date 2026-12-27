@@ -89,6 +89,9 @@ sudo apt-get install -y ./dist/nopass-agent-plugin-<插件名>_<版本>_all.deb
   插件运行数据在 `/var/lib/nopass-agent/plugins/<name>/`，升级或卸载代码包时保留。
 - 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启三个连接器服务后生效，不在deb脚本里
   自动重启全部服务。
+- 当前仓库内置第一款插件`plugins/anti-cheating-assistant/`，随主包一起构建为
+  `nopass-agent-plugin-anti-cheating-assistant_<主包版本>_all.deb`；插件包版本跟主包版本
+  对齐，`plugin.json`里的上游版本原样保留。
 - `/update` 只升级本机**已经安装**的连接器和 `nopass-agent-plugin-*`：release 通道从同一份
   Release 资产里按包名挑选对应插件 deb 并校验 `SHA256SUMS`，develop 通道在源码包内
   `plugins/` 有插件源时把它一起打包；未安装的插件不会因此被安装，插件版本与主程序
@@ -149,9 +152,10 @@ python3 packaging/build_debs.py
 NOPASS_SRC=./src python3 packaging/build_debs.py
 ```
 
-仓库内 `plugins/<插件目录>/plugin.json` 存在时，`build_debs.py` 会按各插件
-`plugin.json` 的版本号额外打出 `nopass-agent-plugin-<name>_<version>_all.deb`，与四个
-核心包同目录输出，供 Release 一起上传；也可用 `NOPASS_PLUGIN_SRC` 指定其它插件根目录。
+仓库内 `plugins/<插件目录>/plugin.json` 存在时，`build_debs.py` 会按本次主包版本号
+额外打出 `nopass-agent-plugin-<name>_<version>_all.deb`，与四个核心包同目录输出，供
+Release 一起上传；也可用 `NOPASS_PLUGIN_SRC` 指定其它插件根目录。当前内置插件为
+`plugins/anti-cheating-assistant/`。
 
 产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 的 Release 下载留档在
 `/var/lib/nopass-agent/debs/<tag>/`，develop 编译产物留档在

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "anti-cheating-assistant",
+  "displayName": "风控助手",
+  "version": "1.0.0",
+  "description": "业务安全、风控与反作弊助手。覆盖业务梳理、三流图建模、风险分析、风险问题定位、解决方案设计与黑灰产行话查询，并可通过内置MCP检索风控知识库。",
+  "author": {
+    "name": "韩冬",
+    "url": "https://hdconsultatio.com/"
+  },
+  "homepage": "https://hdconsultatio.com/",
+  "repository": "https://github.com/jshdcn/anti-cheating-assistant",
+  "license": "MIT",
+  "keywords": [
+    "anti-cheating",
+    "risk-control",
+    "business-security",
+    "fraud-prevention",
+    "mcp"
+  ],
+  "privacyPolicyUrl": "https://jshdcn.github.io/anti-cheating-assistant-privacy/"
+}
