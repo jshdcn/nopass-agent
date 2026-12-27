@@ -40,6 +40,31 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
 ```
 
+## Agent Plugins 1.1 支持范围
+
+插件按 Agent Plugins 1.1 固定布局发现：`plugin.json`、`skills/`、`mcp.json`、`hooks.json`。
+
+当前已接入：
+
+- Skills：按 Agent Skills 规范读取`SKILL.md`、frontmatter、`scripts/`、`references/`、`assets/`，
+  生成技能索引并通过`use_skill`工具按需加载。
+- MCP Server：按MCP 2026-07-28客户端规范连接`stdio`、`streamable-http`与兼容的`sse`，
+  只注册MCP tools为动态工具；启动前解析插件内`./command`、`cwd`及
+  `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`，省略`cwd`时默认插件根目录。
+- 运行态：插件工具与技能按profile的`AGENT_PLUGINS`过滤；单个插件、技能、MCP服务或
+  工具故障只跳过该项，不影响其它组件；`/status`显示加载状态与问题计数。
+- 打包：系统级插件打成独立deb放`/opt/nopass-agent/plugins/<name>/`，管理员可选安装，
+  也可由`/update`只升级本机已安装的插件。
+
+当前未接入：
+
+- Hooks：只解析和校验`hooks.json`，不执行其中handler；`SessionStart`、`UserPromptSubmit`、
+  `PreToolUse`、`PostToolUse`、`Stop`事件尚未对插件开放。
+- MCP resources/prompts：只接入MCP tools，不接入resources与prompts。
+
+因此本版本支持“Agent Skills+MCP Server”类插件，不宣称完整实现Agent Plugins 1.1；
+Hooks排在后续版本。
+
 ## 多 profile（弱隔离）
 
 一个进程内按 `(bot_id, uid)` 分流到虚拟 profile，不新建 OS 用户；所有 profile 共用
@@ -319,17 +344,17 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 ## 测试
 
 ```bash
-python3 tests/test_orchestrator.py     # 92 项，离线，不碰任何真实渠道
+python3 tests/test_orchestrator.py     # 132 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
-python3 tests/test_profile.py         # 23 项，多 profile 映射、配置覆盖、会话与授权隔离
-python3 tests/test_agent_plugins.py   # 30 项，Agent Plugins 1.1 manifest、路径安全与组件隔离
+python3 tests/test_profile.py         # 58 项，多 profile 映射、配置覆盖、会话与授权隔离
+python3 tests/test_agent_plugins.py   # 39 项，Agent Plugins 1.1 manifest、路径安全与组件隔离
 python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、冲突隔离与编排调用
 python3 tests/test_mcp_client.py       # 29 项，MCP 2026-07-28 stdio/HTTP/SSE与插件注入
 python3 tests/test_skills.py           # 35 项，Agent Skills完整frontmatter、资源与索引注入
 python3 tests/test_plugin_runtime.py   # 28 项，插件运行态、profile可见性、环境隔离与主流程注入
-python3 tests/test_plugin_deb.py       # 12 项，插件deb构建、包元数据与安装路径
+python3 tests/test_plugin_deb.py       # 20 项，插件deb构建、包元数据与安装路径
 ```
 
 ## 依赖的 apt 包
