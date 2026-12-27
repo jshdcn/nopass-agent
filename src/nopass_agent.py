@@ -14,6 +14,7 @@
 它只是众多接入渠道里的一个本地渠道，路由仍走编排层。
 
 用法：
+  python3 nopass_agent.py --profile <profile>
   python3 nopass_agent.py --mock
   printf '你好\n/sys df -h\n' | python3 nopass_agent.py --mock
 """
@@ -29,12 +30,14 @@ import time
 
 import requests
 
-from config import load_config
+from config import load_profile_config, profile_allows_shell
 
-CHAT_SYSTEM_PROMPT = (
-    "你是一个自然、友好、简洁的通用聊天助手。\n"
-    "需要观察服务器或提议运维动作时，调用提供的工具，不要输出斜杠命令文本。\n"
-)
+CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手。\n"
+
+# 仅在当前 profile 确实开了对应能力时才追加的提示，避免普通用户被模型提示
+# 自己去用不存在的工具或 /sys 通道。
+TOOLS_PROMPT = "需要观察服务器或提议运维动作时，调用提供的工具，不要输出斜杠命令文本。\n"
+SHELL_PROMPT = "当前用户可使用 /sys <命令> 执行 shell，以及 /sethome、/update、/status 运维命令。\n"
 
 # 原生 Function calling 工具表。probe 不设命令白名单：
 # 能力边界由账号权限（动态用户、只读文件系统）与网络权限（独立 netns）兜底。
@@ -105,20 +108,36 @@ CHANNEL_KEYS = {
 }
 
 
-def build_system_prompt(agent_name=None, channel=None, sender=None):
-    """构造 system prompt：基础人设 + 运行时上下文。
+def configured_tools(cfg):
+    """按当前 profile 的 AGENT_TOOLS 过滤工具表；未配置则没有工具。"""
+    raw = str((cfg or {}).get("AGENT_TOOLS") or "")
+    names = {
+        part.strip().lower()
+        for part in raw.replace(",", " ").split()
+        if part.strip()
+    }
+    return [t for t in TOOLS if t["function"]["name"].lower() in names]
 
-    agent_name / channel / sender 都由接入层（adapter）传入，代码里不写死；
-    哪个为空就不加哪句，避免引入不存在的身份信息。
+
+def build_system_prompt(agent_name=None, channel=None, sender=None,
+                        has_tools=False, has_shell=False):
+    """构造 system prompt：基础人设 + 按当前 profile 能力追加的段落 + 运行时上下文。
+
+    分段自动生成：只有配置了工具的 profile 才出现工具段，只有
+    AGENT_ALLOW_SHELL=true 的 profile 才出现 /sys 通道段。
     """
-    parts = [CHAT_SYSTEM_PROMPT]
+    parts = [CHAT_SYSTEM_PROMPT.strip()]
+    if has_tools:
+        parts.append(TOOLS_PROMPT.strip())
+    if has_shell:
+        parts.append(SHELL_PROMPT.strip())
     if agent_name:
         parts.append(f"你的名字是「{agent_name}」。")
     if channel:
         parts.append(f"你当前通过{channel}与用户对话。")
     if sender:
         parts.append(f"对方标识：{sender}。")
-    return "".join(parts)
+    return "\n".join(p for p in parts if p) + "\n"
 
 
 def _sys_shell(cmd, ctx):
@@ -424,24 +443,54 @@ def _load_home():
 
 # ---------------- 模型调用 ----------------
 
-def _targets(cfg):
-    """候选模型链：主模型 -> 备选 -> 兜底。
+# 当前只读前 2 个备选（连同主模型共 3 个候选），后续按需放开
+AI_FALLBACKS_MAX = 2
 
-    同级备选（如同一 key 下换模型）能绕开按模型分桶的配额；
-    跨供应商兜底用于整家不可用的情况。任一环节未配置则跳过。
+
+def _fallback_entries(cfg):
+    """解析 AI_FALLBACKS（JSON 数组）；非法配置只告警并忽略，不影响主模型。"""
+    raw = str(cfg.get("AI_FALLBACKS") or "").strip()
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except (TypeError, ValueError):
+        print("[模型] AI_FALLBACKS 不是合法 JSON，已忽略备选模型", flush=True)
+        return []
+    if not isinstance(items, list):
+        print("[模型] AI_FALLBACKS 应为 JSON 数组，已忽略备选模型", flush=True)
+        return []
+    return items[:AI_FALLBACKS_MAX]
+
+
+def _targets(cfg):
+    """候选模型链：主模型 -> AI_FALLBACKS 里的备选（按数组顺序）。
+
+    每项 {"base_url","model","api_key"}：缺 base_url 继承主模型（同供应商换模型绕配额）；
+    base_url 与主模型不同时必须显式给 api_key，否则跳过，避免把主 key 发给别家。
     """
-    base = cfg.get("AI_BASE_URL", "").rstrip("/")
-    key = cfg.get("AI_API_KEY", "")
-    model = cfg.get("AI_MODEL", "")
+    base = str(cfg.get("AI_BASE_URL") or "").rstrip("/")
+    key = str(cfg.get("AI_API_KEY") or "")
+    model = str(cfg.get("AI_MODEL") or "")
     chain = [(base, model, key)]
-    for suffix in ("", "2"):
-        bmodel = cfg.get(f"AI_BACKUP{suffix}_MODEL", "")
-        if bmodel:
-            chain.append((
-                (cfg.get(f"AI_BACKUP{suffix}_BASE_URL", "") or base).rstrip("/"),
-                bmodel,
-                cfg.get(f"AI_BACKUP{suffix}_API_KEY", "") or key,
-            ))
+    for item in _fallback_entries(cfg):
+        if not isinstance(item, dict):
+            print("[模型] AI_FALLBACKS 存在非对象项，已跳过", flush=True)
+            continue
+        bmodel = str(item.get("model") or "").strip()
+        if not bmodel:
+            continue
+        bbase = str(item.get("base_url") or "").strip().rstrip("/") or base
+        bkey = str(item.get("api_key") or "").strip()
+        if not bkey:
+            if bbase != base:
+                print(
+                    "[模型] AI_FALLBACKS 某项 base_url 与主模型不同但缺少 api_key，已跳过",
+                    flush=True,
+                )
+                continue
+            bkey = key
+        chain.append((bbase, bmodel, bkey))
     return chain
 
 
@@ -507,7 +556,9 @@ def chat(history, cfg, mock, allow_tools=True):
         return {"role": "assistant",
                 "content": "未配置 AI_BASE_URL / AI_API_KEY / AI_MODEL，请用 --mock 运行，或在 .env 配好。"}
 
-    tools = TOOLS if allow_tools else None
+    tools = configured_tools(cfg) if allow_tools else None
+    if not tools:
+        tools = None
     quota_msg = ""
     last_err = ""
     for idx, (base, model, key) in enumerate(chain):
@@ -542,22 +593,37 @@ def chat(history, cfg, mock, allow_tools=True):
 
 # ---------------- 本地渠道（终端 REPL）----------------
 
+def _local_profile(argv):
+    """本机 REPL 的 profile：--profile <名> 优先，其次 NOPASS_PROFILE。"""
+    env_profile = (os.getenv("NOPASS_PROFILE") or "").strip()
+    for i, arg in enumerate(argv):
+        if arg == "--profile":
+            return (argv[i + 1].strip() if i + 1 < len(argv) else "")
+        if arg.startswith("--profile="):
+            return arg.split("=", 1)[1].strip()
+    return env_profile
+
+
 def main():
     # 延迟导入：编排层依赖本模块的执行原语，顶层互导会成环。
     from orchestrator import respond, texts
 
     mock = "--mock" in sys.argv
-    cfg = load_config()
-    # 本机交互模式：终端里的人就是服务器本人，/sys 免白名单
+    profile = _local_profile(sys.argv)
+    if not profile:
+        print("本机 REPL 需要显式指定 profile：--profile <名> 或 NOPASS_PROFILE=<名>。")
+        return 2
+    cfg = load_profile_config(profile)
+    # 权限只按当前 profile 的 AGENT_ALLOW_SHELL，本机 REPL 不额外提权
     ctx = {
-        "cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True,
+        "cfg": cfg, "mock": mock, "allow_shell": profile_allows_shell(cfg),
         # 长命令进度直接印在终端，与 IM 渠道走同一个上报口径
         "notify": lambda line: print("bot> " + line, flush=True),
     }
 
     print("个人 Agent 已启动。/sys <shell 命令> 走带外通道；输入 quit 退出。")
     if mock:
-        print("[mock 模式] 聊天用本地回声，/sys 为真实执行。")
+        print("[mock 模式] 仅聊天用本地回声，权限仍按当前 profile。")
 
     interactive = sys.stdin.isatty()
     while True:
@@ -576,4 +642,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

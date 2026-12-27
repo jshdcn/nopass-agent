@@ -112,10 +112,18 @@ def main():
 
     @ws_client.on("event.enter_chat")
     async def on_enter_chat(frame):
-        who = f"我是「{agent_name}」，" if agent_name else ""
+        body = frame.get("body", {}) or {}
+        sender = ((body.get("from", {}) or {}).get("userid", "") or "").strip()
+        profile, pcfg = (resolve_profile_config(CHANNEL_KEY, bot_id, sender)
+                         if sender else ("", {}))
+        name = (pcfg.get("AI_NAME") or agent_name or "").strip()
+        who = f"我是「{name}」，" if name else ""
+        # 没映射或当前 profile 没开 allow_shell 时不提 /sys 通道
+        hint = ("输入 /sys help 可查看系统命令。"
+                if profile and profile_allows_shell(pcfg) else "")
         await ws_client.reply_welcome(frame, {
             "msgtype": "text",
-            "text": {"content": f"你好，{who}一个通用聊天助手，随便聊。输入 /sys help 可查看系统命令。"},
+            "text": {"content": f"你好，{who}一个通用聊天助手，随便聊。{hint}"},
         })
 
     @ws_client.on("message.text")

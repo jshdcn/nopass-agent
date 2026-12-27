@@ -6,9 +6,9 @@
   /etc/cron.d/nopass-agent-<名>   一行，即调度定义
   /var/lib/nopass-agent/jobs/<名>.txt   即提示词
 
-cron 行示例（注意 cron.d 比用户 crontab 多一个 user 字段）：
+cron 行示例（注意 cron.d 比用户 crontab 多一个 user 字段；NOPASS_PROFILE 必填）：
   CRON_TZ=Asia/Shanghai
-  0 9 * * * ubuntu /usr/bin/nopass-run morning >> /var/lib/nopass-agent/cron.log 2>&1
+  0 9 * * * ubuntu NOPASS_PROFILE=<名> /usr/bin/nopass-run morning >> /var/lib/nopass-agent/cron.log 2>&1
 
 任务名只能用小写字母、数字、连字符：cron.d 会忽略含点号的文件名。
 
@@ -26,7 +26,7 @@ JOBS_DIR = "/var/lib/nopass-agent/jobs"
 
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
-        print("用法: nopass-run <任务名>   （读 jobs/<任务名>.txt 作为提示词）")
+        print("用法: NOPASS_PROFILE=<名> nopass-run <任务名>   （读 jobs/<任务名>.txt 作为提示词）")
         return 2
     name = argv[0].strip()
     job_file = os.path.join(JOBS_DIR, f"{name}.txt")
@@ -42,13 +42,18 @@ def main(argv):
 
     from dotenv import load_dotenv
     load_dotenv(ENV_PATH)
-    from config import load_config
+    from config import load_profile_config
     from deliver import deliver
     from orchestrator import push, texts
     from nopass_agent import _load_home
 
-    cfg = load_config()
-    actions = push(prompt, cfg, os.getenv("AI_NAME", "").strip())
+    profile = (os.getenv("NOPASS_PROFILE") or "").strip()
+    if not profile:
+        print("缺少 NOPASS_PROFILE：请显式指定本次任务使用哪个 profile，"
+              "例如 NOPASS_PROFILE=<名> nopass-run <任务名>")
+        return 2
+    cfg = load_profile_config(profile)
+    actions = push(prompt, cfg, (cfg.get("AI_NAME") or "").strip())
     out = texts(actions)
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")

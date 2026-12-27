@@ -2,18 +2,8 @@
 import os
 
 DEFAULTS = {
-    "WECHAT_APP_ID": "",
-    "WECHAT_APP_SECRET": "",
-    "WECHAT_TOKEN": "",
-    "WECHAT_ENCODING_AES_KEY": "",
-    "WECHAT_MODE": "safe",
     "FEISHU_APP_ID": "",
     "FEISHU_APP_SECRET": "",
-    "FEISHU_VERIFICATION_TOKEN": "",
-    "FEISHU_ENCRYPT_KEY": "",
-    "LISTEN_HOST": "127.0.0.1",
-    "LISTEN_PORT": "9000",
-    "AI_PRIMARY_NAME": "primary",
     "AI_NAME": "",
     "AI_BASE_URL": "",
     "AI_API_KEY": "",
@@ -21,43 +11,33 @@ DEFAULTS = {
     "AI_TIMEOUT": "25",
     # 429 等限流的短退避秒数
     "AI_RETRY_DELAY": "3",
-    "AGENT_ENABLED": "true",
-    # anticheat=反作弊模式（默认，不挂 ops 工具）；personal=个人助理模式（挂载自运维工具）
-    "AGENT_MODE": "anticheat",
+    # 备选模型链：JSON 数组，每项 {"base_url","model","api_key"}，按顺序尝试；当前只读前 2 项
+    "AI_FALLBACKS": "",
     # /update 通道：release=GitHub Release 已构建包；develop=main 分支源码编译
     "UPDATE_CHANNEL": "release",
     # 是否开放 /sys 等执行类命令；按 profile 配置，默认关闭
     "AGENT_ALLOW_SHELL": "false",
-    "WORKFLOW_ENABLED": "true",
-    "RISK_BATCH_WORKERS": "4",
-    "LOCAL_RAG_TOP_K": "3",
-    "GOOGLE_API_KEY": "",
-    "RAG_API_KEY": "",
-    "AI_BACKUP_NAME": "backup",
-    "AI_BACKUP_BASE_URL": "",
-    "AI_BACKUP_API_KEY": "",
-    "AI_BACKUP_MODEL": "",
-    # 第二备选（兜底）：通常跨供应商
-    "AI_BACKUP2_NAME": "backup2",
-    "AI_BACKUP2_BASE_URL": "",
-    "AI_BACKUP2_API_KEY": "",
-    "AI_BACKUP2_MODEL": "",
-    "AI_SYSTEM_PROMPT": (
-        "你是「不过反作弊」公众号的智能助手，专注反作弊与风控领域的知识问答。"
-        "回答简洁、准确、克制，不确定时如实说明，不编造事实。"
-    ),
-    "WELCOME_TEXT": (
-        "你好，我是一名反作弊专家，可以提供反作弊领域的专业建议。"
-    ),
-    "WORKERS": "4",
-    # 进度心跳：长程任务期间立刻回「已收到」、每 20s 一句进度，任务结束即停。
-    "HEARTBEAT_ENABLED": "true",
-    "HEARTBEAT_INTERVAL": "20",
-    "LOG_LEVEL": "INFO",
+    # 当前 profile 可用的模型工具列表（逗号/空格分隔）；默认空=不开放
+    "AGENT_TOOLS": "",
 }
 
 PROFILE_MAP_PATH = "/etc/nopass-agent/profiles.map"
 PROFILES_DIR = "/etc/nopass-agent/profiles"
+
+# 这些配置属于 profile 私有，不从全局 /etc/nopass-agent/env 继承：
+# - 模型配置与各类 API key：每个 profile 各配各的；
+# - AGENT_TOOLS、AGENT_ALLOW_SHELL：按用户授权项，不能共用全局默认。
+# 系统提示词不设配置项，由代码按 profile 的工具/执行权限分段自动生成。
+# 其余（渠道凭据、监听/进程配置、超时/重试等非敏感项）可放全局 env 共享，
+# profile 需要时仍可在自己的 env 里覆盖。
+PROFILE_ONLY_KEYS = frozenset({
+    "AI_BASE_URL",
+    "AI_MODEL",
+    "AI_API_KEY",
+    "AI_FALLBACKS",
+    "AGENT_ALLOW_SHELL",
+    "AGENT_TOOLS",
+})
 
 
 def _read_env_file(path):
@@ -134,8 +114,16 @@ def resolve_profile(channel, bot_id, uid, map_path=None):
 
 
 def load_profile_config(profile, env_path=None, profiles_dir=None):
-    """全局配置叠加 profile 自己的 env 文件（profiles/<名>.env）。"""
+    """全局共享配置 + 当前 profile 私有配置。
+
+    全局 env 提供渠道、监听、超时等共享项；模型配置、API key、系统提示词、
+    工具列表与命令授权是 profile 私有，先清掉全局/进程环境里的同名项，
+    再叠加 profiles/<profile>.env。profile 仍可覆盖全局其它非敏感项。
+    """
     cfg = load_config(env_path)
+    for key in PROFILE_ONLY_KEYS:
+        if key in cfg:
+            cfg[key] = DEFAULTS.get(key, "")
     if profile:
         path = os.path.join(profiles_dir or PROFILES_DIR, f"{profile}.env")
         cfg.update(_read_env_file(path))
