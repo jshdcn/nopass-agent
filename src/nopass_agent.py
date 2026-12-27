@@ -81,7 +81,7 @@ def configured_tools(cfg):
     seen = {(spec.get("function") or {}).get("name") for spec in specs}
     try:
         from plugin_runtime import loaded_tool_specs
-        plugin_specs = loaded_tool_specs()
+        plugin_specs = loaded_tool_specs(cfg)
     except Exception:
         plugin_specs = []
     for spec in plugin_specs:

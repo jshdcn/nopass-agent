@@ -532,9 +532,22 @@ def expanded_hook_handler(handler, root, data_dir):
     return out
 
 
+SAFE_SUBPROCESS_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+
+
 def plugin_subprocess_env(root, data_dir, configured_env=None, base_env=None):
-    """构造插件子进程环境：配置env覆盖基础环境，最后写保留变量。"""
-    env = dict(os.environ if base_env is None else base_env)
+    """构造插件子进程环境：默认只保留无凭据基础变量，最后写保留变量。
+
+    不继承服务进程的AI_API_KEY、渠道凭据等敏感环境变量；插件只能拿到
+    PATH/语言/时区、配置中显式声明的env以及PLUGIN_ROOT/PLUGIN_DATA。
+    """
+    if base_env is None:
+        env = {key: os.environ[key] for key in SAFE_SUBPROCESS_ENV_KEYS
+               if key in os.environ}
+        env.setdefault("HOME", data_dir)
+        env.setdefault("TMPDIR", data_dir)
+    else:
+        env = dict(base_env)
     if configured_env:
         expanded = {key: expand_plugin_vars(value, root, data_dir)
                     for key, value in configured_env.items()}

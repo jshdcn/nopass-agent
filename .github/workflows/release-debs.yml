@@ -74,6 +74,7 @@ jobs:
           python3 tests/test_mcp_client.py
           python3 tests/test_skills.py
           python3 tests/test_plugin_runtime.py
+          python3 tests/test_plugin_deb.py
 
       - name: 生成校验文件
         run: |

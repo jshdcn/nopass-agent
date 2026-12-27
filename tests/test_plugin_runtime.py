@@ -145,6 +145,40 @@ check("use_skill加载完整技能",
 ok_mcp, mcp_text = registry.call("alpha__local__echo", {"text": "hi"})
 check("MCP工具可被注册表调用", ok_mcp and mcp_text == "echo:hi", mcp_text)
 
+print("== R7 profile插件权限与子进程环境 ==")
+alpha_prompt = runtime.skill_prompt({"AGENT_PLUGINS": "alpha"})
+check("AGENT_PLUGINS过滤技能索引",
+      "summarize" in alpha_prompt and "notes" not in alpha_prompt,
+      alpha_prompt)
+check("AGENT_PLUGINS过滤MCP工具",
+      set(runtime.tool_names({"AGENT_PLUGINS": "beta"})) == {"use_skill"}
+      and set(runtime.tool_names({"AGENT_PLUGINS": "alpha"})) ==
+      {"use_skill", "alpha__local__echo"}, runtime.tool_names({"AGENT_PLUGINS": "beta"}))
+check("AGENT_PLUGINS=none时无插件工具",
+      runtime.tool_names({"AGENT_PLUGINS": "none"}) == [],
+      runtime.tool_names({"AGENT_PLUGINS": "none"}))
+ok_deny, deny_text = registry.call(
+    "use_skill", {"name": "notes"}, {"cfg": {"AGENT_PLUGINS": "alpha"}})
+check("未启用插件的技能不可激活",
+      not ok_deny and "未启用" in deny_text, deny_text)
+old_secret = os.environ.get("AI_API_KEY")
+os.environ["AI_API_KEY"] = "must-not-leak"
+try:
+    clean_env = AP.plugin_subprocess_env(
+        os.path.join(plugins_dir, "alpha"), os.path.join(data_dir, "alpha"))
+finally:
+    if old_secret is None:
+        os.environ.pop("AI_API_KEY", None)
+    else:
+        os.environ["AI_API_KEY"] = old_secret
+check("MCP子进程环境不继承凭据", "AI_API_KEY" not in clean_env, clean_env)
+check("MCP子进程HOME/TMP指向PLUGIN_DATA",
+      clean_env.get("HOME") == os.path.join(data_dir, "alpha")
+      and clean_env.get("TMPDIR") == os.path.join(data_dir, "alpha"),
+      clean_env)
+check("PLUGIN_DATA目录权限为0700",
+      (os.stat(os.path.join(data_dir, "alpha")).st_mode & 0o777) == 0o700)
+
 print("== 主流程注入与关闭清理 ==")
 PR.close_plugin_runtime()
 global_rt = PR.initialize_plugin_runtime(
@@ -159,6 +193,23 @@ check("system prompt注入技能索引", "summarize" in system_prompt and
 check("system prompt含工具与轮次说明",
       "最多6轮" in system_prompt, system_prompt[:300])
 check("system prompt不泄漏技能正文", "SECRET_BODY" not in system_prompt)
+beta_tools = [s["function"]["name"] for s in
+              PA.configured_tools({"AGENT_PLUGINS": "beta"})]
+check("主流程按profile隐藏MCP工具", beta_tools == ["use_skill"], beta_tools)
+beta_prompt = OR._system_prompt("test:local", {"cfg": {"AGENT_PLUGINS": "beta"}})
+check("主流程按profile隐藏其他插件技能",
+      "notes" in beta_prompt and "summarize" not in beta_prompt,
+      beta_prompt[-300:])
+status_lines = global_rt.describe_status({"AGENT_PLUGINS": "alpha"})
+local_status = runtime.describe_status()
+check("status显示坏插件加载失败",
+      any("插件加载失败" in line and "broken" in line for line in local_status),
+      local_status)
+check("status反映插件与profile启用状态",
+      any("alpha 1.0.0" in line for line in status_lines) and
+      any("beta 1.0.0" in line and "未启用" in line for line in status_lines),
+      status_lines)
+
 global_rt.close()
 PR.close_plugin_runtime()
 check("关闭后use_skill已卸载",

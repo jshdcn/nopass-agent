@@ -55,7 +55,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 - `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`。
   **私有配置不从全局继承**：模型配置（`AI_BASE_URL`、`AI_MODEL`、`AI_FALLBACKS`）、
   API key（`AI_API_KEY` 及 `AI_FALLBACKS` 内各条的 `api_key`）、`AGENT_TOOLS`、
-  `AGENT_ALLOW_SHELL` 都只读当前 profile 的 env；没配就是空/默认值，
+  `AGENT_PLUGINS`、`AGENT_ALLOW_SHELL` 都只读当前 profile 的 env；没配就是空/默认值，
   不会用到 `hand` 的模型或额度。
 - 备选模型链用 `AI_FALLBACKS` 单行 JSON 数组配置，每项 `{"base_url","model","api_key"}`，
   按顺序在主模型失败后尝试；当前只读前 2 个备选（连同主模型共 3 个候选）。
@@ -63,14 +63,36 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 - `AGENT_TOOLS` 按 profile 配置模型 Function calling 工具列表（逗号或空格分隔，如
   `probe,propose`），默认空=不开放工具；与 `AGENT_ALLOW_SHELL` 解耦：`probe` 是否可用只看
   `AGENT_TOOLS`，`AGENT_ALLOW_SHELL=true` 只管 `/sys` 等命令通道（默认关闭）。
-- 系统提示词分段自动生成：基础人设为通用聊天助手；只有配置了 `AGENT_TOOLS` 才追加工具
-  说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，没有对应权限就不出现。
+- `AGENT_PLUGINS` 按 profile 控制插件可见性（逗号或空格分隔，如
+  `anti-cheating-assistant`），默认空=全部已安装插件；配置后只注入列表内插件的技能索引
+  和MCP工具，`use_skill` 也不能激活未启用插件的技能。
+- 系统提示词分段自动生成：基础人设为通用聊天助手；只有配置了 `AGENT_TOOLS` 或启用了
+  插件工具才追加工具说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，
+  没有对应权限就不出现。
 - 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
 - 本机 REPL 和定时任务没有 IM 身份，必须显式指定 profile，不再默认任何 profile：
   本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`；`--mock` 只把聊天改为本地回声，
   不跳过 profile 和权限，`/sys` 仍只看该 profile 的 `AGENT_ALLOW_SHELL`；
   `/usr/bin/nopass-run <任务名>` 通过 `NOPASS_PROFILE=<名>` 指定。
+
+## 插件deb安装与升级
+
+系统级插件由管理员以独立deb可选安装，核心包不绑定任何具体插件：
+
+```bash
+python3 packaging/build_plugin_deb.py <插件目录> --out dist
+sudo apt-get install -y ./dist/nopass-agent-plugin-<插件名>_<版本>_all.deb
+```
+
+- 包文件落到 `/opt/nopass-agent/plugins/<plugin.json里的name>/`，归属root、服务账号只读；
+  插件运行数据在 `/var/lib/nopass-agent/plugins/<name>/`，升级或卸载代码包时保留。
+- 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启三个连接器服务后生效，不在deb脚本里
+  自动重启全部服务。
+- `/status` 会列出已加载插件版本、技能/MCP/工具数量、当前profile是否启用及加载失败项；
+  单个插件或组件损坏只跳过该项，不影响其它插件。
+- MCP子进程只继承清理后的基础环境（PATH/语言/时区），不继承服务进程的API key等凭据；
+  显式配置的headers和env里不要放密钥，管理员安装的插件代码按可信处理。
 
 ## 安装后配置
 
@@ -289,7 +311,8 @@ python3 tests/test_agent_plugins.py   # 30 项，Agent Plugins 1.1 manifest、�
 python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、冲突隔离与编排调用
 python3 tests/test_mcp_client.py       # 29 项，MCP 2026-07-28 stdio/HTTP/SSE与插件注入
 python3 tests/test_skills.py           # 35 项，Agent Skills完整frontmatter、资源与索引注入
-python3 tests/test_plugin_runtime.py   # 17 项，插件运行态发现、技能索引、MCP工具与主流程注入
+python3 tests/test_plugin_runtime.py   # 28 项，插件运行态、profile可见性、环境隔离与主流程注入
+python3 tests/test_plugin_deb.py       # 12 项，插件deb构建、包元数据与安装路径
 ```
 
 ## 依赖的 apt 包

@@ -250,7 +250,7 @@ def _system_prompt(key, ctx):
         has_tools=bool(configured_tools(cfg)),
         has_shell=profile_allows_shell(cfg),
         max_tool_rounds=MAX_TOOL_ROUNDS,
-        skills_prompt=runtime.skill_prompt() if runtime is not None else None,
+        skills_prompt=runtime.skill_prompt(cfg) if runtime is not None else None,
     )
     ext = extension()
     hook = getattr(ext, "context", None) if ext is not None else None
@@ -496,7 +496,7 @@ def push(prompt, cfg, agent_name=""):
             has_tools=bool(configured_tools(cfg)),
             has_shell=profile_allows_shell(cfg),
             max_tool_rounds=MAX_TOOL_ROUNDS,
-            skills_prompt=runtime.skill_prompt() if runtime is not None else None)},
+            skills_prompt=runtime.skill_prompt(cfg) if runtime is not None else None)},
         {"role": "user", "content": prompt},
     ]
     return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
@@ -972,6 +972,9 @@ def cmd_status(ctx=None):
         capture_output=True, text=True,
     )
     lines.append(f"- 主体 deb 版本: {r.stdout.strip()}")
+    runtime = _ensure_plugin_runtime()
+    if runtime is not None:
+        lines.extend(runtime.describe_status((ctx or {}).get("cfg")))
     home = _load_home()
     if home:
         lines.append(f"- 主渠道: {home.get('name')}（设置于 {home.get('set_at')}）")

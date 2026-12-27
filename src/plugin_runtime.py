@@ -60,7 +60,9 @@ class PluginRuntime:
         if self.skill_index.skills:
             try:
                 self.skill_index.register_tool(
-                    self.registry, tool_name=_SKILL_TOOL_NAME, source="skills")
+                    self.registry, tool_name=_SKILL_TOOL_NAME, source="skills",
+                    allow_plugin=lambda plugin, ctx: self.plugin_enabled(
+                        plugin, (ctx or {}).get("cfg")))
                 self._skill_tool_registered = True
             except ToolRegistrationError as exc:
                 self.issues.append(f"use_skill注册失败：{exc}")
@@ -77,34 +79,83 @@ class PluginRuntime:
                 self.issues.append(f"{plugin.name}: PLUGIN_DATA路径逃出数据根目录")
                 return
             os.makedirs(target, exist_ok=True)
+            os.chmod(target, 0o700)
         except (OSError, ValueError) as exc:
             self.issues.append(
                 f"{plugin.name}: PLUGIN_DATA目录不可用：{exc}")
 
-    def skill_prompt(self):
-        return self.skill_index.render_prompt()
+    @staticmethod
+    def parse_profile_plugins(raw):
+        """解析profile的AGENT_PLUGINS；空或*表示全部插件。"""
+        return {
+            part.strip().lower()
+            for part in str(raw or "").replace(",", " ").split()
+            if part.strip()
+        }
 
-    def tool_names(self):
+    def plugin_enabled(self, plugin_name, cfg=None):
+        names = self.parse_profile_plugins((cfg or {}).get("AGENT_PLUGINS"))
+        if not names or "*" in names:
+            return True
+        return str(plugin_name or "").lower() in names
+
+    def _enabled_skill_plugins(self, cfg=None):
+        if cfg is None:
+            return None
+        return {name for name in self.plugins
+                if self.plugin_enabled(name, cfg)}
+
+    def skill_prompt(self, cfg=None):
+        return self.skill_index.render_prompt(self._enabled_skill_plugins(cfg))
+
+    def tool_names(self, cfg=None):
         names = []
         if self._skill_tool_registered:
             tool = self.registry.get(_SKILL_TOOL_NAME)
             if tool is not None and tool.source == "skills":
-                names.append(tool.name)
-        for name in self.mcp_bridge.function_tools:
-            if self.registry.get(name) is not None:
-                names.append(name)
+                if cfg is None or self.skill_index.skill_names(
+                        self._enabled_skill_plugins(cfg)):
+                    names.append(tool.name)
+        for name, info in self.mcp_bridge.function_tools.items():
+            if cfg is None or self.plugin_enabled(
+                    info.get("plugin", ""), cfg):
+                if self.registry.get(name) is not None:
+                    names.append(name)
         return names
 
-    def tool_specs(self):
+    def tool_specs(self, cfg=None):
         specs = []
-        for name in self.tool_names():
+        for name in self.tool_names(cfg):
             tool = self.registry.get(name)
             if tool is not None:
                 specs.append(tool.spec)
         return specs
 
-    def has_tools(self):
-        return bool(self.tool_names())
+    def has_tools(self, cfg=None):
+        return bool(self.tool_names(cfg))
+
+    def describe_status(self, cfg=None):
+        lines = []
+        if not self.plugins and not self.failures:
+            return ["- 插件: 无"]
+        for path, error in self.failures:
+            lines.append(
+                f"- 插件加载失败: {os.path.basename(path)}：{error}")
+        for name in sorted(self.plugins):
+            plugin = self.plugins[name]
+            version = plugin.manifest.get("version") or "未标版本"
+            mcp_tools = sum(
+                1 for info in self.mcp_bridge.function_tools.values()
+                if info.get("plugin") == name)
+            suffix = ""
+            if cfg is not None and not self.plugin_enabled(name, cfg):
+                suffix = "（当前profile未启用）"
+            lines.append(
+                f"- 插件 {name} {version}: 技能{len(plugin.skills)}，"
+                f"MCP服务{len(plugin.mcp_servers)}，工具{mcp_tools}{suffix}")
+        if self.issues:
+            lines.append(f"- 插件问题: {len(self.issues)}条")
+        return lines
 
     def close(self):
         if self._closed:
@@ -163,12 +214,12 @@ def current_plugin_runtime():
     return _RUNTIME
 
 
-def loaded_tool_specs():
-    """只返回已初始化运行态中的插件工具，不触发插件扫描。"""
+def loaded_tool_specs(cfg=None):
+    """只返回已初始化运行态中当前profile可见的插件工具，不触发插件扫描。"""
     runtime = _RUNTIME
     if runtime is None:
         return []
-    return runtime.tool_specs()
+    return runtime.tool_specs(cfg)
 
 
 def close_plugin_runtime():

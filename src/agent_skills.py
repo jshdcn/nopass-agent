@@ -455,16 +455,26 @@ class SkillIndex:
     def names(self):
         return sorted(self.skills)
 
-    def render_prompt(self):
+    def skill_names(self, plugin_names=None):
+        """返回技能名；plugin_names为None表示全部，空集合表示没有可用插件。"""
+        names = self.names()
+        if plugin_names is None:
+            return names
+        allowed = {str(item).lower() for item in plugin_names}
+        return [name for name in names
+                if (self.skills[name].plugin or "").lower() in allowed]
+
+    def render_prompt(self, plugin_names=None):
         """生成注入system prompt的技能元数据索引，不含SKILL.md正文。"""
-        if not self.skills:
+        names = self.skill_names(plugin_names)
+        if not names:
             return ""
         lines = [
             "## 可用技能",
             "下列技能只列出名称和描述。任务匹配时调用use_skill加载完整说明；"
             "需要读取技能内参考文件时再传resource参数。",
         ]
-        for name in self.names():
+        for name in names:
             skill = self.skills[name]
             desc = " ".join(skill.description.split())
             plugin = f"（插件：{skill.plugin}）" if skill.plugin else ""
@@ -504,12 +514,17 @@ class SkillIndex:
             },
         }
 
-    def register_tool(self, registry, tool_name="use_skill", source="skills"):
+    def register_tool(self, registry, tool_name="use_skill", source="skills",
+                      allow_plugin=None):
         """把use_skill注册进动态工具表；返回registry。"""
         def handler(args, ctx):
             args = args or {}
-            return self.activate(
-                args.get("name"), args.get("resource"))
+            name = args.get("name")
+            skill = self.get(name) if isinstance(name, str) else None
+            if (skill is not None and allow_plugin is not None
+                    and not allow_plugin(skill.plugin, ctx or {})):
+                raise SkillError(f"当前profile未启用技能所在插件：{skill.plugin}")
+            return self.activate(name, args.get("resource"))
 
         registry.register(
             self.tool_spec(tool_name), handler=handler, source=source)
