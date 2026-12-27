@@ -40,6 +40,7 @@ from feishu_card import build_confirm_card, parse_card_action
 from orchestrator import on_choice, respond
 
 CHANNEL = "飞书"
+CHANNEL_KEY = "feishu"
 
 cfg = {}
 agent_name = ""
@@ -209,7 +210,7 @@ def handle_message(data):
         # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议直接结束
         if not sender:
             return
-        profile, pcfg = resolve_profile_config(bot_id, sender)
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
             return
 
@@ -241,7 +242,7 @@ def _card_ctx(data):
     sender = (getattr(operator, "open_id", "") or "") if operator is not None else ""
     if not sender:
         return None
-    profile, pcfg = resolve_profile_config(bot_id, sender)
+    profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
     if not profile:
         return None
     return {

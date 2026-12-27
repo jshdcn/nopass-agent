@@ -30,6 +30,7 @@ from dedup import make_seen
 from orchestrator import respond, texts
 
 CHANNEL = "钉钉"
+CHANNEL_KEY = "dingtalk"
 
 # 接入层自己防重投：长连接断线重连 / 上游超时重试会把同一条消息再推一遍。
 # 报文标识（msgId）只在本渠道内去重用，不上交给编排层。
@@ -70,7 +71,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         sender = (incoming.sender_staff_id or incoming.sender_id or "").strip()
         if not sender:
             return AckMessage.STATUS_OK, "OK"
-        profile, pcfg = resolve_profile_config(self.bot_id, sender)
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, self.bot_id, sender)
         if not profile:
             return AckMessage.STATUS_OK, "OK"
 
