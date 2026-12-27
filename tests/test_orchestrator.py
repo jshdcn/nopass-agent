@@ -894,7 +894,7 @@ def _fake_develop_run(cmd, timeout=None):
                 fh.write("fake")
         return _FakeRun(0, "四包全部完成\n", "")
     if cmd.startswith("dpkg-query"):
-        return _FakeRun(0, "0.1.0-2+20261227100000.abc1234\n", "")
+        return _FakeRun(0, "0.1.0-2~dev.20261227100000.abc1234\n", "")
     return _FakeRun(0, "", "")
 
 
@@ -922,7 +922,7 @@ check("develop 通道安装本地编译出的四个包",
 check("develop 通道不走降级标志", dev_apt and "--allow-downgrades" not in dev_apt[0], dev_apt[:1])
 check("develop 结果带通道、编译产物与版本变化",
       "通道: develop" in r and "已编译 main 并生成 4 个包" in r
-      and " -> 0.1.0-2+20261227100000.abc1234" in r, r)
+      and " -> 0.1.0-2~dev.20261227100000.abc1234" in r, r)
 check("develop 重启仍是延迟异步执行", "sleep 5" in dev_joined, dev_joined[-300:])
 
 _dcalls["run"].clear()
@@ -943,7 +943,7 @@ def _fake_build_fail(cmd, timeout=None):
     if cmd.startswith("env -u NOPASS_VER"):
         return _FakeRun(1, "", "build boom")
     if cmd.startswith("dpkg-query"):
-        return _FakeRun(0, "0.1.0-2+old\n", "")
+        return _FakeRun(0, "0.1.0-2~dev.20261227000000.old\n", "")
     return _FakeRun(0, "", "")
 
 

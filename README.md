@@ -98,9 +98,9 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 版本号规则：
 
 - **正式发布**：`release-debs.yml` 从 tag 剥掉前导 `v` 传入 `NOPASS_VER`（`v0.1.0-2` → `0.1.0-2`），四个包的版本号与连接器 `deps` 互锁都取这个值
-- **快照包**（CI / 自测）：不传 `NOPASS_VER`，打包器派生 `BASE_VER+UTC时间戳.短哈希`，如 `0.1.0-2+20261223091509.c6fc21d`；时间戳保证后打的号更大，短哈希兜底同秒并发并可回溯提交
+- **开发快照包**（CI / 自测）：不传 `NOPASS_VER`，打包器派生 `BASE_VER~dev.UTC时间戳.短哈希`，如 `0.1.0-2~dev.20261227031500.abc1234`；`~` 让快照按 Debian 规则排在上一个正式版之后、`BASE_VER` 之前，时间戳保证后打的号更大，短哈希用于回溯提交
 - 同一个上游重打（打包修复、上游未变）只增修订号：`0.1.0-1` → `0.1.0-2`；上游有改动再增上游版本
-- 快照号高于基线、低于下一个正式版；快照之后不能再发一个同号的正式版，否则会被当成降级
+- 快照号严格低于同基线的正式版：例如 `0.1.0-1 < 0.1.0-2~dev.<时间>.<哈希> < 0.1.0-2`。因此每次发完正式版后，要把 main 上的 `BASE_VER` 升到下一个计划发布的版本，否则下一轮 develop 快照会低于已安装的正式版
 
 ## 升级 / 回滚
 
@@ -111,7 +111,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   - 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
   - 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
   - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
-  - 安装带 `--allow-downgrades`，这样从 develop 的较高快照版本切回 release 时不会被 apt 拒绝
+  - 安装带 `--allow-downgrades`，这样从 develop 快照切回当前已发布的旧版 release 时不会被 apt 拒绝（下一次正式版发布后，正式版版本号已高于快照，不再需要降级）
 - `UPDATE_CHANNEL=develop`：拉 `main` 分支最新源码编译。
   - 源码检出目录 `/var/lib/nopass-agent/repo`：没有就 `git clone --depth 1 --branch main`，已有就重置 origin 后 `fetch --depth 1 origin main` 并强制切到 `FETCH_HEAD`
   - 调用 `packaging/build_debs.py` 在服务器上打出四个快照版 deb，留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
@@ -136,8 +136,8 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 - `--reinstall`：版本号相同也要重装。不带它 apt 判「已是最新」直接跳过。
 - `--allow-downgrades`：装比当前更低的版本。`-y` 下 apt 没有这个参数会直接拒绝（`E: Packages were downgraded and -y was used without --allow-downgrades`），`--reinstall` 管不到降级。
 
-`/update` 始终带 `--reinstall`；`release` 通道另带 `--allow-downgrades` 以支持从 develop 快照切回，
-`develop` 通道只向快照版本递增安装，不带降级参数。
+`/update` 始终带 `--reinstall`；`release` 通道另带 `--allow-downgrades` 以支持从 develop 快照切回旧版，
+`develop` 通道只向同 `BASE_VER` 下更高的快照版本安装，不带降级参数。
 
 ## Agent 参与系统管理
 
