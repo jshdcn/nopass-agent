@@ -1,4 +1,4 @@
-"""配置加载：优先环境变量，其次 .env 文件。"""
+"""配置加载：默认值 < env 文件 < 进程环境；profile 文件覆盖全局配置。"""
 import os
 
 DEFAULTS = {
@@ -14,6 +14,7 @@ DEFAULTS = {
     "LISTEN_HOST": "127.0.0.1",
     "LISTEN_PORT": "9000",
     "AI_PRIMARY_NAME": "primary",
+    "AI_NAME": "",
     "AI_BASE_URL": "",
     "AI_API_KEY": "",
     "AI_MODEL": "",
@@ -23,6 +24,10 @@ DEFAULTS = {
     "AGENT_ENABLED": "true",
     # anticheat=反作弊模式（默认，不挂 ops 工具）；personal=个人助理模式（挂载自运维工具）
     "AGENT_MODE": "anticheat",
+    # 是否开放 /sys 等执行类命令；按 profile 配置，默认关闭
+    "AGENT_ALLOW_SHELL": "false",
+    "AGENT_SYS_ALLOWED_USERS": "",
+    "AGENT_CRON_ALLOWED_USERS": "",
     "WORKFLOW_ENABLED": "true",
     "RISK_BATCH_WORKERS": "4",
     "LOCAL_RAG_TOP_K": "3",
@@ -51,28 +56,89 @@ DEFAULTS = {
     "LOG_LEVEL": "INFO",
 }
 
+PROFILE_MAP_PATH = "/etc/nopass-agent/profiles.map"
+PROFILES_DIR = "/etc/nopass-agent/profiles"
 
-def _load_env_file(path):
-    if not os.path.exists(path):
-        return
-    with open(path, "r", encoding="utf-8") as fh:
+
+def _read_env_file(path):
+    values = {}
+    try:
+        fh = open(path, "r", encoding="utf-8")
+    except OSError:
+        return values
+    with fh:
         for raw in fh:
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            os.environ.setdefault(key, value)
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
 
 
 def load_config(env_path=None):
+    """读全局配置：DEFAULTS < env 文件 < 当前进程环境。"""
     env_path = env_path or "/etc/nopass-agent/env"
     if not os.path.exists(env_path):
         env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-    _load_env_file(env_path)
+    file_values = _read_env_file(env_path)
     cfg = dict(DEFAULTS)
     for key in cfg:
         if key in os.environ:
             cfg[key] = os.environ[key]
+        elif key in file_values:
+            cfg[key] = file_values[key]
     return cfg
+
+
+def resolve_profile(bot_id, uid, map_path=None):
+    """(bot_id, uid) -> profile 名；未命中返回空串。
+
+    映射表每行三列：bot_id uid profile；# 开头为注释。
+    空 bot_id / uid 直接返回空，平台测试或探活流量不会落到任何 profile。
+    """
+    bot_id = (bot_id or "").strip()
+    uid = (uid or "").strip()
+    if not (bot_id and uid):
+        return ""
+    path = map_path or PROFILE_MAP_PATH
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                if parts[0] == bot_id and parts[1] == uid:
+                    return parts[2]
+    except OSError:
+        return ""
+    return ""
+
+
+def load_profile_config(profile, env_path=None, profiles_dir=None):
+    """全局配置叠加 profile 自己的 env 文件（profiles/<名>.env）。"""
+    cfg = load_config(env_path)
+    if profile:
+        path = os.path.join(profiles_dir or PROFILES_DIR, f"{profile}.env")
+        cfg.update(_read_env_file(path))
+        cfg["NOPASS_PROFILE"] = profile
+    return cfg
+
+
+def resolve_profile_config(bot_id, uid, map_path=None, env_path=None,
+                           profiles_dir=None):
+    """一次解析出 (profile, cfg)；未命中返回 ("", {})。"""
+    profile = resolve_profile(bot_id, uid, map_path=map_path)
+    if not profile:
+        return "", {}
+    return profile, load_profile_config(
+        profile, env_path=env_path, profiles_dir=profiles_dir)
+
+
+def profile_allows_shell(cfg):
+    return str((cfg or {}).get("AGENT_ALLOW_SHELL") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )

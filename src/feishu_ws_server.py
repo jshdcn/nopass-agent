@@ -33,7 +33,7 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from dotenv import load_dotenv
 
-from config import load_config
+from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
 from feishu_card import build_confirm_card, parse_card_action
@@ -43,6 +43,7 @@ CHANNEL = "飞书"
 
 cfg = {}
 agent_name = ""
+bot_id = ""
 _lark_client = None
 
 # 接入层自己防重投：报文 message_id 只在本渠道去重用，不上交编排层。
@@ -195,14 +196,28 @@ def handle_message(data):
             return
 
         sender = ""
+        sender_type = ""
         sender_obj = getattr(event, "sender", None)
         sender_id = getattr(sender_obj, "sender_id", None)
         if sender_id is not None:
             sender = getattr(sender_id, "open_id", "") or ""
+        if sender_obj is not None:
+            sender_type = getattr(sender_obj, "sender_type", "") or ""
+        # 机器人/应用自己发的消息按协议忽略
+        if sender_type and sender_type != "user":
+            return
+        # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议直接结束
+        if not sender:
+            return
+        profile, pcfg = resolve_profile_config(bot_id, sender)
+        if not profile:
+            return
 
         actions = respond(text, {
-            "cfg": cfg, "mock": False, "channel": CHANNEL,
-            "chat_id": chat_id, "sender": sender, "allow_shell": True,
+            "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+            "mock": False, "channel": CHANNEL,
+            "chat_id": chat_id, "sender": sender,
+            "allow_shell": profile_allows_shell(pcfg),
             # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
             "notify": lambda line: send_text(chat_id, line),
             # 本渠道已实现确认卡片渲染与回传，自报支持
@@ -224,9 +239,16 @@ def _card_ctx(data):
     operator = getattr(event, "operator", None)
     chat_id = (getattr(context, "open_chat_id", "") or "") if context is not None else ""
     sender = (getattr(operator, "open_id", "") or "") if operator is not None else ""
+    if not sender:
+        return None
+    profile, pcfg = resolve_profile_config(bot_id, sender)
+    if not profile:
+        return None
     return {
-        "cfg": cfg, "mock": False, "channel": CHANNEL,
-        "chat_id": chat_id, "sender": sender, "allow_shell": True,
+        "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+        "mock": False, "channel": CHANNEL,
+        "chat_id": chat_id, "sender": sender,
+        "allow_shell": profile_allows_shell(pcfg),
         "notify": lambda line: send_text(chat_id, line),
         "confirm_supported": True,
     }
@@ -239,6 +261,8 @@ def _handle_card_action(data):
         if not pid:
             return
         ctx = _card_ctx(data)
+        if not ctx:
+            return
         actions = on_choice(ctx, pid, accept)
         chat_id = ctx.get("chat_id", "")
         if chat_id:
@@ -256,7 +280,7 @@ def on_card_action(data):
 
 
 def main():
-    global cfg, agent_name, _lark_client
+    global cfg, agent_name, bot_id, _lark_client
     load_dotenv("/etc/nopass-agent/env")
 
     app_id = os.getenv("FEISHU_APP_ID", "").strip()
@@ -267,6 +291,7 @@ def main():
 
     cfg = load_config()
     agent_name = os.getenv("AI_NAME", "").strip()
+    bot_id = app_id
     _lark_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
 
     event_handler = (
