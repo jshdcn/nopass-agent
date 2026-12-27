@@ -202,7 +202,8 @@ try:
 finally:
     O.MAX_TOOL_ROUNDS = old_max
 check("轮次说明跟随 MAX_TOOL_ROUNDS", "最多7轮" in prompt7 and "前6轮可调用工具" in prompt7, prompt7)
-check("无工具 profile 不提示工具轮次", "最多6轮" not in O._system_prompt("飞书:oc_1", ctx(cfg={})), O._system_prompt("飞书:oc_1", ctx(cfg={})))
+no_tool_prompt = O._system_prompt("飞书:oc_1", ctx(cfg={"AGENT_PLUGINS": "none"}))
+check("无工具 profile 不提示工具轮次", "最多6轮" not in no_tool_prompt, no_tool_prompt)
 
 reset()
 os.environ["NOPASS_EXTENSION"] = "no_such_module_xyz"
