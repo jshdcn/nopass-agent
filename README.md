@@ -55,6 +55,45 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   profile 覆盖后的值。未映射或拿不到用户身份的平台测试/探活流量不进任何 profile，
   由 adapter 按渠道协议直接确认或忽略。
 
+## 安装后配置
+
+deb 只铺代码、上游 SDK 和 unit，不含凭据与映射表。装完从样例落地三份配置，样例在
+`/usr/share/doc/python3-nopass-agent/examples/`。
+
+| 样例 | 目标位置 | 内容 |
+|---|---|---|
+| `env.example` | `/etc/nopass-agent/env` | 全局渠道凭据、主模型与共享运行项 |
+| `profiles.map.example` | `/etc/nopass-agent/profiles.map` | `channel bot_id uid profile` 映射 |
+| `profile.env.example` | `/etc/nopass-agent/profiles/<profile>.env` | 单 profile 模型链与执行开关 |
+
+落地步骤：
+
+```bash
+sudo mkdir -p /etc/nopass-agent/profiles /var/lib/nopass-agent
+sudo cp /usr/share/doc/python3-nopass-agent/examples/env.example /etc/nopass-agent/env
+sudo cp /usr/share/doc/python3-nopass-agent/examples/profiles.map.example /etc/nopass-agent/profiles.map
+sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.env.example /etc/nopass-agent/profiles/hand.env
+```
+
+编辑填值（样例占位一律 `CHANGE_ME`）：
+
+- `env`：填接入渠道的凭据和主模型；备选/兜底模型不用就留空注释。
+- `profiles.map`：每行一条映射，`bot_id` 填对应渠道凭据，`uid` 填用户标识；钉钉写成 `<corpId>:<staffId>`。
+- `profiles/<profile>.env`：模型 key 和 `AGENT_ALLOW_SHELL` 只写本文件，不从全局继承；文件名与映射最后一列一致。
+
+权限：配置文件 `root:<服务账号> 640`，`profiles/` 目录 `root:<服务账号> 750`；
+状态目录 `/var/lib/nopass-agent/` 属服务账号。服务账号以 unit 的 `User=` 为准（线上为 ubuntu）。
+
+启动与收尾：
+
+```bash
+systemctl daemon-reload
+systemctl enable --now nopass-agent nopass-agent-dingtalk nopass-agent-feishu
+```
+
+- 主渠道：在 IM 会话里发 `/sethome` 登记当前会话，定时任务推送与运维消息发到这里。
+- 定时任务：`/etc/cron.d/nopass-agent-<名>` 一行调度，提示词放 `/var/lib/nopass-agent/jobs/<名>.txt`，执行器 `NOPASS_PROFILE=<名> nopass-run <名>`。
+
 ## 构建
 
 在目标服务器上（或在 clone 目录里指定 `NOPASS_SRC`）：

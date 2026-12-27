@@ -71,6 +71,10 @@ WHEELS = os.path.abspath(os.environ.get(
     "NOPASS_WHEELS",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "third_party"),
 ))
+# 配置样例（env / profiles.map / profile.env 模板），随主体包铺到 doc/examples
+EXAMPLES = os.path.abspath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), os.pardir, "examples"
+))
 # 工作目录放磁盘（/var/tmp），不放 /tmp：容器/VM 上 /tmp 常是 tmpfs，
 # 占用直接吃 RAM，打包解 wheel 约 100M/次，堆满后会触发
 # "Disk quota exceeded" 且把内存压到 OOM。NOPASS_WORK_DIR 可覆盖。
@@ -131,6 +135,7 @@ JOBS = [
         "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
                   "orchestrator.py", "dedup.py"],
         "units": {},
+        "examples": True,
         "bins": {"/usr/bin/nopass-run": (
             "#!/usr/bin/python3\n"
             "import sys\n"
@@ -284,6 +289,13 @@ def build(job):
         os.makedirs(root + SYS, exist_ok=True)
         with open(os.path.join(root + SYS, u_name), "w") as fh:
             fh.write(u_content)
+
+    # 配置样例铺到 /usr/share/doc/<包名>/examples，仅供管理员参考，程序不读取
+    if job.get("examples") and os.path.isdir(EXAMPLES):
+        ex_dst = os.path.join(root, "usr/share/doc", job["name"], "examples")
+        os.makedirs(ex_dst, exist_ok=True)
+        for name in sorted(os.listdir(EXAMPLES)):
+            shutil.copy2(os.path.join(EXAMPLES, name), os.path.join(ex_dst, name))
 
     # maintainer script：随包 unit 在 postinst 里 enable + start，prerm 里 disable。
     # 这是 systemd 打包的标准做法（debhelper 的 dh_installsystemd 生成同样逻辑），
