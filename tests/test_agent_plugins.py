@@ -134,6 +134,34 @@ check("MCP占位符展开",
       expanded["args"][1] == p.data_dir + "/validator"
       and expanded["env"]["CONFIG"] == p.root + "/config.json"
       and expanded["cwd"] == p.root, expanded)
+check("MCP相对command解析为插件内绝对路径",
+      expanded["command"] == os.path.join(p.root, "bin/validator"), expanded)
+no_cwd = dict(p.mcp_servers["local-validator"])
+no_cwd.pop("cwd")
+expanded_no_cwd = AP.expanded_mcp_server(no_cwd, p.root, p.data_dir)
+check("MCP省略cwd默认插件根目录", expanded_no_cwd["cwd"] == p.root,
+      expanded_no_cwd)
+for raw_cwd, expected_cwd in (
+    ("./sub", os.path.join(p.root, "sub")),
+    ("${PLUGIN_ROOT}/sub", os.path.join(p.root, "sub")),
+    ("${PLUGIN_ROOT}", p.root),
+    ("${PLUGIN_DATA}/sub", os.path.join(p.data_dir, "sub")),
+    ("${PLUGIN_DATA}", p.data_dir),
+):
+    cfg = dict(p.mcp_servers["local-validator"])
+    cfg["cwd"] = raw_cwd
+    got = AP.expanded_mcp_server(cfg, p.root, p.data_dir)["cwd"]
+    check(f"MCP cwd解析 {raw_cwd}", got == expected_cwd, got)
+for label, cfg in (
+    ("command逃逸", {"type": "stdio", "command": "./../escape"}),
+    ("cwd逃逸", {"type": "stdio", "command": "python3",
+                 "cwd": "${PLUGIN_ROOT}/../escape"}),
+):
+    try:
+        AP.expanded_mcp_server(cfg, p.root, p.data_dir)
+        check(label + "被拒绝", False)
+    except ValueError:
+        check(label + "被拒绝", True)
 check("hook args占位符展开",
       AP.expanded_hook_handler(p.hooks["SessionStart"][0], p.root, p.data_dir)["args"][0]
       == p.root + "/x")

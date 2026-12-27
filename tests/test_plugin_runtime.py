@@ -97,12 +97,14 @@ write(os.path.join(alpha, "plugin.json"), json.dumps({
 }))
 write(os.path.join(alpha, "skills", "summarize", "SKILL.md"),
       "---\nname: summarize\ndescription: 总结文本\n---\n\n# 总结\nSECRET_BODY\n")
-write(os.path.join(alpha, "server.py"), STDIO_SERVER)
+server_path = os.path.join(alpha, "server")
+write(server_path, "#!/usr/bin/env python3\n" + STDIO_SERVER)
+os.chmod(server_path, 0o755)
 write(os.path.join(alpha, "mcp.json"), json.dumps({
     "$schema": AP.MCP_SCHEMA,
     "mcpServers": {"local": {
-        "type": "stdio", "command": "python3", "args": ["./server.py"],
-        "cwd": "${PLUGIN_ROOT}", "env": {"ALPHA_DATA": "${PLUGIN_DATA}"},
+        "type": "stdio", "command": "./server",
+        "env": {"ALPHA_DATA": "${PLUGIN_DATA}"},
     }},
 }))
 beta = os.path.join(plugins_dir, "beta")

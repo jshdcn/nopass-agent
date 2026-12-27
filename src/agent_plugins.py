@@ -508,10 +508,48 @@ def expand_plugin_vars(value, root, data_dir):
     return _PLACEHOLDER_RE.sub(lambda match: mapping[match.group(0)], value)
 
 
+def _resolve_plugin_command(command, root):
+    """把 ./ 开头的插件内启动命令解析为绝对路径；裸命令名保持不动。"""
+    if not isinstance(command, str) or not command.startswith("./"):
+        return command
+    root_real = os.path.realpath(root)
+    target = os.path.realpath(os.path.join(root_real, command))
+    if not _is_within(root_real, target):
+        raise ValueError(f"命令路径逃出插件根目录：{command}")
+    return target
+
+
+def _resolve_plugin_cwd(cwd, root, data_dir):
+    """按规范解析 stdio 的 cwd 到插件根目录或 PLUGIN_DATA 下的绝对路径。"""
+    root_real = os.path.realpath(root)
+    data_real = os.path.realpath(data_dir)
+    expanded = expand_plugin_vars(cwd, root, data_dir)
+    if cwd.startswith("./"):
+        base = root_real
+        target = os.path.realpath(os.path.join(root_real, expanded))
+    elif cwd == "${PLUGIN_ROOT}" or cwd.startswith("${PLUGIN_ROOT}/"):
+        base = root_real
+        target = os.path.realpath(expanded)
+    elif cwd == "${PLUGIN_DATA}" or cwd.startswith("${PLUGIN_DATA}/"):
+        base = data_real
+        target = os.path.realpath(expanded)
+    else:
+        raise ValueError(f"cwd 不是合法的插件路径：{cwd}")
+    if not _is_within(base, target):
+        raise ValueError(f"cwd 解析后逃出对应根目录：{cwd}")
+    return target
+
+
 def expanded_mcp_server(server, root, data_dir):
-    """返回给MCP客户端使用的展开后配置；不修改原对象。"""
+    """返回给MCP客户端使用的展开后配置；不修改原对象。
+
+    stdio 的 ./command 解析为插件根目录下绝对路径，省略 cwd 时默认插件根目录；
+    args/env/cwd 中的 PLUGIN_ROOT、PLUGIN_DATA 占位符按规范单次展开。
+    """
     out = dict(server)
     if out.get("type") == "stdio":
+        if "command" in out:
+            out["command"] = _resolve_plugin_command(out["command"], root)
         if "args" in out:
             out["args"] = [expand_plugin_vars(x, root, data_dir)
                            for x in out["args"]]
@@ -519,7 +557,9 @@ def expanded_mcp_server(server, root, data_dir):
             out["env"] = {k: expand_plugin_vars(v, root, data_dir)
                           for k, v in out["env"].items()}
         if "cwd" in out:
-            out["cwd"] = expand_plugin_vars(out["cwd"], root, data_dir)
+            out["cwd"] = _resolve_plugin_cwd(out["cwd"], root, data_dir)
+        else:
+            out["cwd"] = os.path.realpath(root)
     return out
 
 
