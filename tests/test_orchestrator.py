@@ -194,6 +194,15 @@ reset()
 os.environ["NOPASS_EXTENSION"] = "nopass_ext_demo"
 O.respond("普通聊天", ctx())
 check("扩展可注入上下文", "RAG标记" in captured.get("system", ""), captured.get("system", "")[:80])
+check("system 固定说明总轮次", "最多6轮" in captured.get("system", "") and "前5轮可调用工具" in captured.get("system", ""), captured.get("system", ""))
+old_max = O.MAX_TOOL_ROUNDS
+O.MAX_TOOL_ROUNDS = 7
+try:
+    prompt7 = O._system_prompt("飞书:oc_1", ctx())
+finally:
+    O.MAX_TOOL_ROUNDS = old_max
+check("轮次说明跟随 MAX_TOOL_ROUNDS", "最多7轮" in prompt7 and "前6轮可调用工具" in prompt7, prompt7)
+check("无工具 profile 不提示工具轮次", "最多6轮" not in O._system_prompt("飞书:oc_1", ctx(cfg={})), O._system_prompt("飞书:oc_1", ctx(cfg={})))
 
 reset()
 os.environ["NOPASS_EXTENSION"] = "no_such_module_xyz"

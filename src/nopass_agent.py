@@ -120,15 +120,21 @@ def configured_tools(cfg):
 
 
 def build_system_prompt(agent_name=None, channel=None, sender=None,
-                        has_tools=False, has_shell=False):
+                        has_tools=False, has_shell=False, max_tool_rounds=None):
     """构造 system prompt：基础人设 + 按当前 profile 能力追加的段落 + 运行时上下文。
 
     分段自动生成：只有配置了工具的 profile 才出现工具段，只有
     AGENT_ALLOW_SHELL=true 的 profile 才出现 /sys 通道段。
+    max_tool_rounds 由编排层传入，轮次说明随 MAX_TOOL_ROUNDS 单一来源变化。
     """
     parts = [CHAT_SYSTEM_PROMPT.strip()]
     if has_tools:
         parts.append(TOOLS_PROMPT.strip())
+        if max_tool_rounds:
+            parts.append(
+                f"每次回复最多{max_tool_rounds}轮：前{max_tool_rounds - 1}轮可调用工具，"
+                "最后1轮只能总结；请省着用，优先合并命令。"
+            )
     if has_shell:
         parts.append(SHELL_PROMPT.strip())
     if agent_name:

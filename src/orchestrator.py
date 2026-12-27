@@ -239,6 +239,7 @@ def _system_prompt(key, ctx):
         sender=ctx.get("sender"),
         has_tools=bool(configured_tools(cfg)),
         has_shell=profile_allows_shell(cfg),
+        max_tool_rounds=MAX_TOOL_ROUNDS,
     )
     ext = extension()
     hook = getattr(ext, "context", None) if ext is not None else None
@@ -482,7 +483,8 @@ def push(prompt, cfg, agent_name=""):
         {"role": "system", "content": build_system_prompt(
             agent_name=agent_name, channel=channel,
             has_tools=bool(configured_tools(cfg)),
-            has_shell=profile_allows_shell(cfg))},
+            has_shell=profile_allows_shell(cfg),
+            max_tool_rounds=MAX_TOOL_ROUNDS)},
         {"role": "user", "content": prompt},
     ]
     return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
