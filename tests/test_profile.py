@@ -47,19 +47,30 @@ for k in ("AI_MODEL", "AI_API_KEY", "AGENT_ALLOW_SHELL", "AI_NAME"):
 
 map_path = os.path.join(tmp, "profiles.map")
 with open(map_path, "w", encoding="utf-8") as fh:
-    fh.write("# bot_id uid profile\n"
-             "botA uid1 hand\n"
-             "botA uid2 guest\n"
+    fh.write("# channel bot_id uid profile\n"
+             "feishu botA uid1 hand\n"
+             "feishu botA uid2 guest\n"
+             "dingtalk botD corpA:uid1 hand\n"
+             "dingtalk botD corpB:uid1 guest\n"
              "bad-line\n"
-             "botB uid1 hand\n")
+             "wecom botB uid1 hand\n"
+             "飞书 botF uid9 guest\n")
 
 print("== 映射表 ==")
-check("精确命中", C.resolve_profile("botA", "uid1", map_path=map_path) == "hand")
-check("同一 bot 不同 uid", C.resolve_profile("botA", "uid2", map_path=map_path) == "guest")
-check("不同 bot 不串", C.resolve_profile("botC", "uid1", map_path=map_path) == "")
-check("缺 uid 不命中", C.resolve_profile("botA", "", map_path=map_path) == "")
-check("缺 bot 不命中", C.resolve_profile("", "uid1", map_path=map_path) == "")
-check("映射表不存在返回空", C.resolve_profile("botA", "uid1",
+check("精确命中", C.resolve_profile("feishu", "botA", "uid1", map_path=map_path) == "hand")
+check("同一 bot 不同 uid", C.resolve_profile("feishu", "botA", "uid2", map_path=map_path) == "guest")
+check("不同 bot 不串", C.resolve_profile("feishu", "botC", "uid1", map_path=map_path) == "")
+check("不同渠道同 bot 不串", C.resolve_profile("dingtalk", "botA", "uid1", map_path=map_path) == "")
+check("同 uid 不同渠道各自命中",
+      C.resolve_profile("dingtalk", "botD", "corpA:uid1", map_path=map_path) == "hand"
+      and C.resolve_profile("wecom", "botB", "uid1", map_path=map_path) == "hand")
+check("钉钉同 bot 同 staffId 按企业区分",
+      C.resolve_profile("dingtalk", "botD", "corpB:uid1", map_path=map_path) == "guest")
+check("中文渠道别名", C.resolve_profile("feishu", "botF", "uid9", map_path=map_path) == "guest")
+check("缺 uid 不命中", C.resolve_profile("feishu", "botA", "", map_path=map_path) == "")
+check("缺 bot 不命中", C.resolve_profile("feishu", "", "uid1", map_path=map_path) == "")
+check("缺渠道不命中", C.resolve_profile("", "botA", "uid1", map_path=map_path) == "")
+check("映射表不存在返回空", C.resolve_profile("feishu", "botA", "uid1",
                                             map_path=os.path.join(tmp, "no.map")) == "")
 
 print("== profile env 覆盖 ==")
@@ -76,10 +87,10 @@ check("未设权限默认关闭", C.profile_allows_shell(guest) is False, guest)
 missing = C.load_profile_config("nobody", env_path=base_env, profiles_dir=pdir)
 check("profile 文件缺失回退全局", missing.get("AI_MODEL") == "base-model", missing)
 
-p, cfg = C.resolve_profile_config("botA", "uid1", map_path=map_path,
+p, cfg = C.resolve_profile_config("feishu", "botA", "uid1", map_path=map_path,
                                   env_path=base_env, profiles_dir=pdir)
 check("一次解析 profile+cfg", p == "hand" and cfg.get("AI_MODEL") == "hand-model", (p, cfg))
-p, cfg = C.resolve_profile_config("botC", "uid1", map_path=map_path,
+p, cfg = C.resolve_profile_config("feishu", "botC", "uid1", map_path=map_path,
                                   env_path=base_env, profiles_dir=pdir)
 check("未映射返回空", p == "" and cfg == {}, (p, cfg))
 

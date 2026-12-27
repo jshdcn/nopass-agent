@@ -30,6 +30,7 @@ from dedup import make_seen
 from orchestrator import respond, texts
 
 CHANNEL = "钉钉"
+CHANNEL_KEY = "dingtalk"
 
 # 接入层自己防重投：长连接断线重连 / 上游超时重试会把同一条消息再推一遍。
 # 报文标识（msgId）只在本渠道内去重用，不上交给编排层。
@@ -66,11 +67,16 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         if not _seen.first_seen(msg_id):
             return AckMessage.STATUS_OK, "OK"
 
-        # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议确认即可
-        sender = (incoming.sender_staff_id or incoming.sender_id or "").strip()
-        if not sender:
+        # senderStaffId 只在一个企业内唯一：同一个机器人可被多个企业安装，
+        # 所以映射 uid 用 <senderCorpId>:<senderStaffId> 组合，不能只用 staffId；
+        # sender_id 是钉钉加密的机器人侧标识（$:LWCP_v1:$...），不是同一值域，
+        # 也不拿来兜底。拿不到企业或员工身份（含平台测试/探活流量）不进任何 profile。
+        corp_id = (getattr(incoming, "sender_corp_id", "") or "").strip()
+        staff_id = (getattr(incoming, "sender_staff_id", "") or "").strip()
+        if not (corp_id and staff_id):
             return AckMessage.STATUS_OK, "OK"
-        profile, pcfg = resolve_profile_config(self.bot_id, sender)
+        sender = f"{corp_id}:{staff_id}"
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, self.bot_id, sender)
         if not profile:
             return AckMessage.STATUS_OK, "OK"
 

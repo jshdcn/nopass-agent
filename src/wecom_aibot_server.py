@@ -34,6 +34,7 @@ from orchestrator import respond, texts
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
+CHANNEL_KEY = "wecom"
 
 # 接入层自己防重投：body.msgid 是本次回调的唯一排重标志，只在本渠道去重用，
 # 不上交编排层；headers.req_id 只用于回复时透传关联请求，不参与判重。
@@ -133,7 +134,7 @@ def main():
         # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议直接结束
         if not sender:
             return
-        profile, pcfg = resolve_profile_config(bot_id, sender)
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
             return
         chat_id = sender

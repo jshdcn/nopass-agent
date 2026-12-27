@@ -43,9 +43,11 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 一个进程内按 `(bot_id, uid)` 分流到虚拟 profile，不新建 OS 用户；所有 profile 共用
 服务身份执行，隔离靠配置表而不是系统权限。
 
-- `/etc/nopass-agent/profiles.map`：每行 `bot_id uid profile`，`#` 注释。
+- `/etc/nopass-agent/profiles.map`：每行 `channel bot_id uid profile`，`#` 注释。
+  `channel` 取 `feishu` / `dingtalk` / `wecom`（也认 飞书 / 钉钉 / 企业微信）；
   `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`；
-  `uid` 是渠道用户标识：飞书 `open_id`、钉钉 `staffId`（缺省 `sender_id`）、企微 `userid`。
+  `uid` 是渠道用户标识：飞书 `open_id`、企微 `userid`；
+  钉钉 `senderStaffId` 只在企业内唯一，写成 `<senderCorpId>:<senderStaffId>`（不用加密的 `sender_id` 兜底）。
 - `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`，
   覆盖全局 `/etc/nopass-agent/env`；`AGENT_ALLOW_SHELL=true` 才开放 `/sys` 等执行类命令
   （默认关闭）。

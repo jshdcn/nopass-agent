@@ -89,15 +89,29 @@ def load_config(env_path=None):
     return cfg
 
 
-def resolve_profile(bot_id, uid, map_path=None):
-    """(bot_id, uid) -> profile 名；未命中返回空串。
+CHANNEL_ALIASES = {
+    "feishu": "feishu", "飞书": "feishu",
+    "dingtalk": "dingtalk", "钉钉": "dingtalk",
+    "wecom": "wecom", "企业微信": "wecom",
+}
 
-    映射表每行三列：bot_id uid profile；# 开头为注释。
-    空 bot_id / uid 直接返回空，平台测试或探活流量不会落到任何 profile。
+
+def _channel_key(name):
+    raw = (name or "").strip()
+    return CHANNEL_ALIASES.get(raw.lower(), CHANNEL_ALIASES.get(raw, raw))
+
+
+def resolve_profile(channel, bot_id, uid, map_path=None):
+    """(channel, bot_id, uid) -> profile 名；未命中返回空串。
+
+    映射表每行四列：channel bot_id uid profile；# 开头为注释。
+    channel 取 feishu / dingtalk / wecom（也认 飞书 / 钉钉 / 企业微信）。
+    空 channel / bot_id / uid 直接返回空，平台测试或探活流量不会落到任何 profile。
     """
+    channel = _channel_key(channel)
     bot_id = (bot_id or "").strip()
     uid = (uid or "").strip()
-    if not (bot_id and uid):
+    if not (channel and bot_id and uid):
         return ""
     path = map_path or PROFILE_MAP_PATH
     try:
@@ -107,10 +121,11 @@ def resolve_profile(bot_id, uid, map_path=None):
                 if not line:
                     continue
                 parts = line.split()
-                if len(parts) < 3:
+                if len(parts) < 4:
                     continue
-                if parts[0] == bot_id and parts[1] == uid:
-                    return parts[2]
+                if (_channel_key(parts[0]) == channel
+                        and parts[1] == bot_id and parts[2] == uid):
+                    return parts[3]
     except OSError:
         return ""
     return ""
@@ -126,10 +141,10 @@ def load_profile_config(profile, env_path=None, profiles_dir=None):
     return cfg
 
 
-def resolve_profile_config(bot_id, uid, map_path=None, env_path=None,
+def resolve_profile_config(channel, bot_id, uid, map_path=None, env_path=None,
                            profiles_dir=None):
     """一次解析出 (profile, cfg)；未命中返回 ("", {})。"""
-    profile = resolve_profile(bot_id, uid, map_path=map_path)
+    profile = resolve_profile(channel, bot_id, uid, map_path=map_path)
     if not profile:
         return "", {}
     return profile, load_profile_config(
