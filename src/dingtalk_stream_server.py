@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 import dingtalk_stream
 from dingtalk_stream import AckMessage
 
-from config import load_config
+from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
 from orchestrator import respond, texts
@@ -48,11 +48,9 @@ def send_text(chat_id, text):
 
 
 class BotHandler(dingtalk_stream.ChatbotHandler):
-    def __init__(self, cfg, agent_name):
+    def __init__(self, bot_id):
         super().__init__()
-        self.cfg = cfg
-        self.agent_name = agent_name
-        self.ctx = {"cfg": cfg, "mock": False}
+        self.bot_id = bot_id
 
     async def process(self, callback):
         incoming = dingtalk_stream.ChatbotMessage.from_dict(callback.data)
@@ -68,8 +66,15 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         if not _seen.first_seen(msg_id):
             return AckMessage.STATUS_OK, "OK"
 
-        conv_id = incoming.conversation_id or incoming.sender_id or "default"
-        sender = incoming.sender_nick or incoming.sender_id or ""
+        # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议确认即可
+        sender = (incoming.sender_staff_id or incoming.sender_id or "").strip()
+        if not sender:
+            return AckMessage.STATUS_OK, "OK"
+        profile, pcfg = resolve_profile_config(self.bot_id, sender)
+        if not profile:
+            return AckMessage.STATUS_OK, "OK"
+
+        conv_id = incoming.conversation_id or sender
 
         # 被引用消息：SDK 未映射引用字段，回原始报文兜底取。报文若内嵌了引用正文
         # 就一并交给编排层；没有正文时不猜内容，也不把消息 ID 传进编排层。
@@ -84,8 +89,9 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
 
         # respond() 内部同步调模型（requests），丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, text, {
-            **self.ctx, "channel": CHANNEL, "chat_id": conv_id,
-            "sender": sender, "allow_shell": True,
+            "cfg": pcfg, "profile": profile, "bot_id": self.bot_id,
+            "mock": False, "channel": CHANNEL, "chat_id": conv_id,
+            "sender": sender, "allow_shell": profile_allows_shell(pcfg),
             "reply_text": reply_text,
             # 进度回报只能走 deliver：后台线程拿不到 session_webhook
             "notify": lambda line: send_text(
@@ -113,12 +119,11 @@ def main():
         return 1
 
     cfg = load_config()
-    agent_name = os.getenv("AI_NAME", "").strip()
 
     credential = dingtalk_stream.Credential(client_id, client_secret)
     client = dingtalk_stream.DingTalkStreamClient(credential)
     client.register_callback_handler(
-        dingtalk_stream.ChatbotMessage.TOPIC, BotHandler(cfg, agent_name)
+        dingtalk_stream.ChatbotMessage.TOPIC, BotHandler(client_id)
     )
 
     print("钉钉 Stream 客户端启动中…", flush=True)

@@ -38,6 +38,21 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
 ```
 
+## 多 profile（弱隔离）
+
+一个进程内按 `(bot_id, uid)` 分流到虚拟 profile，不新建 OS 用户；所有 profile 共用
+服务身份执行，隔离靠配置表而不是系统权限。
+
+- `/etc/nopass-agent/profiles.map`：每行 `bot_id uid profile`，`#` 注释。
+  `bot_id` 是渠道凭据：飞书 `FEISHU_APP_ID`、钉钉 `DINGTALK_CLIENT_ID`、企微 `WECHAT_BOT_ID`；
+  `uid` 是渠道用户标识：飞书 `open_id`、钉钉 `staffId`（缺省 `sender_id`）、企微 `userid`。
+- `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`，
+  覆盖全局 `/etc/nopass-agent/env`；`AGENT_ALLOW_SHELL=true` 才开放 `/sys` 等执行类命令
+  （默认关闭）。
+- 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键，模型与人设配置取
+  profile 覆盖后的值。未映射或拿不到用户身份的平台测试/探活流量不进任何 profile，
+  由 adapter 按渠道协议直接确认或忽略。
+
 ## 构建
 
 在目标服务器上（或在 clone 目录里指定 `NOPASS_SRC`）：
@@ -202,6 +217,7 @@ python3 tests/test_orchestrator.py     # 92 项，离线，不碰任何真实渠
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
+python3 tests/test_profile.py         # 23 项，多 profile 映射、配置覆盖、会话与授权隔离
 ```
 
 ## 依赖的 apt 包

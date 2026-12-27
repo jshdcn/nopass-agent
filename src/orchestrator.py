@@ -198,7 +198,9 @@ def extension():
 
 
 def _session_key(ctx):
-    return f"{ctx.get('channel') or 'local'}:{ctx.get('chat_id') or 'local'}"
+    base = f"{ctx.get('channel') or 'local'}:{ctx.get('chat_id') or 'local'}"
+    profile = (ctx.get("profile") or "").strip()
+    return f"{profile}:{base}" if profile else base
 
 
 REF_MAX_CHARS = 2000    # 引用正文回灌模型的截断长度
@@ -220,8 +222,9 @@ def _compose_user_message(content, ctx):
 
 
 def _system_prompt(key, ctx):
+    cfg = ctx.get("cfg") or {}
     prompt = build_system_prompt(
-        agent_name=(os.getenv("AI_NAME") or "").strip() or None,
+        agent_name=(cfg.get("AI_NAME") or "").strip() or None,
         channel=ctx.get("channel"),
         sender=ctx.get("sender"),
     )
@@ -461,6 +464,7 @@ def _pend(cmd, ctx):
         _PENDING[pid] = (
             cmd, time.time(), ctx.get("channel", ""),
             ctx.get("chat_id", ""), ctx.get("sender", ""),
+            ctx.get("profile", ""),
         )
     return pid
 
@@ -498,7 +502,8 @@ def on_choice(ctx, choice_id, accept=True):
         item = _PENDING.pop(choice_id, None)
     if item is None or not accept:
         return []
-    cmd, ts, channel, chat_id, sender = item
+    cmd, ts, channel, chat_id, sender = item[:5]
+    profile = item[5] if len(item) > 5 else ""
     if time.time() - ts > PENDING_TTL:
         return []
     if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
@@ -506,6 +511,9 @@ def on_choice(ctx, choice_id, accept=True):
         return []
     if (sender or "") != (ctx.get("sender") or ""):
         print("[编排层] 丢弃他人代点的确认请求", flush=True)
+        return []
+    if (profile or "") != (ctx.get("profile") or ""):
+        print("[编排层] 丢弃跨profile的确认请求", flush=True)
         return []
     # 走 match_command 而不是直接跑 shell：确认件不能绕过授权与渠道开关，
     # /sys 与 /sethome、/update、/status 共用一套入口
@@ -531,7 +539,9 @@ _undelivered_lock = threading.RLock()
 
 
 def _undelivered_key(ctx):
-    return f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
+    base = f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
+    profile = (ctx.get("profile") or "").strip()
+    return f"{profile}|{base}" if profile else base
 
 
 # 每条 /sys 各有一个发送线程，两条长命令重叠时会同时打同一会话。
@@ -817,20 +827,17 @@ def _exec_shell(cmd, ctx):
 
 
 def _sys_allowed(ctx):
-    """命令通道授权：本机交互模式天然可信；其余按白名单校验。
+    """命令通道授权：本机交互模式天然可信；其余按当前 profile 的配置校验。
 
-    每次执行前重读 /etc/nopass-agent/env（override 刷新进程环境），
-    改配置文件立即生效，无需重启服务。
+    adapter 每条消息都会重读映射表与 profile env，改完即生效，无需重启服务。
     """
     if ctx.get("local_trust"):
         return True
-    try:
-        from dotenv import load_dotenv
-        load_dotenv("/etc/nopass-agent/env", override=True)
-    except Exception:
-        pass
+    cfg = ctx.get("cfg") or {}
     for name in ("AGENT_SYS_ALLOWED_USERS", "AGENT_CRON_ALLOWED_USERS"):
-        allowed = [u.strip() for u in os.getenv(name, "").split(",") if u.strip()]
+        allowed = [
+            u.strip() for u in str(cfg.get(name) or "").split(",") if u.strip()
+        ]
         if allowed:
             return (ctx.get("sender") or "") in allowed
     return False
