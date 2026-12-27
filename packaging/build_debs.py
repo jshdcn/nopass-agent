@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""nopass-agent 四包打包器：主体 1 + 连接器 3。
+"""nopass-agent 五包打包器：主体 1 + 连接器 4。
 
 只打包，不安装，全程不调用 pip / apt install：
   - 三个上游 SDK 以其官方发布物（wheel）原样取用：按 sha256 校验后解包，
@@ -38,7 +38,7 @@ import urllib.request
 import zipfile
 
 # 当前上游基线版本；同一个上游重打（打包修复、上游未变）时只增修订号。
-BASE_VER = "0.2.0-1"
+BASE_VER = "0.3.0"
 
 
 def _git_shortsha():
@@ -138,7 +138,8 @@ JOBS = [
         "desc": "nopass-agent core (chat + /sys commands + cron runner)",
         "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
                   "orchestrator.py", "dedup.py", "agent_plugins.py", "tool_registry.py",
-                  "mcp_client.py", "agent_skills.py", "plugin_runtime.py"],
+                  "mcp_client.py", "agent_skills.py", "plugin_runtime.py",
+                  "profile_memory.py"],
         "units": {},
         "examples": True,
         "bins": {"/usr/bin/nopass-run": (
@@ -184,6 +185,16 @@ JOBS = [
         # 而 Debian/Ubuntu 的 python3-pycryptodome 只提供 Cryptodome 命名空间。
         # 一个相对符号链接即可，不改上游一行代码。
         "symlinks": {f"{DIST}/Crypto": "Cryptodome"},
+    },
+    {
+        "name": "python3-nopass-agent-connector-wechat-service",
+        "deps": ("python3-nopass-agent (= {ver}), python3-requests, "
+                 "python3-cryptography, python3-dotenv"),
+        "desc": "WeChat service account adapter (callback webhook)",
+        "files": ["wechat_service_server.py", "wxcrypto.py"],
+        "units": {"nopass-agent-wechat-service.service": UNIT_TEMPLATE.format(
+            desc="WeChat service account webhook", opt=OPT,
+            script="wechat_service_server.py")},
     },
 ]
 
@@ -413,7 +424,7 @@ if __name__ == "__main__":
         # 无论成功失败都清掉临时目录，避免每次打包在磁盘上遗留约 100M
         shutil.rmtree(WORK, ignore_errors=True)
     if plugins:
-        print(f"四包 + {len(plugins)} 个插件包全部完成")
+        print(f"五包 + {len(plugins)} 个插件包全部完成")
     else:
-        print("四包全部完成")
+        print("五包全部完成")
     sys.exit(0)

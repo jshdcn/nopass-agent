@@ -541,8 +541,9 @@ finally:
     PA.requests.post = real_post
 check("请求带 tools 声明", captured_post["json"].get("tools") == PA.TOOLS, captured_post["json"])
 check("解析 tool_calls", llm_ok and message.get("tool_calls")[0]["function"]["name"] == "probe", message)
-check("tool 表含 probe 与 propose",
-      [t["function"]["name"] for t in PA.TOOLS] == ["probe", "propose"], PA.TOOLS)
+check("tool 表含 probe、propose 与 memory",
+      [t["function"]["name"] for t in PA.TOOLS] == ["probe", "propose", "memory"],
+      PA.TOOLS)
 
 # 并行 tool_calls：只执行首个，其余补 tool 回执
 reset()
@@ -866,7 +867,7 @@ calls = _patch(_release(_names()))
 r = O.cmd_update()
 apt = _apt_calls(calls)
 joined = "\n".join(calls["run"])
-check("正常路径：一次 apt 装上四个包",
+check("正常路径：一次 apt 装上全部包",
       len(apt) == 1 and all(f"{p}_{_VER}_all.deb" in apt[0] for p in O.DEB_PKGS), apt[:1])
 check("正常路径：同版本重装带 --reinstall", apt and "--reinstall" in apt[0], apt[:1])
 check("release 通道允许降级，便于从 develop 切回",
@@ -876,7 +877,7 @@ check("不再从源码打包：命令里没有 git / build_debs",
       "git" not in joined and "build_debs" not in joined, joined[:200])
 check("重启仍是延迟异步执行", "sleep 5" in joined, joined[:200])
 check("结果里带版本变化与下载落点",
-      "已下载并校验 4 个包" in r and f"{_VER} -> {_VER}" in r, r)
+      f"已下载并校验 {len(O.DEB_PKGS)} 个包" in r and f"{_VER} -> {_VER}" in r, r)
 
 
 def _http_404(url, token="", accept="application/octet-stream", timeout=120):
@@ -950,7 +951,7 @@ check("已安装插件随核心包一起升级，未安装插件不装",
       len(apt) == 1
       and f"{_PLUG}_{_PLUG_VER}_all.deb" in apt[0]
       and _OTHER not in apt[0]
-      and "已下载并校验 5 个包" in r
+      and f"已下载并校验 {len(O.DEB_PKGS) + 1} 个包" in r
       and f"{_PLUG} 1.0.0 -> 1.1.0" in r, r)
 check("插件升级仍然只装一次，不拆成多次 apt",
       len(apt) == 1 and "--reinstall" in apt[0], apt[:1])
@@ -973,14 +974,14 @@ r = O.cmd_update()
 apt = _apt_calls(calls)
 check("已安装插件同版本跳过，只重装核心包",
       len(apt) == 1 and _PLUG not in apt[0]
-      and "已下载并校验 4 个包" in r, r)
+      and f"已下载并校验 {len(O.DEB_PKGS)} 个包" in r, r)
 
 calls = _patch(_release(_names()), installed_plugins={_PLUG: "1.0.0"})
 r = O.cmd_update()
 apt = _apt_calls(calls)
 check("Release 没带已安装插件的新包时核心照常升级，插件保持不动",
       len(apt) == 1 and all(pkg in apt[0] for pkg in O.DEB_PKGS)
-      and "缺少资产" not in r and "已下载并校验 4 个包" in r, r)
+      and "缺少资产" not in r and f"已下载并校验 {len(O.DEB_PKGS)} 个包" in r, r)
 
 calls = _patch(
     _release(_names() + [f"{_PLUG}_{_PLUG_VER}_arm64.deb"]),
@@ -1024,7 +1025,7 @@ def _fake_develop_run(cmd, timeout=None):
         for pkg in O.DEB_PKGS:
             with open(os.path.join(dest, f"{pkg}_{_VER}_all.deb"), "w") as fh:
                 fh.write("fake")
-        return _FakeRun(0, "四包全部完成\n", "")
+        return _FakeRun(0, "五包全部完成\n", "")
     if cmd.startswith("dpkg-query"):
         if "nopass-agent-plugin-*" in cmd:
             return _FakeRun(0, "".join(
@@ -1053,12 +1054,12 @@ check("develop 通道调用打包器从源码构建",
       and f"NOPASS_SRC={_DEVREPO}/src" in dev_joined
       and f"packaging/build_debs.py" in dev_joined, dev_joined[:500])
 check("develop 通道不访问 Release 元数据", not _dcalls["release"], _dcalls["release"])
-check("develop 通道安装本地编译出的四个包",
+check("develop 通道安装本地编译出的全部包",
       len(dev_apt) == 1 and all(pkg in dev_apt[0] for pkg in O.DEB_PKGS)
       and "--reinstall" in dev_apt[0], dev_apt[:1])
 check("develop 通道不走降级标志", dev_apt and "--allow-downgrades" not in dev_apt[0], dev_apt[:1])
 check("develop 结果带通道、编译产物与版本变化",
-      "通道: develop" in r and "已编译 main 并生成 4 个包" in r
+      "通道: develop" in r and f"已编译 main 并生成 {len(O.DEB_PKGS)} 个包" in r
       and " -> 0.1.0-2~dev.20261227100000.abc1234" in r, r)
 check("develop 重启仍是延迟异步执行", "sleep 5" in dev_joined, dev_joined[-300:])
 

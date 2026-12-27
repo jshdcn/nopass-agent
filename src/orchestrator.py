@@ -23,6 +23,8 @@
                        不推 IM、不进 undelivered.jsonl；无命令白名单。
   propose(command)     渲染确认卡片给人点确认，接受后走 match_command 执行并回显；
                        支持一条 shell 命令，或 /sethome、/update、/status。
+  memory(action, ...)  按 profile 读写三张结构化长期记忆表（customer_businesses /
+                       business_steps / step_risks），实现见 profile_memory.py。
 接入层自报支持确认卡片才发卡片；不支持的渠道不发确认件，也不附任何命令注解。
 
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
@@ -81,6 +83,8 @@ PUSH_RETRY = 1              # 渠道抖动时重试次数，重试成功就不�
 PUSH_RETRY_GAP = 0.5        # 重试间隔
 PENDING_TTL = 600       # 待确认命令的有效期
 PENDING_LIMIT = 64      # 未点掉的条数上限
+# 长期记忆清除口令：不进模型，直接按当前 profile 删除三张表里的记录。
+CLEAR_MEMORY_WORDS = ("清除记忆", "清除长期记忆", "清空记忆", "忘记我的记忆")
 
 DEB_OUT = "/var/lib/nopass-agent/debs"
 CORE_PKG = "python3-nopass-agent"
@@ -88,6 +92,7 @@ CONNECTOR_PKGS = (
     "python3-nopass-agent-connector-wecom",
     "python3-nopass-agent-connector-dingtalk",
     "python3-nopass-agent-connector-feishu",
+    "python3-nopass-agent-connector-wechat-service",
 )
 DEB_PKGS = (CORE_PKG,) + CONNECTOR_PKGS
 # /update 双通道，由公共 env 的 UPDATE_CHANNEL 指定（默认 release）：
@@ -161,6 +166,10 @@ class MemoryStore:
 
     def history(self, key):
         return [dict(m) for m in self._dialogue.get(key, [])]
+
+    def clear(self, key):
+        """删除某个会话的全部历史（取消关注等需要删除用户信息时调用）。"""
+        self._dialogue.pop(key, None)
 
 
 _STORE = None
@@ -470,6 +479,19 @@ def respond(content, ctx):
         # 空串表示内容已经流式推完，本层不再补发
         return [text(command_out)] if command_out else []
 
+    if content.rstrip("。.!！ ").strip() in CLEAR_MEMORY_WORDS:
+        profile = str(ctx.get("profile") or "").strip()
+        if not profile:
+            return [text("当前会话没有 profile，无法清除长期记忆。")]
+        try:
+            from profile_memory import clear_profile_memory
+            ok = clear_profile_memory(profile)
+        except Exception as exc:
+            print(f"[编排层] 清除长期记忆异常：{exc}", flush=True)
+            ok = False
+        return [text("已清除你的长期记忆。" if ok
+                     else "清除长期记忆失败，请稍后再试。")]
+
     ext = extension()
     handler = getattr(ext, "handle", None) if ext is not None else None
     if callable(handler):
@@ -564,6 +586,30 @@ def _append_message(key, msg):
         _append_history(key, msg.get("role", "assistant"), msg.get("content"))
     except Exception as exc:
         print(f"[编排层] 会话历史回写失败: {exc}", flush=True)
+
+
+def purge_session(profile, channel, chat_id):
+    """删除某个会话的全部历史与待确认命令（渠道侧要求删除用户信息时调用）。
+
+    返回是否清掉了历史存储。外部存储若未实现 clear()/delete()，历史无法删除，
+    返回 False，由调用方记录告警。
+    """
+    key = _session_key({"profile": profile, "channel": channel, "chat_id": chat_id})
+    st = store()
+    fn = getattr(st, "clear", None) or getattr(st, "delete", None)
+    cleared = False
+    if callable(fn):
+        try:
+            fn(key)
+            cleared = True
+        except Exception as exc:
+            print(f"[编排层] 清除会话历史失败: {exc}", flush=True)
+    with _PENDING_LOCK:
+        for pid, item in list(_PENDING.items()):
+            if (len(item) >= 6 and item[5] == profile
+                    and item[2] == channel and item[3] == chat_id):
+                del _PENDING[pid]
+    return cleared
 
 
 def on_choice(ctx, choice_id, accept=True):
@@ -971,7 +1017,8 @@ def cmd_sethome(ctx):
 def cmd_status(ctx=None):
     lines = ["【运行状态】"]
     for cn, name in (("企微", "nopass-agent"), ("钉钉", "nopass-agent-dingtalk"),
-                     ("飞书", "nopass-agent-feishu")):
+                     ("飞书", "nopass-agent-feishu"),
+                     ("微信服务号", "nopass-agent-wechat-service")):
         r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
         lines.append(f"- {cn}服务: {r.stdout.strip()}")
     r = subprocess.run(
@@ -1065,7 +1112,7 @@ def _pick_assets(release):
 
     版本号由发布流水线写进文件名，这里不做任何拼接，认最新的那份 Release 自报的名字。
     包名之间本身是前缀关系，所以包名后面必须紧跟 `_`，否则 python3-nopass-agent
-    会把四个连接器包也吃进来。
+    会把各连接器包也吃进来。
     """
     picked = {}
     for asset in release.get("assets") or []:
@@ -1209,7 +1256,8 @@ def _install_debs(paths, out, allow_downgrades=False):
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。
     _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu) >/dev/null 2>&1 &")
+             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu "
+             "nopass-agent-wechat-service) >/dev/null 2>&1 &")
     out.append("服务将在 5 秒后重启（本条消息先送达）")
     return None
 

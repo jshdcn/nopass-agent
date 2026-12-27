@@ -1,11 +1,15 @@
 # Multi-profile mapping sample.
 # Copy to /etc/nopass-agent/profiles.map. One entry per line: channel bot_id uid profile
-#   channel  feishu / dingtalk / wecom
-#   bot_id   Channel credential: Feishu FEISHU_APP_ID, DingTalk DINGTALK_CLIENT_ID, WeCom WECHAT_BOT_ID
-#   uid      User ID: Feishu open_id, WeCom userid; for DingTalk use <senderCorpId>:<senderStaffId>
+#   channel  feishu / dingtalk / wecom / wechat-service
+#   bot_id   Channel credential: Feishu FEISHU_APP_ID, DingTalk DINGTALK_CLIENT_ID,
+#            WeCom WECHAT_BOT_ID, WeChat service account WECHAT_SERVICE_APP_ID
+#   uid      User ID: Feishu open_id, WeCom userid, WeChat service account openid;
+#            for DingTalk use <senderCorpId>:<senderStaffId>
 #            (staffId alone is not unique across organizations)
 #   profile  Maps to /etc/nopass-agent/profiles/<profile>.env
 # Lines starting with # are comments. Unmatched messages enter no profile.
+# When PROFILE_AUTO_CREATE includes a channel, its entries are appended here by the
+# adapter (profile name auto-<hash>) and removed again on unsubscribe.
 
 # Feishu
 feishu cli_aaCHANGE_ME ou_CHANGE_ME hand
@@ -15,3 +19,6 @@ dingtalk dinguaCHANGE_ME dingaCHANGE_ME:0138CHANGE_ME hand
 
 # WeCom
 wecom WECHAT_BOT_ID CHANGE_ME_USERID hand
+
+# WeChat service account: bot_id = WECHAT_SERVICE_APP_ID
+# wechat-service WECHAT_SERVICE_APP_ID CHANGE_ME_OPENID hand

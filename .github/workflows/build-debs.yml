@@ -66,7 +66,7 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime
+          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime, wxcrypto
           import lark_oapi.ws.client
           import dingtalk_stream
           import aibot
@@ -107,6 +107,8 @@ jobs:
           python3 tests/test_skills.py
           python3 tests/test_plugin_runtime.py
           python3 tests/test_plugin_deb.py
+          python3 tests/test_wechat_auto_profile.py
+          python3 tests/test_profile_memory.py
 
       - name: 校验上游载荷已就位
         run: |
@@ -127,7 +129,7 @@ jobs:
           for f in dist/*.deb; do
             all="$all$(dpkg-deb -c "$f")"$'\n'
           done
-          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service; do
+          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service nopass-agent-wechat-service.service; do
             echo "$all" | grep -q "lib/systemd/system/$u" || { echo "缺少 unit: $u"; exit 1; }
             echo "ok: $u"
           done

@@ -50,6 +50,99 @@ BUILTIN_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory",
+            "description": (
+                "读写当前 profile 的长期记忆。长期记忆只允许按三张结构化表填写："
+                "customer_businesses（业务级：business_name 及 business_group/business_process/"
+                "three_flow_graph/three_flow_table/roles/stage/classification_id/business_id/"
+                "std_info/business_mode/risk_mode/risk_solution/general_answer/risk_scope/"
+                "end_reason/follow_up_question）、business_steps（步骤级：step_no/step_name/"
+                "carrier(1信息流/2资金流/3服务流/4物流)/from_role/to_role/from_controllable/"
+                "to_controllable/other_visible_roles(字符串数组)/from_multiple/to_multiple）、"
+                "step_risks（风险级：step_id/risk_name/risk_scheme(1直接攻击/2劫持/3伪造)）。"
+                "action=get 按 business_name 读取三表，省略 business_name 时列出业务；"
+                "save 写入或更新 business，并可同时整组替换 steps 与 risks；"
+                "delete 删除一个业务的三表记录；clear 清空当前 profile 的全部长期记忆。"
+                "用户要求记住、更新或查询某个业务时用 get/save；用户明确要求清除记忆时用 clear。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "save", "delete", "clear"],
+                        "description": "操作类型",
+                    },
+                    "business_name": {
+                        "type": "string",
+                        "description": "业务名称，三张表通过它关联",
+                    },
+                    "business": {
+                        "type": "object",
+                        "description": "customer_businesses 行的字段（不含 profile/business_name）",
+                        "properties": {
+                            "business_group": {"type": "string"},
+                            "business_process": {"type": "string"},
+                            "three_flow_graph": {"type": "string"},
+                            "three_flow_table": {"type": "string"},
+                            "roles": {"type": "string"},
+                            "stage": {"type": "string"},
+                            "classification_id": {"type": "string"},
+                            "business_id": {"type": "string"},
+                            "std_info": {"type": "string"},
+                            "business_mode": {"type": "string"},
+                            "risk_mode": {"type": "string"},
+                            "risk_solution": {"type": "string"},
+                            "general_answer": {"type": "string"},
+                            "risk_scope": {"type": "string"},
+                            "end_reason": {"type": "string"},
+                            "follow_up_question": {"type": "string"},
+                        },
+                    },
+                    "steps": {
+                        "type": "array",
+                        "description": "business_steps 全量行，传了就整组替换该业务步骤",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "step_no": {"type": "integer"},
+                                "step_name": {"type": "string"},
+                                "carrier": {"type": "integer", "enum": [0, 1, 2, 3, 4]},
+                                "from_role": {"type": "string"},
+                                "to_role": {"type": "string"},
+                                "from_controllable": {"type": "boolean"},
+                                "to_controllable": {"type": "boolean"},
+                                "other_visible_roles": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "from_multiple": {"type": "boolean"},
+                                "to_multiple": {"type": "boolean"},
+                            },
+                            "required": ["step_no"],
+                        },
+                    },
+                    "risks": {
+                        "type": "array",
+                        "description": "step_risks 全量行，传了就整组替换该业务风险",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "step_id": {"type": "integer"},
+                                "risk_name": {"type": "string"},
+                                "risk_scheme": {"type": "integer", "enum": [0, 1, 2, 3]},
+                            },
+                            "required": ["step_id", "risk_name"],
+                        },
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
@@ -172,6 +265,11 @@ class ToolRegistry:
             return False, f"工具执行失败：{name}：{exc}"
 
 
+def _memory_tool(args, ctx):
+    from profile_memory import handle_tool
+    return handle_tool(args, ctx)
+
+
 _DEFAULT_REGISTRY = None
 
 
@@ -181,6 +279,8 @@ def default_registry():
     if _DEFAULT_REGISTRY is None:
         registry = ToolRegistry()
         for spec in BUILTIN_TOOLS:
-            registry.register(spec, source="builtin")
+            name = (spec.get("function") or {}).get("name")
+            handler = _memory_tool if name == "memory" else None
+            registry.register(spec, handler=handler, source="builtin")
         _DEFAULT_REGISTRY = registry
     return _DEFAULT_REGISTRY

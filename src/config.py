@@ -1,5 +1,9 @@
 """配置加载：默认值 < env 文件 < 进程环境；profile 文件覆盖全局配置。"""
+import fcntl
+import hashlib
 import os
+import re
+from contextlib import contextmanager
 
 DEFAULTS = {
     "FEISHU_APP_ID": "",
@@ -21,6 +25,10 @@ DEFAULTS = {
     "AGENT_TOOLS": "",
     # 当前 profile 可见的插件名列表（逗号/空格分隔）；默认空=全部已安装插件
     "AGENT_PLUGINS": "",
+    # 允许在首次关注/首条消息时自动创建专属 profile 的渠道（逗号/空格分隔）；默认空=关闭
+    "PROFILE_AUTO_CREATE": "",
+    # 自动创建 profile 时复制的模板文件；模板缺失或为空则不创建
+    "PROFILE_TEMPLATE_PATH": "/etc/nopass-agent/profile.template.env",
 }
 
 PROFILE_MAP_PATH = "/etc/nopass-agent/profiles.map"
@@ -78,6 +86,8 @@ CHANNEL_ALIASES = {
     "feishu": "feishu", "飞书": "feishu",
     "dingtalk": "dingtalk", "钉钉": "dingtalk",
     "wecom": "wecom", "企业微信": "wecom",
+    "wechat-service": "wechat-service", "wechat": "wechat-service",
+    "微信服务号": "wechat-service", "服务号": "wechat-service",
 }
 
 
@@ -90,7 +100,8 @@ def resolve_profile(channel, bot_id, uid, map_path=None):
     """(channel, bot_id, uid) -> profile 名；未命中返回空串。
 
     映射表每行四列：channel bot_id uid profile；# 开头为注释。
-    channel 取 feishu / dingtalk / wecom（也认 飞书 / 钉钉 / 企业微信）。
+    channel 取 feishu / dingtalk / wecom / wechat-service
+    （也认 飞书 / 钉钉 / 企业微信 / 微信服务号 / wechat）。
     空 channel / bot_id / uid 直接返回空，平台测试或探活流量不会落到任何 profile。
     """
     channel = _channel_key(channel)
@@ -148,3 +159,197 @@ def profile_allows_shell(cfg):
     return str((cfg or {}).get("AGENT_ALLOW_SHELL") or "").strip().lower() in (
         "1", "true", "yes", "on",
     )
+
+
+def auto_profile_channels(cfg=None):
+    """允许自动建 profile 的渠道集合（来自全局配置 PROFILE_AUTO_CREATE）。"""
+    raw = (cfg if cfg is not None else load_config()).get("PROFILE_AUTO_CREATE") or ""
+    return {_channel_key(x) for x in re.split(r"[,\s]+", raw) if x.strip()}
+
+
+def auto_profile_id(channel, bot_id, uid):
+    """(channel, bot_id, uid) -> 自动创建的 profile 名。
+
+    取三元组哈希而不是原始 uid：结果只含 [a-z0-9-]，没有路径分隔符，
+    也不把用户标识写进文件名；同一三元组永远得到同一个名字，重复创建幂等。
+    """
+    raw = f"{_channel_key(channel)}\x00{(bot_id or '').strip()}\x00{(uid or '').strip()}"
+    return "auto-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+@contextmanager
+def _profiles_locked(profiles_dir):
+    """profiles 目录级互斥：并发首条消息时只让一个创建/删除生效。"""
+    os.makedirs(profiles_dir, exist_ok=True)
+    fd = open(os.path.join(profiles_dir, ".lock"), "a+")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+        finally:
+            fd.close()
+
+
+def _merge_agent_tools(raw):
+    """自动创建的 profile 默认启用长期记忆：把 memory 追加进 AGENT_TOOLS。"""
+    names = [p for p in str(raw or "").replace(",", " ").split() if p]
+    if not any(p.lower() == "memory" for p in names):
+        names.append("memory")
+    return ",".join(names)
+
+
+def _auto_profile_env(body):
+    """自动创建的 profile：强制关闭 shell，默认启用长期记忆。
+
+    AGENT_ALLOW_SHELL 一律写成 false（模板写 true 也覆盖）；AGENT_TOOLS 在模板
+    原有工具基础上补 memory（已有则不重复）。管理员手工创建的 profile 不走这里，
+    是否启用 memory 由管理员在自己的 profile env 里决定。
+    """
+    out = []
+    shell_seen = False
+    tools_seen = False
+    for raw in (body or "").splitlines():
+        key, sep, val = raw.partition("=")
+        if not sep or raw.lstrip().startswith("#"):
+            out.append(raw)
+            continue
+        key = key.strip()
+        if key == "AGENT_ALLOW_SHELL":
+            out.append("AGENT_ALLOW_SHELL=false")
+            shell_seen = True
+        elif key == "AGENT_TOOLS":
+            out.append("AGENT_TOOLS=" + _merge_agent_tools(val))
+            tools_seen = True
+        else:
+            out.append(raw)
+    if not shell_seen:
+        out.append("AGENT_ALLOW_SHELL=false")
+    if not tools_seen:
+        out.append("AGENT_TOOLS=memory")
+    return "\n".join(out) + "\n"
+
+
+def ensure_profile(channel, bot_id, uid, map_path=None, profiles_dir=None,
+                   template_path=None, channels=None):
+    """查映射；未命中且该渠道开了自动创建时，按模板新建一个专属 profile。
+
+    返回 profile 名；未命中且不允许/无法创建时返回空串。
+    只新建不覆盖：已有映射或已有 profile 文件一律复用。
+    """
+    channel = _channel_key(channel)
+    bot_id = (bot_id or "").strip()
+    uid = (uid or "").strip()
+    if not (channel and bot_id and uid):
+        return ""
+    map_path = map_path or PROFILE_MAP_PATH
+    profiles_dir = profiles_dir or PROFILES_DIR
+    existing = resolve_profile(channel, bot_id, uid, map_path=map_path)
+    if existing:
+        return existing
+    allowed = (auto_profile_channels() if channels is None
+               else {_channel_key(c) for c in channels})
+    if channel not in allowed:
+        return ""
+    template = template_path or (load_config().get("PROFILE_TEMPLATE_PATH") or "")
+    try:
+        with open(template, "r", encoding="utf-8") as fh:
+            body = fh.read()
+    except OSError:
+        print(f"[配置] 自动创建 profile 跳过：模板不可读 {template}", flush=True)
+        return ""
+    if not body.strip():
+        print(f"[配置] 自动创建 profile 跳过：模板为空 {template}", flush=True)
+        return ""
+    pid = auto_profile_id(channel, bot_id, uid)
+    env_body = _auto_profile_env(body)
+    try:
+        with _profiles_locked(profiles_dir):
+            existing = resolve_profile(channel, bot_id, uid, map_path=map_path)
+            if existing:
+                return existing
+            env_path = os.path.join(profiles_dir, f"{pid}.env")
+            if not os.path.exists(env_path):
+                tmp = f"{env_path}.tmp.{os.getpid()}"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(env_body)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, env_path)
+            # 先落 profile 文件再追加映射行，保证映射可见时 profile 已可用
+            with open(map_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{channel} {bot_id} {uid} {pid}\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+    except OSError as exc:
+        print(f"[配置] 自动创建 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}",
+              flush=True)
+        return ""
+    print(f"[配置] 已自动创建 profile={pid} channel={channel}", flush=True)
+    return pid
+
+
+def delete_profile(channel, bot_id, uid, map_path=None, profiles_dir=None):
+    """删除 (channel, bot_id, uid) 的映射行；自动创建的 profile 连 env 文件一并删。
+
+    返回被移除的 profile 名列表（可能为空）。手工映射到既有 profile（如 hand）的
+    用户只删映射，不删共用的 profile 文件。写入失败（权限不足）时不抛异常，记日志返回 []。
+    """
+    channel = _channel_key(channel)
+    bot_id = (bot_id or "").strip()
+    uid = (uid or "").strip()
+    if not (channel and bot_id and uid):
+        return []
+    map_path = map_path or PROFILE_MAP_PATH
+    profiles_dir = profiles_dir or PROFILES_DIR
+    removed = []
+    try:
+        with _profiles_locked(profiles_dir):
+            try:
+                with open(map_path, "r", encoding="utf-8") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                lines = []
+            kept = []
+            for line in lines:
+                parts = line.split("#", 1)[0].split()
+                if (len(parts) >= 4 and _channel_key(parts[0]) == channel
+                        and parts[1] == bot_id and parts[2] == uid):
+                    removed.append(parts[3])
+                    continue
+                kept.append(line)
+            if removed:
+                tmp = f"{map_path}.tmp.{os.getpid()}"
+                try:
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        fh.writelines(kept)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    try:
+                        os.chmod(tmp, os.stat(map_path).st_mode & 0o7777)
+                    except OSError:
+                        pass
+                    os.replace(tmp, map_path)
+                except OSError:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    # 目录不可写（建不了临时文件/rename）时退回就地重写，只需 map 文件本身可写
+                    with open(map_path, "w", encoding="utf-8") as fh:
+                        fh.writelines(kept)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+    except OSError as exc:
+        print(f"[配置] 删除 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}",
+              flush=True)
+        return []
+    env_path = os.path.join(profiles_dir, f"{auto_profile_id(channel, bot_id, uid)}.env")
+    if os.path.exists(env_path):
+        try:
+            os.remove(env_path)
+        except OSError as exc:
+            print(f"[配置] 删除 profile 文件失败: {exc}", flush=True)
+    return removed
