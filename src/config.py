@@ -24,6 +24,8 @@ DEFAULTS = {
     "AGENT_ENABLED": "true",
     # anticheat=反作弊模式（默认，不挂 ops 工具）；personal=个人助理模式（挂载自运维工具）
     "AGENT_MODE": "anticheat",
+    # /update 通道：release=GitHub Release 已构建包；develop=main 分支源码编译
+    "UPDATE_CHANNEL": "release",
     # 是否开放 /sys 等执行类命令；按 profile 配置，默认关闭
     "AGENT_ALLOW_SHELL": "false",
     "WORKFLOW_ENABLED": "true",

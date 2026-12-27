@@ -737,6 +737,7 @@ class _FakeRun:
 
 _real_run, _real_http, _real_release = O._run_cmd, O._http_get_bytes, O._release_json
 _real_debout = O.DEB_OUT
+_real_updatedir = O.UPDATE_DIR
 # /var/lib/nopass-agent 属 root，测试把落盘目录指到临时目录
 _DEBTMP = tempfile.mkdtemp(prefix="nopass-update-")
 _VER = "0.1.0-1"
@@ -841,6 +842,9 @@ joined = "\n".join(calls["run"])
 check("正常路径：一次 apt 装上四个包",
       len(apt) == 1 and all(f"{p}_{_VER}_all.deb" in apt[0] for p in O.DEB_PKGS), apt[:1])
 check("正常路径：同版本重装带 --reinstall", apt and "--reinstall" in apt[0], apt[:1])
+check("release 通道允许降级，便于从 develop 切回",
+      apt and "--allow-downgrades" in apt[0], apt[:1])
+check("默认走 release 通道", "通道: release" in r, r[:80])
 check("不再从源码打包：命令里没有 git / build_debs",
       "git" not in joined and "build_debs" not in joined, joined[:200])
 check("重启仍是延迟异步执行", "sleep 5" in joined, joined[:200])
@@ -860,8 +864,97 @@ finally:
     O._http_get_bytes = _real_http
 check("没有正式 Release 时如实说明，不瞎装", "还没有发布" in r, r)
 
+calls = _patch(_release(_names()))
+r = O.cmd_update({"UPDATE_CHANNEL": "nightly"})
+check("UPDATE_CHANNEL 非法时明确报错且不访问网络、不执行任何命令",
+      "UPDATE_CHANNEL" in r and not calls["run"] and not calls["urls"], r)
+
+print()
+print("== /update develop 通道：拉 main 源码编译 ==")
+_DEVROOT = tempfile.mkdtemp(prefix="nopass-develop-")
+_DEVREPO = os.path.join(_DEVROOT, "repo")
+_DEVBUILD_OUT = os.path.join(_DEVROOT, "out")
+O.DEB_OUT = _DEVBUILD_OUT
+O.UPDATE_DIR = _DEVREPO
+_dcalls = {"run": [], "release": []}
+
+
+def _fake_develop_run(cmd, timeout=None):
+    _dcalls["run"].append(cmd)
+    if cmd.startswith("git clone"):
+        os.makedirs(os.path.join(_DEVREPO, ".git"))
+        return _FakeRun(0, "", "")
+    if "rev-parse --short HEAD" in cmd:
+        return _FakeRun(0, "abc1234\n", "")
+    if cmd.startswith("env -u NOPASS_VER"):
+        dest = [t.split("=", 1)[1].strip("'\"")
+                for t in cmd.split() if t.startswith("NOPASS_OUT=")][0]
+        for pkg in O.DEB_PKGS:
+            with open(os.path.join(dest, f"{pkg}_{_VER}_all.deb"), "w") as fh:
+                fh.write("fake")
+        return _FakeRun(0, "四包全部完成\n", "")
+    if cmd.startswith("dpkg-query"):
+        return _FakeRun(0, "0.1.0-2~dev.20261227100000.abc1234\n", "")
+    return _FakeRun(0, "", "")
+
+
+def _fake_release_boom(token=""):
+    _dcalls["release"].append(token)
+    raise AssertionError("develop 通道不应访问 GitHub Release")
+
+
+O._run_cmd = _fake_develop_run
+O._release_json = _fake_release_boom
+
+r = O.cmd_update({"UPDATE_CHANNEL": "develop"})
+dev_joined = "\n".join(_dcalls["run"])
+dev_apt = [c for c in _dcalls["run"] if "apt-get install" in c]
+check("develop 通道先 clone main 分支",
+      "git clone --depth 1 --single-branch --branch main" in dev_joined, dev_joined[:300])
+check("develop 通道调用打包器从源码构建",
+      "env -u NOPASS_VER" in dev_joined
+      and f"NOPASS_SRC={_DEVREPO}/src" in dev_joined
+      and f"packaging/build_debs.py" in dev_joined, dev_joined[:500])
+check("develop 通道不访问 Release 元数据", not _dcalls["release"], _dcalls["release"])
+check("develop 通道安装本地编译出的四个包",
+      len(dev_apt) == 1 and all(pkg in dev_apt[0] for pkg in O.DEB_PKGS)
+      and "--reinstall" in dev_apt[0], dev_apt[:1])
+check("develop 通道不走降级标志", dev_apt and "--allow-downgrades" not in dev_apt[0], dev_apt[:1])
+check("develop 结果带通道、编译产物与版本变化",
+      "通道: develop" in r and "已编译 main 并生成 4 个包" in r
+      and " -> 0.1.0-2~dev.20261227100000.abc1234" in r, r)
+check("develop 重启仍是延迟异步执行", "sleep 5" in dev_joined, dev_joined[-300:])
+
+_dcalls["run"].clear()
+r = O.cmd_update({"UPDATE_CHANNEL": "develop"})
+dev_joined2 = "\n".join(_dcalls["run"])
+check("develop 已有仓库时 fetch + checkout main 最新提交",
+      "remote set-url origin" in dev_joined2
+      and "fetch --depth 1 origin main" in dev_joined2
+      and "checkout -f -B main FETCH_HEAD" in dev_joined2
+      and "已更新 main 分支: abc1234" in r, r[:400])
+
+# 打包失败时不得进入安装阶段
+_dcalls["run"].clear()
+
+
+def _fake_build_fail(cmd, timeout=None):
+    _dcalls["run"].append(cmd)
+    if cmd.startswith("env -u NOPASS_VER"):
+        return _FakeRun(1, "", "build boom")
+    if cmd.startswith("dpkg-query"):
+        return _FakeRun(0, "0.1.0-2~dev.20261227000000.old\n", "")
+    return _FakeRun(0, "", "")
+
+
+O._run_cmd = _fake_build_fail
+r = O.cmd_update({"UPDATE_CHANNEL": "develop"})
+check("develop 打包失败时中止且不调用 apt",
+      "打包失败" in r and not [c for c in _dcalls["run"] if "apt-get install" in c], r)
+
 O._run_cmd, O._http_get_bytes, O._release_json = _real_run, _real_http, _real_release
 O.DEB_OUT = _real_debout
+O.UPDATE_DIR = _real_updatedir
 
 
 print()
