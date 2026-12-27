@@ -31,7 +31,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 ```
 /opt/nopass-agent/            代码（root 所有，来自 deb）
-/etc/nopass-agent/env         配置与凭据（root:ubuntu 640，不进 deb）
+/etc/nopass-agent/env         配置与凭据（root:<服务账号> 640，不进 deb）
 /var/lib/nopass-agent/        状态：jobs/（任务提示词）、cron.log、maintenance.log
 /etc/cron.d/nopass-agent-*    定时任务调度（一行一个任务）
 /usr/lib/systemd/system/        连接器 unit（来自 deb）
@@ -82,7 +82,7 @@ sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.env.example /etc/no
 - `profiles/<profile>.env`：主模型、`AI_FALLBACKS` 备选链、`AGENT_TOOLS` 与 `AGENT_ALLOW_SHELL` 只写本文件，不从全局继承；文件名与映射最后一列一致。
 
 权限：配置文件 `root:<服务账号> 640`，`profiles/` 目录 `root:<服务账号> 750`；
-状态目录 `/var/lib/nopass-agent/` 属服务账号。服务账号以 unit 的 `User=` 为准（线上为 ubuntu）。
+状态目录 `/var/lib/nopass-agent/` 属服务账号。服务账号以 unit 的 `User=` 为准。
 
 启动与收尾：
 
@@ -180,7 +180,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 
 ## Agent 参与系统管理
 
-- `/sys <任意 shell 命令>` — shell 通道：接入层剥前缀，以 ubuntu 身份执行
+- `/sys <任意 shell 命令>` — shell 通道：接入层剥前缀，以服务账号身份执行
   （sudo 可用），超时 300s/stdin 关闭。支持进度回报的渠道按流式回显：
   输出边产边推，攒够 4096 字符或 2048 字节（先满足者）、满 20 秒、
   命令结束，三者谁先到就推一次；
