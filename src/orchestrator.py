@@ -231,8 +231,7 @@ def _system_prompt(key, ctx):
         channel=ctx.get("channel"),
         sender=ctx.get("sender"),
         has_tools=bool(configured_tools(cfg)),
-        has_shell=bool(ctx.get("allow_shell") or ctx.get("local_trust")
-                       or profile_allows_shell(cfg)),
+        has_shell=profile_allows_shell(cfg),
     )
     ext = extension()
     hook = getattr(ext, "context", None) if ext is not None else None
@@ -870,11 +869,11 @@ def _exec_shell(cmd, ctx):
 
 
 def _sys_allowed(ctx):
-    """命令通道授权：本机交互模式天然可信；其余只看当前 profile 的 allow_shell。
+    """命令通道授权：只看当前 profile 的 allow_shell。
 
-    profile 本身由映射表 `(bot_id, uid) -> profile` 授权，不再叠一层 sender 白名单。
+    profile 本身由映射表 `(bot_id, uid) -> profile` 授权，不存在管理员通道或本机豁免。
     """
-    return bool(ctx.get("local_trust") or ctx.get("allow_shell"))
+    return bool(ctx.get("allow_shell"))
 
 
 def _deny_message():

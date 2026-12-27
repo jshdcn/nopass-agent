@@ -67,7 +67,7 @@ def ctx(**kw):
     base = {
         "cfg": {"AGENT_TOOLS": "probe,propose"}, "mock": True,
         "channel": "飞书", "chat_id": "oc_1",
-        "sender": "u1", "allow_shell": True, "local_trust": True,
+        "sender": "u1", "allow_shell": True,
     }
     base.update(kw)
     return base
@@ -377,7 +377,7 @@ def once_probe(messages, cfg, mock, allow_tools=True):
 
 
 O.chat = once_probe
-r = O.respond("试试", ctx(local_trust=False, sender="stranger", allow_shell=False))
+r = O.respond("试试", ctx(sender="stranger", allow_shell=False))
 check("probe 不设命令白名单", sandbox_calls == [["curl", "-s", "http://169.254.169.254/"]], sandbox_calls)
 check("不要求 allow_shell 与 sender 白名单", len(r) == 1 and r[0]["text"] == "好的", (sandbox_calls, r))
 

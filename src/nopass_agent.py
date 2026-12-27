@@ -30,7 +30,7 @@ import time
 
 import requests
 
-from config import load_profile_config
+from config import load_profile_config, profile_allows_shell
 
 CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手。\n"
 
@@ -580,21 +580,20 @@ def main():
 
     mock = "--mock" in sys.argv
     profile = _local_profile(sys.argv)
-    if not profile and not mock:
-        print("本机 REPL 需要显式指定 profile：--profile <名> 或 NOPASS_PROFILE=<名>；"
-              "仅调试可加 --mock。")
+    if not profile:
+        print("本机 REPL 需要显式指定 profile：--profile <名> 或 NOPASS_PROFILE=<名>。")
         return 2
     cfg = load_profile_config(profile)
-    # 本机交互模式：终端里的人就是服务器本人，/sys 免白名单
+    # 权限只按当前 profile 的 AGENT_ALLOW_SHELL，本机 REPL 不额外提权
     ctx = {
-        "cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True,
+        "cfg": cfg, "mock": mock, "allow_shell": profile_allows_shell(cfg),
         # 长命令进度直接印在终端，与 IM 渠道走同一个上报口径
         "notify": lambda line: print("bot> " + line, flush=True),
     }
 
     print("个人 Agent 已启动。/sys <shell 命令> 走带外通道；输入 quit 退出。")
     if mock:
-        print("[mock 模式] 聊天用本地回声，/sys 为真实执行。")
+        print("[mock 模式] 仅聊天用本地回声，权限仍按当前 profile。")
 
     interactive = sys.stdin.isatty()
     while True:

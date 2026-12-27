@@ -63,7 +63,8 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 - 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
 - 本机 REPL 和定时任务没有 IM 身份，必须显式指定 profile，不再默认任何 profile：
-  本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`（`--mock` 可省略）；
+  本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`；`--mock` 只把聊天改为本地回声，
+  不跳过 profile 和权限，`/sys` 仍只看该 profile 的 `AGENT_ALLOW_SHELL`；
   `/usr/bin/nopass-run <任务名>` 通过 `NOPASS_PROFILE=<名>` 指定。
 
 ## 构建

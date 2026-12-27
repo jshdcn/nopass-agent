@@ -157,7 +157,7 @@ O._PENDING.clear()
 def ctx(**kw):
     c = {"cfg": {"AGENT_TOOLS": "probe,propose"}, "mock": True,
          "channel": "飞书", "chat_id": "oc_1",
-         "sender": "u1", "allow_shell": True, "local_trust": True}
+         "sender": "u1", "allow_shell": True}
     c.update(kw)
     return c
 
@@ -179,12 +179,12 @@ check("无 profile 仍是旧键",
       len(hist_plain) == 2 and hist_plain[0]["content"] == "默认的消息", hist_plain)
 
 print("== profile 命令授权 ==")
-check("allow_shell 开放放行",
-      O._sys_allowed(ctx(allow_shell=True, local_trust=False)) is True)
-check("allow_shell 关闭拒绝",
-      O._sys_allowed(ctx(allow_shell=False, local_trust=False)) is False)
+check("allow_shell 开放放行", O._sys_allowed(ctx(allow_shell=True)) is True)
+check("allow_shell 关闭拒绝", O._sys_allowed(ctx(allow_shell=False)) is False)
 check("关着 allow_shell 不执行 /sys",
-      "未在此渠道开放" in (O.match_shell("/sys id", ctx(allow_shell=False, local_trust=False)) or ""))
+      "未在此渠道开放" in (O.match_shell("/sys id", ctx(allow_shell=False)) or ""))
+check("local_trust 这类字段不能绕过 profile 授权",
+      O._sys_allowed(ctx(allow_shell=False, local_trust=True)) is False)
 
 print("== 确认卡片按 profile 校验 ==")
 O._PENDING.clear()
@@ -218,12 +218,12 @@ def record_chat(messages, cfg, mock, allow_tools=True):
 
 
 O.chat = record_chat
-O.respond("hi", ctx(profile="guest", cfg={}, allow_shell=True, local_trust=True))
+O.respond("hi", ctx(profile="guest", cfg={}, allow_shell=True))
 check("未配置 AGENT_TOOLS 不下发工具，即使 allow_shell/本机可信开放",
       seen == [False], seen)
 seen.clear()
 O.respond("hi", ctx(profile="hand", cfg={"AGENT_TOOLS": "probe"},
-                    allow_shell=False, local_trust=False))
+                    allow_shell=False))
 check("配置了 probe 就下发工具，与 allow_shell 无关", seen == [True], seen)
 
 called = []
@@ -245,14 +245,14 @@ def probe_once(messages, cfg, mock, allow_tools=True):
 
 O._exec_probe = lambda *a, **kw: called.append(a) or "x"
 O.chat = probe_once
-r = O.respond("查一下", ctx(profile="guest", cfg={}, allow_shell=True, local_trust=True))
+r = O.respond("查一下", ctx(profile="guest", cfg={}, allow_shell=True))
 check("未配置工具不执行 probe", not called, called)
 check("未配置工具收到提示",
       bool(r) and "未开放工具" in r[0].get("text", ""), r)
 
 loop["n"] = 0
 r = O.respond("查一下", ctx(profile="hand", cfg={"AGENT_TOOLS": "probe"},
-                            allow_shell=False, local_trust=False))
+                            allow_shell=False))
 check("AGENT_TOOLS 配了 probe 即可执行，不受 allow_shell 限制",
       len(called) == 1 and bool(r) and r[0].get("text") == "完成", (called, r))
 
@@ -291,16 +291,20 @@ check("有工具的 profile 才提示工具", "调用提供的工具" in with_to
       with_tools)
 with_shell = PA.build_system_prompt(has_tools=True, has_shell=True)
 check("有执行权限的 profile 才提示 /sys", "/sys" in with_shell, with_shell)
-p_plain = O._system_prompt("k", ctx(cfg={}, allow_shell=False, local_trust=False))
+p_plain = O._system_prompt("k", ctx(cfg={}, allow_shell=False))
 check("无工具无执行权限的 profile 提示词不含工具和 /sys",
       "调用提供的工具" not in p_plain and "/sys" not in p_plain, p_plain)
 p_tools = O._system_prompt("k", ctx(cfg={"AGENT_TOOLS": "probe"},
-                                    allow_shell=False, local_trust=False))
+                                    allow_shell=False))
 check("有工具的 profile 只出现工具段",
       "调用提供的工具" in p_tools and "/sys" not in p_tools, p_tools)
-p_shell = O._system_prompt("k", ctx(cfg={}, allow_shell=True, local_trust=False))
-check("有执行权限的 profile 才出现 /sys 段",
+p_shell = O._system_prompt(
+    "k", ctx(cfg={"AGENT_ALLOW_SHELL": "true"}, allow_shell=False))
+check("有执行权限的 profile 才出现 /sys 段（按 profile 配置判断）",
       "/sys" in p_shell and "调用提供的工具" not in p_shell, p_shell)
+p_ctx = O._system_prompt("k", ctx(cfg={}, allow_shell=True))
+check("上下文里的 allow_shell 不能替代 profile 的 AGENT_ALLOW_SHELL",
+      "/sys" not in p_ctx, p_ctx)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
