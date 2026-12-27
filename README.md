@@ -31,7 +31,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 ```
 /opt/nopass-agent/            代码（root 所有，来自 deb）
-/etc/nopass-agent/env         配置与凭据（root:ubuntu 640，不进 deb）
+/etc/nopass-agent/env         配置与凭据（root:<服务账号> 640，不进 deb）
 /var/lib/nopass-agent/        状态：jobs/（任务提示词）、cron.log、maintenance.log
 /etc/cron.d/nopass-agent-*    定时任务调度（一行一个任务）
 /usr/lib/systemd/system/        连接器 unit（来自 deb）
@@ -69,6 +69,45 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`；`--mock` 只把聊天改为本地回声，
   不跳过 profile 和权限，`/sys` 仍只看该 profile 的 `AGENT_ALLOW_SHELL`；
   `/usr/bin/nopass-run <任务名>` 通过 `NOPASS_PROFILE=<名>` 指定。
+
+## 安装后配置
+
+deb 只铺代码、上游 SDK 和 unit，不含凭据与映射表。装完从样例落地三份配置，样例在
+`/usr/share/doc/python3-nopass-agent/examples/`。
+
+| 样例 | 目标位置 | 内容 |
+|---|---|---|
+| `env.example` | `/etc/nopass-agent/env` | 全局渠道凭据与共享运行项 |
+| `profiles.map.example` | `/etc/nopass-agent/profiles.map` | `channel bot_id uid profile` 映射 |
+| `profile.env.example` | `/etc/nopass-agent/profiles/<profile>.env` | 单 profile 模型链、备选与执行开关 |
+
+落地步骤：
+
+```bash
+sudo mkdir -p /etc/nopass-agent/profiles /var/lib/nopass-agent
+sudo cp /usr/share/doc/python3-nopass-agent/examples/env.example /etc/nopass-agent/env
+sudo cp /usr/share/doc/python3-nopass-agent/examples/profiles.map.example /etc/nopass-agent/profiles.map
+sudo cp /usr/share/doc/python3-nopass-agent/examples/profile.env.example /etc/nopass-agent/profiles/hand.env
+```
+
+编辑填值（样例占位一律 `CHANGE_ME`）：
+
+- `env`：只填接入渠道的凭据和共享运行项；模型与 API key 不要写这里。
+- `profiles.map`：每行一条映射，`bot_id` 填对应渠道凭据，`uid` 填用户标识；钉钉写成 `<corpId>:<staffId>`。
+- `profiles/<profile>.env`：主模型、`AI_FALLBACKS` 备选链、`AGENT_TOOLS` 与 `AGENT_ALLOW_SHELL` 只写本文件，不从全局继承；文件名与映射最后一列一致。
+
+权限：配置文件 `root:<服务账号> 640`，`profiles/` 目录 `root:<服务账号> 750`；
+状态目录 `/var/lib/nopass-agent/` 属服务账号。服务账号以 unit 的 `User=` 为准。
+
+启动与收尾：
+
+```bash
+systemctl daemon-reload
+systemctl enable --now nopass-agent nopass-agent-dingtalk nopass-agent-feishu
+```
+
+- 主渠道：在 IM 会话里发 `/sethome` 登记当前会话，定时任务推送与运维消息发到这里。
+- 定时任务：`/etc/cron.d/nopass-agent-<名>` 一行调度，提示词放 `/var/lib/nopass-agent/jobs/<名>.txt`，执行器 `NOPASS_PROFILE=<名> nopass-run <名>`。
 
 ## 构建
 
@@ -156,7 +195,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 
 ## Agent 参与系统管理
 
-- `/sys <任意 shell 命令>` — shell 通道：接入层剥前缀，以 ubuntu 身份执行
+- `/sys <任意 shell 命令>` — shell 通道：接入层剥前缀，以服务账号身份执行
   （sudo 可用），超时 300s/stdin 关闭。支持进度回报的渠道按流式回显：
   输出边产边推，攒够 4096 字符或 2048 字节（先满足者）、满 20 秒、
   命令结束，三者谁先到就推一次；
