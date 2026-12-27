@@ -67,12 +67,15 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         if not _seen.first_seen(msg_id):
             return AckMessage.STATUS_OK, "OK"
 
-        # senderStaffId 是企业内员工 staffId；sender_id 是钉钉加密的机器人侧标识
-        # （$:LWCP_v1:$...），两者不是同一值域，不能互相兜底。
-        # 拿不到 senderStaffId（含平台测试/探活流量）不进任何 profile，按协议确认即可
-        sender = (incoming.sender_staff_id or "").strip()
-        if not sender:
+        # senderStaffId 只在一个企业内唯一：同一个机器人可被多个企业安装，
+        # 所以映射 uid 用 <senderCorpId>:<senderStaffId> 组合，不能只用 staffId；
+        # sender_id 是钉钉加密的机器人侧标识（$:LWCP_v1:$...），不是同一值域，
+        # 也不拿来兜底。拿不到企业或员工身份（含平台测试/探活流量）不进任何 profile。
+        corp_id = (getattr(incoming, "sender_corp_id", "") or "").strip()
+        staff_id = (getattr(incoming, "sender_staff_id", "") or "").strip()
+        if not (corp_id and staff_id):
             return AckMessage.STATUS_OK, "OK"
+        sender = f"{corp_id}:{staff_id}"
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, self.bot_id, sender)
         if not profile:
             return AckMessage.STATUS_OK, "OK"

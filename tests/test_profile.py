@@ -52,7 +52,8 @@ with open(map_path, "w", encoding="utf-8") as fh:
     fh.write("# channel bot_id uid profile\n"
              "feishu botA uid1 hand\n"
              "feishu botA uid2 guest\n"
-             "dingtalk botD uid1 hand\n"
+             "dingtalk botD corpA:uid1 hand\n"
+             "dingtalk botD corpB:uid1 guest\n"
              "bad-line\n"
              "wecom botB uid1 hand\n"
              "飞书 botF uid9 guest\n")
@@ -63,8 +64,10 @@ check("同一 bot 不同 uid", C.resolve_profile("feishu", "botA", "uid2", map_p
 check("不同 bot 不串", C.resolve_profile("feishu", "botC", "uid1", map_path=map_path) == "")
 check("不同渠道同 bot 不串", C.resolve_profile("dingtalk", "botA", "uid1", map_path=map_path) == "")
 check("同 uid 不同渠道各自命中",
-      C.resolve_profile("dingtalk", "botD", "uid1", map_path=map_path) == "hand"
+      C.resolve_profile("dingtalk", "botD", "corpA:uid1", map_path=map_path) == "hand"
       and C.resolve_profile("wecom", "botB", "uid1", map_path=map_path) == "hand")
+check("钉钉同 bot 同 staffId 按企业区分",
+      C.resolve_profile("dingtalk", "botD", "corpB:uid1", map_path=map_path) == "guest")
 check("中文渠道别名", C.resolve_profile("feishu", "botF", "uid9", map_path=map_path) == "guest")
 check("缺 uid 不命中", C.resolve_profile("feishu", "botA", "", map_path=map_path) == "")
 check("缺 bot 不命中", C.resolve_profile("feishu", "", "uid1", map_path=map_path) == "")
