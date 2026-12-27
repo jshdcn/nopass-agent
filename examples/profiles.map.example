@@ -1,17 +1,17 @@
-# 多 profile 映射表样例。
-# 复制为 /etc/nopass-agent/profiles.map，每行一条：channel bot_id uid profile
+# Multi-profile mapping sample.
+# Copy to /etc/nopass-agent/profiles.map. One entry per line: channel bot_id uid profile
 #   channel  feishu / dingtalk / wecom
-#   bot_id   渠道凭据：飞书 FEISHU_APP_ID、钉钉 DINGTALK_CLIENT_ID、企微 WECHAT_BOT_ID
-#   uid      渠道用户标识：飞书 open_id、企微 userid；
-#            钉钉写成 <senderCorpId>:<senderStaffId>（企业内 staffId 不唯一，必须带企业前缀）
-#   profile  对应 /etc/nopass-agent/profiles/<profile>.env 的文件名（不含后缀）
-# 以 # 开头为注释；未命中任何行的消息不进 profile。
+#   bot_id   Channel credential: Feishu FEISHU_APP_ID, DingTalk DINGTALK_CLIENT_ID, WeCom WECHAT_BOT_ID
+#   uid      User ID: Feishu open_id, WeCom userid; for DingTalk use <senderCorpId>:<senderStaffId>
+#            (staffId alone is not unique across organizations)
+#   profile  Maps to /etc/nopass-agent/profiles/<profile>.env
+# Lines starting with # are comments. Unmatched messages enter no profile.
 
-# 飞书
+# Feishu
 feishu cli_aaCHANGE_ME ou_CHANGE_ME hand
 
-# 钉钉：corpId:staffId
+# DingTalk: corpId:staffId
 dingtalk dinguaCHANGE_ME dingaCHANGE_ME:0138CHANGE_ME hand
 
-# 企业微信
+# WeCom
 wecom WECHAT_BOT_ID CHANGE_ME_USERID hand
