@@ -82,16 +82,10 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
 
         conv_id = incoming.conversation_id or sender
 
-        # 被引用消息：SDK 未映射引用字段，回原始报文兜底取。报文若内嵌了引用正文
-        # 就一并交给编排层；没有正文时不猜内容，也不把消息 ID 传进编排层。
+        # 引用原文：本期钉钉不支持。真机报文只带被引用消息的 originalMsgId，
+        # 不带正文；机器人开放平台也没有按消息 ID 拉正文的接口，本地消息 ID
+        # 索引未实现。取不到原文时不猜内容，reply_text 留空走普通消息。
         reply_text = ""
-        raw = callback.data
-        if isinstance(raw, dict):
-            ref = raw.get("referenceMessage") or raw.get("referenceMsg") or {}
-            if isinstance(ref, dict):
-                ref_text = ref.get("text") or {}
-                if isinstance(ref_text, dict):
-                    reply_text = (ref_text.get("content") or "").strip()
 
         # respond() 内部同步调模型（requests），丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, text, {
