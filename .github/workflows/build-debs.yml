@@ -52,10 +52,13 @@ jobs:
             python3-websockets python3-pyee python3-cryptography python3-certifi \
             python3-httpx python3-requests-toolbelt python3-pycryptodome
 
-      - name: 实装 deb（dpkg -i，主体先于连接器）
+      - name: 实装 deb（dpkg -i，主体先于连接器与插件）
         run: |
           sudo dpkg -i dist/python3-nopass-agent_*.deb
           sudo dpkg -i dist/*connector-*.deb
+          if ls dist/nopass-agent-plugin-*.deb >/dev/null 2>&1; then
+            sudo dpkg -i dist/nopass-agent-plugin-*.deb
+          fi
 
       - name: 安装后导入自检（系统 Python）
         run: |
@@ -63,24 +66,38 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card
+          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime
           import lark_oapi.ws.client
           import dingtalk_stream
           import aibot
           print("python", sys.version.split()[0])
           print("自有模块位置:", nopass_agent.__file__)
           assert nopass_agent.__file__.startswith("/opt/nopass-agent/"), "自有模块未从安装布局加载"
+          import agent_plugins as AP
+          p = AP.load_plugin("/opt/nopass-agent/plugins/anti-cheating-assistant",
+                             data_root="/tmp/nopass-plugin-data")
+          assert p.name == "anti-cheating-assistant", p.name
+          assert list(p.skills) == ["anti-cheating-assistant"], list(p.skills)
+          assert set(p.mcp_servers) == {"rag"}, set(p.mcp_servers)
+          assert not p.issues, p.issues
+          print("插件自检通过:", p.name, list(p.skills), list(p.mcp_servers))
           print("import 自检通过")
           PY
           command -v nopass-run
 
-      - name: 离线回归（安装布局下跑四套测试）
+      - name: 离线回归（安装布局下跑全部测试）
         run: |
           python3 tests/test_orchestrator.py
           python3 tests/test_stream_echo.py
           python3 tests/test_adapter_dedup.py
           python3 tests/test_feishu_card.py
           python3 tests/test_profile.py
+          python3 tests/test_agent_plugins.py
+          python3 tests/test_tool_registry.py
+          python3 tests/test_mcp_client.py
+          python3 tests/test_skills.py
+          python3 tests/test_plugin_runtime.py
+          python3 tests/test_plugin_deb.py
 
       - name: 校验上游载荷已就位
         run: |

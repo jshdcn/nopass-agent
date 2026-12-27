@@ -19,6 +19,8 @@ DEFAULTS = {
     "AGENT_ALLOW_SHELL": "false",
     # 当前 profile 可用的模型工具列表（逗号/空格分隔）；默认空=不开放
     "AGENT_TOOLS": "",
+    # 当前 profile 可见的插件名列表（逗号/空格分隔）；默认空=全部已安装插件
+    "AGENT_PLUGINS": "",
 }
 
 PROFILE_MAP_PATH = "/etc/nopass-agent/profiles.map"
@@ -37,6 +39,7 @@ PROFILE_ONLY_KEYS = frozenset({
     "AI_FALLBACKS",
     "AGENT_ALLOW_SHELL",
     "AGENT_TOOLS",
+    "AGENT_PLUGINS",
 })
 
 

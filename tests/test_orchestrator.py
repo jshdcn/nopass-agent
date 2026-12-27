@@ -202,7 +202,8 @@ try:
 finally:
     O.MAX_TOOL_ROUNDS = old_max
 check("轮次说明跟随 MAX_TOOL_ROUNDS", "最多7轮" in prompt7 and "前6轮可调用工具" in prompt7, prompt7)
-check("无工具 profile 不提示工具轮次", "最多6轮" not in O._system_prompt("飞书:oc_1", ctx(cfg={})), O._system_prompt("飞书:oc_1", ctx(cfg={})))
+no_tool_prompt = O._system_prompt("飞书:oc_1", ctx(cfg={"AGENT_PLUGINS": "none"}))
+check("无工具 profile 不提示工具轮次", "最多6轮" not in no_tool_prompt, no_tool_prompt)
 
 reset()
 os.environ["NOPASS_EXTENSION"] = "no_such_module_xyz"
@@ -768,7 +769,7 @@ def _blob(name):
 def _sums_blob(names, bad=None):
     lines = []
     for n in names:
-        if not n.endswith("_all.deb"):
+        if not n.endswith(".deb"):
             continue
         d = (bad or {}).get(n) or _H.sha256(_blob(n)).hexdigest()
         lines.append(f"{d}  {n}")
@@ -786,7 +787,8 @@ def _release(names):
     }
 
 
-def _patch(release, bad=None):
+def _patch(release, bad=None, installed_plugins=None, host_arch="amd64",
+           installed_pkgs=None):
     calls = {"run": [], "urls": []}
 
     def fake_http(url, token="", accept="application/octet-stream", timeout=120):
@@ -799,7 +801,18 @@ def _patch(release, bad=None):
     def fake_run(cmd, timeout=None):
         calls["run"].append(cmd)
         if cmd.startswith("dpkg-query"):
+            if "nopass-agent-plugin-*" in cmd:
+                pkgs = (dict(installed_pkgs) if installed_pkgs is not None
+                        else {p: _VER for p in O.DEB_PKGS})
+                pkgs.update(installed_plugins or {})
+                text = "".join(
+                    f"{pkg}\t{ver}\tinstall ok installed\n"
+                    for pkg, ver in pkgs.items()
+                )
+                return _FakeRun(0, text)
             return _FakeRun(0, _VER + "\n")
+        if cmd.startswith("dpkg --print-architecture"):
+            return _FakeRun(0, host_arch + "\n")
         return _FakeRun(0, "", "")
 
     O.DEB_OUT = _DEBTMP
@@ -884,6 +897,111 @@ check("UPDATE_CHANNEL 非法时明确报错且不访问网络、不执行任何�
       "UPDATE_CHANNEL" in r and not calls["run"] and not calls["urls"], r)
 
 print()
+print()
+print("== /update 只升级已安装连接器")
+_CORE = "python3-nopass-agent"
+_WECOM = "python3-nopass-agent-connector-wecom"
+_DINGTALK = "python3-nopass-agent-connector-dingtalk"
+_FEISHU = "python3-nopass-agent-connector-feishu"
+_INST_SUBSET = {_CORE: _VER, _FEISHU: _VER}
+
+calls = _patch(_release(_names()), installed_pkgs=_INST_SUBSET)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("只安装主体和已安装连接器，未安装连接器不装",
+      len(apt) == 1
+      and f"{_CORE}_{_VER}_all.deb" in apt[0]
+      and f"{_FEISHU}_{_VER}_all.deb" in apt[0]
+      and _WECOM not in apt[0] and _DINGTALK not in apt[0]
+      and "已下载并校验 2 个包" in r, r)
+
+sub_names = [f"{_CORE}_{_VER}_all.deb", f"{_FEISHU}_{_VER}_all.deb",
+             O.RELEASE_SUMS]
+calls = _patch(_release(sub_names), installed_pkgs=_INST_SUBSET)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("Release 不带未安装连接器资产也能正常更新",
+      len(apt) == 1 and f"{_FEISHU}_{_VER}_all.deb" in apt[0]
+      and "缺少资产" not in r, r)
+
+missing_installed = [f"{_CORE}_{_VER}_all.deb", f"{_WECOM}_{_VER}_all.deb",
+                     O.RELEASE_SUMS]
+calls = _patch(_release(missing_installed), installed_pkgs=_INST_SUBSET)
+r = O.cmd_update()
+check("已安装连接器缺资产时中止，不落盘不动系统",
+      "缺少资产" in r and _FEISHU in r and not _apt_calls(calls), r)
+
+print()
+print("== /update 一并升级已安装插件，不安装未安装插件")
+_PLUG = "nopass-agent-plugin-anti-cheating-assistant"
+_OTHER = "nopass-agent-plugin-other-demo"
+_PLUG_VER = "1.1.0"
+
+calls = _patch(
+    _release(_names() + [
+        f"{_PLUG}_{_PLUG_VER}_all.deb",
+        f"{_OTHER}_{_PLUG_VER}_all.deb",
+    ]),
+    installed_plugins={_PLUG: "1.0.0"},
+)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("已安装插件随核心包一起升级，未安装插件不装",
+      len(apt) == 1
+      and f"{_PLUG}_{_PLUG_VER}_all.deb" in apt[0]
+      and _OTHER not in apt[0]
+      and "已下载并校验 5 个包" in r
+      and f"{_PLUG} 1.0.0 -> 1.1.0" in r, r)
+check("插件升级仍然只装一次，不拆成多次 apt",
+      len(apt) == 1 and "--reinstall" in apt[0], apt[:1])
+
+bad_plugin_sum = {f"{_PLUG}_{_PLUG_VER}_all.deb": "f" * 64}
+calls = _patch(
+    _release(_names() + [f"{_PLUG}_{_PLUG_VER}_all.deb"]),
+    bad=bad_plugin_sum,
+    installed_plugins={_PLUG: "1.0.0"},
+)
+r = O.cmd_update()
+check("插件摘要不符时中止安装、不落盘不动系统",
+      "校验不符" in r and not _apt_calls(calls), r)
+
+calls = _patch(
+    _release(_names() + [f"{_PLUG}_1.0.0_all.deb"]),
+    installed_plugins={_PLUG: "1.0.0"},
+)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("已安装插件同版本跳过，只重装核心包",
+      len(apt) == 1 and _PLUG not in apt[0]
+      and "已下载并校验 4 个包" in r, r)
+
+calls = _patch(_release(_names()), installed_plugins={_PLUG: "1.0.0"})
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("Release 没带已安装插件的新包时核心照常升级，插件保持不动",
+      len(apt) == 1 and all(pkg in apt[0] for pkg in O.DEB_PKGS)
+      and "缺少资产" not in r and "已下载并校验 4 个包" in r, r)
+
+calls = _patch(
+    _release(_names() + [f"{_PLUG}_{_PLUG_VER}_arm64.deb"]),
+    installed_plugins={_PLUG: "1.0.0"},
+    host_arch="amd64",
+)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("插件非 all 包架构不匹配时不装",
+      len(apt) == 1 and _PLUG not in apt[0], r)
+
+calls = _patch(
+    _release(_names() + [f"{_PLUG}_{_PLUG_VER}_arm64.deb"]),
+    installed_plugins={_PLUG: "1.0.0"},
+    host_arch="arm64",
+)
+r = O.cmd_update()
+apt = _apt_calls(calls)
+check("插件非 all 包架构匹配时随核心升级",
+      len(apt) == 1 and f"{_PLUG}_{_PLUG_VER}_arm64.deb" in apt[0], r)
+
 print("== /update develop 通道：拉 main 源码编译 ==")
 _DEVROOT = tempfile.mkdtemp(prefix="nopass-develop-")
 _DEVREPO = os.path.join(_DEVROOT, "repo")
@@ -908,6 +1026,11 @@ def _fake_develop_run(cmd, timeout=None):
                 fh.write("fake")
         return _FakeRun(0, "四包全部完成\n", "")
     if cmd.startswith("dpkg-query"):
+        if "nopass-agent-plugin-*" in cmd:
+            return _FakeRun(0, "".join(
+                f"{p}\t0.1.0-2~dev.20261227100000.abc1234\t"
+                "install ok installed\n" for p in O.DEB_PKGS
+            ))
         return _FakeRun(0, "0.1.0-2~dev.20261227100000.abc1234\n", "")
     return _FakeRun(0, "", "")
 
@@ -947,6 +1070,51 @@ check("develop 已有仓库时 fetch + checkout main 最新提交",
       and "fetch --depth 1 origin main" in dev_joined2
       and "checkout -f -B main FETCH_HEAD" in dev_joined2
       and "已更新 main 分支: abc1234" in r, r[:400])
+
+_dcalls["run"].clear()
+
+
+def _fake_develop_plugin_run(cmd, timeout=None):
+    _dcalls["run"].append(cmd)
+    if cmd.startswith("git clone"):
+        os.makedirs(os.path.join(_DEVREPO, ".git"), exist_ok=True)
+        return _FakeRun(0, "", "")
+    if "rev-parse --short HEAD" in cmd:
+        return _FakeRun(0, "abc1234\n", "")
+    if cmd.startswith("env -u NOPASS_VER"):
+        dest = [t.split("=", 1)[1].strip("'\"")
+                for t in cmd.split() if t.startswith("NOPASS_OUT=")][0]
+        for pkg in O.DEB_PKGS:
+            with open(os.path.join(dest, f"{pkg}_{_VER}_all.deb"), "w") as fh:
+                fh.write("fake")
+        for pkg in (_PLUG, _OTHER):
+            with open(os.path.join(dest, f"{pkg}_1.2.0_all.deb"), "w") as fh:
+                fh.write("fake")
+        return _FakeRun(0, "四包 + 2 个插件包全部完成\n", "")
+    if cmd.startswith("dpkg-query"):
+        if "nopass-agent-plugin-*" in cmd:
+            return _FakeRun(
+                0,
+                f"{_CORE}\t{_VER}\tinstall ok installed\n"
+                f"{_FEISHU}\t{_VER}\tinstall ok installed\n"
+                f"{_PLUG}\t1.0.0\tinstall ok installed\n",
+            )
+        return _FakeRun(0, "0.1.0-2~dev.20261227100000.abc1234\n", "")
+    return _FakeRun(0, "", "")
+
+
+O._run_cmd = _fake_develop_plugin_run
+_dcalls["run"].clear()
+r = O.cmd_update({"UPDATE_CHANNEL": "develop"})
+dev_plugin_apt = [c for c in _dcalls["run"] if "apt-get install" in c]
+check("develop 通道只升级已安装连接器与插件，未安装的不装",
+      len(dev_plugin_apt) == 1
+      and f"{_CORE}_{_VER}_all.deb" in dev_plugin_apt[0]
+      and f"{_FEISHU}_{_VER}_all.deb" in dev_plugin_apt[0]
+      and _WECOM not in dev_plugin_apt[0] and _DINGTALK not in dev_plugin_apt[0]
+      and f"{_PLUG}_1.2.0_all.deb" in dev_plugin_apt[0]
+      and _OTHER not in dev_plugin_apt[0]
+      and "将升级已安装插件" in r, r)
 
 # 打包失败时不得进入安装阶段
 _dcalls["run"].clear()

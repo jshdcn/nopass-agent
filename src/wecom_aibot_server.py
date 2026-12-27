@@ -89,6 +89,11 @@ def main():
         return 1
 
     cfg = load_config()
+    try:
+        from plugin_runtime import start_plugin_runtime
+        start_plugin_runtime()
+    except Exception as exc:
+        print(f"[插件] 初始化失败：{exc}", flush=True)
     ctx = {"cfg": cfg, "mock": False}
 
     # 名字由配置注入（企微报文不含机器人名；AI_NAME 为空则不自我介绍名字）

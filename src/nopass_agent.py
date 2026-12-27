@@ -31,6 +31,7 @@ import time
 import requests
 
 from config import load_profile_config, profile_allows_shell
+from tool_registry import BUILTIN_TOOLS as TOOLS, default_registry
 
 CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手。\n"
 
@@ -39,46 +40,6 @@ CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手�
 TOOLS_PROMPT = "需要观察服务器或提议运维动作时，调用提供的工具，不要输出斜杠命令文本。\n"
 SHELL_PROMPT = "当前用户可使用 /sys <命令> 执行 shell，以及 /sethome、/update、/status 运维命令。\n"
 
-# 原生 Function calling 工具表。probe 不设命令白名单：
-# 能力边界由账号权限（动态用户、只读文件系统）与网络权限（独立 netns）兜底。
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "probe",
-            "description": (
-                "在隔离身份下执行一条服务器观察命令。命令不设白名单，但单元为临时动态账号，"
-                "不落盘、无网络能力、跑完即销。可读 /proc 的进程与内存、挂载与磁盘、可读文件内容；"
-                "无网络、无 systemd 状态、无 journal。结果只回喂模型，不直接推给聊天用户。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "要执行的单条命令"}
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "propose",
-            "description": (
-                "提议一项以服务器身份执行的运维动作，需聊天用户在确认卡片上点接受后才会执行。"
-                "支持两类：一条 shell 命令（写入、改配置、装包等高权限操作，观察类需求改用 probe），"
-                "或 /sethome、/update、/status 三个运维动作；/update 耗时较长且会重启三个连接器服务。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "建议执行的 shell 命令或运维动作"}
-                },
-                "required": ["command"],
-            },
-        },
-    },
-]
 
 SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
@@ -109,23 +70,37 @@ CHANNEL_KEYS = {
 
 
 def configured_tools(cfg):
-    """按当前 profile 的 AGENT_TOOLS 过滤工具表；未配置则没有工具。"""
-    raw = str((cfg or {}).get("AGENT_TOOLS") or "")
-    names = {
-        part.strip().lower()
-        for part in raw.replace(",", " ").split()
-        if part.strip()
-    }
-    return [t for t in TOOLS if t["function"]["name"].lower() in names]
+    """返回当前 profile 可用的工具声明。
+
+    AGENT_TOOLS决定开放哪些内置工具（probe/propose）；管理员安装的插件工具
+    由插件运行态统一启用，不受AGENT_TOOLS限制。
+    """
+    registry = default_registry()
+    names = registry.parse_names((cfg or {}).get("AGENT_TOOLS"))
+    specs = registry.specs(names) if names else []
+    seen = {(spec.get("function") or {}).get("name") for spec in specs}
+    try:
+        from plugin_runtime import loaded_tool_specs
+        plugin_specs = loaded_tool_specs(cfg)
+    except Exception:
+        plugin_specs = []
+    for spec in plugin_specs:
+        name = (spec.get("function") or {}).get("name")
+        if name and name not in seen:
+            specs.append(spec)
+            seen.add(name)
+    return specs
 
 
 def build_system_prompt(agent_name=None, channel=None, sender=None,
-                        has_tools=False, has_shell=False, max_tool_rounds=None):
+                        has_tools=False, has_shell=False, max_tool_rounds=None,
+                        skills_prompt=None):
     """构造 system prompt：基础人设 + 按当前 profile 能力追加的段落 + 运行时上下文。
 
     分段自动生成：只有配置了工具的 profile 才出现工具段，只有
     AGENT_ALLOW_SHELL=true 的 profile 才出现 /sys 通道段。
     max_tool_rounds 由编排层传入，轮次说明随 MAX_TOOL_ROUNDS 单一来源变化。
+    skills_prompt 由技能索引生成，只包含技能元数据索引，不含SKILL.md正文。
     """
     parts = [CHAT_SYSTEM_PROMPT.strip()]
     if has_tools:
@@ -135,6 +110,8 @@ def build_system_prompt(agent_name=None, channel=None, sender=None,
                 f"每次回复最多{max_tool_rounds}轮：前{max_tool_rounds - 1}轮可调用工具，"
                 "最后1轮只能总结；请省着用，优先合并命令。"
             )
+    if skills_prompt:
+        parts.append(str(skills_prompt).strip())
     if has_shell:
         parts.append(SHELL_PROMPT.strip())
     if agent_name:
@@ -620,6 +597,11 @@ def main():
         print("本机 REPL 需要显式指定 profile：--profile <名> 或 NOPASS_PROFILE=<名>。")
         return 2
     cfg = load_profile_config(profile)
+    try:
+        from plugin_runtime import start_plugin_runtime
+        start_plugin_runtime()
+    except Exception as exc:
+        print(f"[插件] 初始化失败：{exc}", flush=True)
     # 权限只按当前 profile 的 AGENT_ALLOW_SHELL，本机 REPL 不额外提权
     ctx = {
         "cfg": cfg, "mock": mock, "allow_shell": profile_allows_shell(cfg),

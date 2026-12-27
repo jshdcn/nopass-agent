@@ -17,6 +17,9 @@
   NOPASS_VER     显式指定正式版本号（如 0.1.0-2）；缺省走开发快照号
                  BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希，低于即将发布的 BASE_VER 且高于
                  上一个正式版，保证后打的快照号更大、可回溯提交
+  NOPASS_PLUGIN_RECIPES 可选插件打包脚本目录，默认 packaging/plugins/；
+                 每个 *.py 打包脚本接收 --out、--version <主包版本>，从上游
+                 Release 取包、校验摘要并产出 nopass-agent-plugin-*.deb
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
 16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
@@ -133,7 +136,8 @@ JOBS = [
         "deps": "python3, python3-dotenv, python3-requests",
         "desc": "nopass-agent core (chat + /sys commands + cron runner)",
         "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
-                  "orchestrator.py", "dedup.py"],
+                  "orchestrator.py", "dedup.py", "agent_plugins.py", "tool_registry.py",
+                  "mcp_client.py", "agent_skills.py", "plugin_runtime.py"],
         "units": {},
         "examples": True,
         "bins": {"/usr/bin/nopass-run": (
@@ -381,12 +385,54 @@ def build(job):
     print(f"built: {deb} ({os.path.getsize(deb)} bytes)")
 
 
+def build_plugins():
+    """运行 packaging/plugins/ 下每个打包配方，按本次主包版本产出插件deb。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    recipe_root = os.environ.get(
+        "NOPASS_PLUGIN_RECIPES", os.path.join(here, "plugins")
+    )
+    if not os.path.isdir(recipe_root):
+        return []
+    built = []
+    for entry in sorted(os.listdir(recipe_root)):
+        if not entry.endswith(".py") or entry.startswith("_"):
+            continue
+        recipe = os.path.join(recipe_root, entry)
+        if not os.path.isfile(recipe):
+            continue
+        r = subprocess.run(
+            [sys.executable, recipe, "--out", OUT, "--version", VERSION],
+            capture_output=True, text=True,
+        )
+        if r.stdout:
+            print(r.stdout, end="")
+        if r.stderr:
+            print(r.stderr, end="", file=sys.stderr)
+        if r.returncode != 0:
+            raise SystemExit(
+                f"插件打包失败（{entry}）：\n{(r.stdout or '')[-800:]}\n"
+                f"{(r.stderr or '')[-800:]}")
+        paths = [
+            line.split("built:", 1)[1].strip()
+            for line in (r.stdout or "").splitlines()
+            if line.startswith("built:")
+        ]
+        if not paths:
+            raise SystemExit(f"插件打包脚本未输出deb路径：{entry}")
+        built.extend(paths)
+    return built
+
+
 if __name__ == "__main__":
     try:
         for item in JOBS:
             build(item)
+        plugins = build_plugins()
     finally:
         # 无论成功失败都清掉临时目录，避免每次打包在磁盘上遗留约 100M
         shutil.rmtree(WORK, ignore_errors=True)
-    print("四包全部完成")
+    if plugins:
+        print(f"四包 + {len(plugins)} 个插件包全部完成")
+    else:
+        print("四包全部完成")
     sys.exit(0)

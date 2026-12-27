@@ -33,6 +33,8 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 /opt/nopass-agent/            代码（root 所有，来自 deb）
 /etc/nopass-agent/env         配置与凭据（root:<服务账号> 640，不进 deb）
 /var/lib/nopass-agent/        状态：jobs/（任务提示词）、cron.log、maintenance.log
+/opt/nopass-agent/plugins/    系统级插件目录（管理员或插件 deb 安装，启动时自动加载）
+/var/lib/nopass-agent/plugins/ 插件数据目录（${PLUGIN_DATA}）
 /etc/cron.d/nopass-agent-*    定时任务调度（一行一个任务）
 /usr/lib/systemd/system/        连接器 unit（来自 deb）
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
@@ -53,7 +55,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 - `/etc/nopass-agent/profiles/<profile>.env`：该 profile 自己的 ENV，同 `KEY=VALUE`。
   **私有配置不从全局继承**：模型配置（`AI_BASE_URL`、`AI_MODEL`、`AI_FALLBACKS`）、
   API key（`AI_API_KEY` 及 `AI_FALLBACKS` 内各条的 `api_key`）、`AGENT_TOOLS`、
-  `AGENT_ALLOW_SHELL` 都只读当前 profile 的 env；没配就是空/默认值，
+  `AGENT_PLUGINS`、`AGENT_ALLOW_SHELL` 都只读当前 profile 的 env；没配就是空/默认值，
   不会用到 `hand` 的模型或额度。
 - 备选模型链用 `AI_FALLBACKS` 单行 JSON 数组配置，每项 `{"base_url","model","api_key"}`，
   按顺序在主模型失败后尝试；当前只读前 2 个备选（连同主模型共 3 个候选）。
@@ -61,14 +63,43 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 - `AGENT_TOOLS` 按 profile 配置模型 Function calling 工具列表（逗号或空格分隔，如
   `probe,propose`），默认空=不开放工具；与 `AGENT_ALLOW_SHELL` 解耦：`probe` 是否可用只看
   `AGENT_TOOLS`，`AGENT_ALLOW_SHELL=true` 只管 `/sys` 等命令通道（默认关闭）。
-- 系统提示词分段自动生成：基础人设为通用聊天助手；只有配置了 `AGENT_TOOLS` 才追加工具
-  说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，没有对应权限就不出现。
+- `AGENT_PLUGINS` 按 profile 控制插件可见性（逗号或空格分隔，如
+  `anti-cheating-assistant`），默认空=全部已安装插件；配置后只注入列表内插件的技能索引
+  和MCP工具，`use_skill` 也不能激活未启用插件的技能。
+- 系统提示词分段自动生成：基础人设为通用聊天助手；只有配置了 `AGENT_TOOLS` 或启用了
+  插件工具才追加工具说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，
+  没有对应权限就不出现。
 - 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
 - 本机 REPL 和定时任务没有 IM 身份，必须显式指定 profile，不再默认任何 profile：
   本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`；`--mock` 只把聊天改为本地回声，
   不跳过 profile 和权限，`/sys` 仍只看该 profile 的 `AGENT_ALLOW_SHELL`；
   `/usr/bin/nopass-run <任务名>` 通过 `NOPASS_PROFILE=<名>` 指定。
+
+## 插件deb安装与升级
+
+系统级插件由管理员以独立deb可选安装，核心包不绑定任何具体插件：
+
+```bash
+python3 packaging/build_plugin_deb.py <插件目录> --out dist
+sudo apt-get install -y ./dist/nopass-agent-plugin-<插件名>_<版本>_all.deb
+```
+
+- 包文件落到 `/opt/nopass-agent/plugins/<plugin.json里的name>/`，归属root、服务账号只读；
+  插件运行数据在 `/var/lib/nopass-agent/plugins/<name>/`，升级或卸载代码包时保留。
+- 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启三个连接器服务后生效，不在deb脚本里
+  自动重启全部服务。
+- 当前仓库内置第一款插件的打包配方`packaging/plugins/anti-cheating-assistant.py`：
+  只保存上游Release地址、版本与sha256，不保存插件文件；打包时下载并校验上游zip，
+  随主包一起构建为`nopass-agent-plugin-anti-cheating-assistant_<主包版本>_all.deb`。
+  插件包版本跟主包版本对齐，`plugin.json`里的上游版本原样保留。
+- `/update` 只升级本机**已经安装**的连接器和 `nopass-agent-plugin-*`：release 通道从同一份
+  Release 资产里按包名挑选对应插件 deb 并校验 `SHA256SUMS`，develop 通道会执行仓库里的
+  插件打包配方；未安装的插件不会因此被安装，插件版本与主程序版本各自独立，同版本跳过。
+- `/status` 会列出已加载插件版本、技能/MCP/工具数量、当前profile是否启用及加载失败项；
+  单个插件或组件损坏只跳过该项，不影响其它插件。
+- MCP子进程只继承清理后的基础环境（PATH/语言/时区），不继承服务进程的API key等凭据；
+  显式配置的headers和env里不要放密钥，管理员安装的插件代码按可信处理。
 
 ## 安装后配置
 
@@ -121,6 +152,12 @@ python3 packaging/build_debs.py
 NOPASS_SRC=./src python3 packaging/build_debs.py
 ```
 
+`packaging/plugins/`下每个`*.py`是独立插件的打包配方，接收`--out`和`--version <主包版本>`；
+`build_debs.py`会依次执行它们，按本次主包版本号额外打出
+`nopass-agent-plugin-<name>_<version>_all.deb`，与四个核心包同目录输出，供Release一起
+上传；也可用`NOPASS_PLUGIN_RECIPES`指定其它配方目录。当前内置配方为
+`packaging/plugins/anti-cheating-assistant.py`，上游锁定`v1.0.0`及其zip sha256。
+
 产物写在 `NOPASS_OUT`（默认 `/tmp`；`/update` 的 Release 下载留档在
 `/var/lib/nopass-agent/debs/<tag>/`，develop 编译产物留档在
 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`）。
@@ -136,12 +173,13 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 需要的话请自行实装验证。
 
 流程顺序：打包 → apt 装运行时依赖 → `dpkg -i` 实装 → 安装后导入自检（系统 Python
-下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 可导入）→ 跑四套离线回归 →
+下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 可导入）→ 跑全部离线回归 →
 只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与三个 systemd unit 是否随包就位
 → 上传 artifact。
 
 - `release-debs.yml` — 只认 `v*` tag 或手动指定一个已存在的 tag：同样的打包步骤，另加
-  `SHA256SUMS`，四个 deb 与校验文件一起发布到 Release 资产；同名 release 已存在时追加覆盖。
+  `SHA256SUMS`，四个核心 deb（以及`packaging/plugins/`配方打出的插件 deb）与校验文件
+  一起发布到Release资产；同名release已存在时追加覆盖。
 
 发版：
 
@@ -161,15 +199,17 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 `/update` 按公共 env `/etc/nopass-agent/env` 的 `UPDATE_CHANNEL` 选择通道，默认 `release`：
 
 - `UPDATE_CHANNEL=release`：从 GitHub Release 取**已构建好的**包，不在服务器上拉源码、不调用打包器。
-  - 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑四个包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
-  - 每个包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
-  - 四个包校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
+  - 读 `releases/latest`（草稿与预发布不算），按 `<包名>_<版本>_all.deb` 从它自报的资产里挑主体 `python3-nopass-agent`、本机已安装的连接器包 + `SHA256SUMS`——不拼文件名，也不要求资产名跨版本固定
+  - 未安装的连接器不装，Release 里没有它的资产也不影响；已安装连接器缺资产则中止，避免主体升级后连接器的同版本依赖失配
+  - 同时查询本机已安装的 `nopass-agent-plugin-*`，只挑这些已安装包在 Release 里对应架构、且版本不同的插件 deb；未安装插件即使有资产也不动，同版本跳过
+  - 每个选中包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
+  - 主体、已安装连接器与选中的插件包一起校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启三个连接器
   - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
   - 安装带 `--allow-downgrades`，这样从 develop 快照切回当前已发布的旧版 release 时不会被 apt 拒绝（下一次正式版发布后，正式版版本号已高于快照，不再需要降级）
 - `UPDATE_CHANNEL=develop`：拉 `main` 分支最新源码编译。
   - 源码检出目录 `/var/lib/nopass-agent/repo`：没有就 `git clone --depth 1 --branch main`，已有就重置 origin 后 `fetch --depth 1 origin main` 并强制切到 `FETCH_HEAD`
-  - 调用 `packaging/build_debs.py` 在服务器上打出四个快照版 deb，留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
-  - 编译成功后安装，同样延迟 5 秒 `daemon-reload` + 重启三个连接器；任一阶段失败即中止，不进入下一步
+  - 调用 `packaging/build_debs.py` 在服务器上打出四个快照版 deb（并执行仓库插件打包配方），留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
+  - 编译成功后安装主体 + 本机已安装连接器 + 本机已安装插件的 deb；未安装连接器和未安装插件都不装；同样延迟 5 秒 `daemon-reload` + 重启三个连接器；任一阶段失败即中止，不进入下一步
 - `UPDATE_CHANNEL` 其它值直接报错，不访问网络、不改动本机。
 
 公开仓库匿名读即可；机器在共享出口 IP 上时匿名 API 额度（60 次/小时）可能被打满，
@@ -283,6 +323,12 @@ python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配�
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
 python3 tests/test_profile.py         # 23 项，多 profile 映射、配置覆盖、会话与授权隔离
+python3 tests/test_agent_plugins.py   # 30 项，Agent Plugins 1.1 manifest、路径安全与组件隔离
+python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、冲突隔离与编排调用
+python3 tests/test_mcp_client.py       # 29 项，MCP 2026-07-28 stdio/HTTP/SSE与插件注入
+python3 tests/test_skills.py           # 35 项，Agent Skills完整frontmatter、资源与索引注入
+python3 tests/test_plugin_runtime.py   # 28 项，插件运行态、profile可见性、环境隔离与主流程注入
+python3 tests/test_plugin_deb.py       # 12 项，插件deb构建、包元数据与安装路径
 ```
 
 ## 依赖的 apt 包

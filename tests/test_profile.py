@@ -214,7 +214,7 @@ def record_chat(messages, cfg, mock, allow_tools=True):
 
 
 O.chat = record_chat
-O.respond("hi", ctx(profile="guest", cfg={}, allow_shell=True))
+O.respond("hi", ctx(profile="guest", cfg={"AGENT_PLUGINS": "none"}, allow_shell=True))
 check("未配置 AGENT_TOOLS 不下发工具，即使 allow_shell/本机可信开放",
       seen == [False], seen)
 seen.clear()
@@ -241,7 +241,7 @@ def probe_once(messages, cfg, mock, allow_tools=True):
 
 O._exec_probe = lambda *a, **kw: called.append(a) or "x"
 O.chat = probe_once
-r = O.respond("查一下", ctx(profile="guest", cfg={}, allow_shell=True))
+r = O.respond("查一下", ctx(profile="guest", cfg={"AGENT_PLUGINS": "none"}, allow_shell=True))
 check("未配置工具不执行 probe", not called, called)
 check("未配置工具收到提示",
       bool(r) and "未开放工具" in r[0].get("text", ""), r)
@@ -287,7 +287,7 @@ check("有工具的 profile 才提示工具", "调用提供的工具" in with_to
       with_tools)
 with_shell = PA.build_system_prompt(has_tools=True, has_shell=True)
 check("有执行权限的 profile 才提示 /sys", "/sys" in with_shell, with_shell)
-p_plain = O._system_prompt("k", ctx(cfg={}, allow_shell=False))
+p_plain = O._system_prompt("k", ctx(cfg={"AGENT_PLUGINS": "none"}, allow_shell=False))
 check("无工具无执行权限的 profile 提示词不含工具和 /sys",
       "调用提供的工具" not in p_plain and "/sys" not in p_plain, p_plain)
 p_tools = O._system_prompt("k", ctx(cfg={"AGENT_TOOLS": "probe"},
@@ -295,7 +295,7 @@ p_tools = O._system_prompt("k", ctx(cfg={"AGENT_TOOLS": "probe"},
 check("有工具的 profile 只出现工具段",
       "调用提供的工具" in p_tools and "/sys" not in p_tools, p_tools)
 p_shell = O._system_prompt(
-    "k", ctx(cfg={"AGENT_ALLOW_SHELL": "true"}, allow_shell=False))
+    "k", ctx(cfg={"AGENT_ALLOW_SHELL": "true", "AGENT_PLUGINS": "none"}, allow_shell=False))
 check("有执行权限的 profile 才出现 /sys 段（按 profile 配置判断）",
       "/sys" in p_shell and "调用提供的工具" not in p_shell, p_shell)
 p_ctx = O._system_prompt("k", ctx(cfg={}, allow_shell=True))
