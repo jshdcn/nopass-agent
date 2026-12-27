@@ -31,6 +31,7 @@ import time
 import requests
 
 from config import load_profile_config, profile_allows_shell
+from tool_registry import BUILTIN_TOOLS as TOOLS, default_registry
 
 CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手。\n"
 
@@ -39,46 +40,6 @@ CHAT_SYSTEM_PROMPT = "你是一个自然、友好、简洁的通用聊天助手�
 TOOLS_PROMPT = "需要观察服务器或提议运维动作时，调用提供的工具，不要输出斜杠命令文本。\n"
 SHELL_PROMPT = "当前用户可使用 /sys <命令> 执行 shell，以及 /sethome、/update、/status 运维命令。\n"
 
-# 原生 Function calling 工具表。probe 不设命令白名单：
-# 能力边界由账号权限（动态用户、只读文件系统）与网络权限（独立 netns）兜底。
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "probe",
-            "description": (
-                "在隔离身份下执行一条服务器观察命令。命令不设白名单，但单元为临时动态账号，"
-                "不落盘、无网络能力、跑完即销。可读 /proc 的进程与内存、挂载与磁盘、可读文件内容；"
-                "无网络、无 systemd 状态、无 journal。结果只回喂模型，不直接推给聊天用户。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "要执行的单条命令"}
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "propose",
-            "description": (
-                "提议一项以服务器身份执行的运维动作，需聊天用户在确认卡片上点接受后才会执行。"
-                "支持两类：一条 shell 命令（写入、改配置、装包等高权限操作，观察类需求改用 probe），"
-                "或 /sethome、/update、/status 三个运维动作；/update 耗时较长且会重启三个连接器服务。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "建议执行的 shell 命令或运维动作"}
-                },
-                "required": ["command"],
-            },
-        },
-    },
-]
 
 SYS_TIMEOUT = 300
 SYS_MAX_OUTPUT = 4096
@@ -109,14 +70,11 @@ CHANNEL_KEYS = {
 
 
 def configured_tools(cfg):
-    """按当前 profile 的 AGENT_TOOLS 过滤工具表；未配置则没有工具。"""
-    raw = str((cfg or {}).get("AGENT_TOOLS") or "")
-    names = {
-        part.strip().lower()
-        for part in raw.replace(",", " ").split()
-        if part.strip()
-    }
-    return [t for t in TOOLS if t["function"]["name"].lower() in names]
+    """按当前 profile 的 AGENT_TOOLS 过滤动态工具表；未配置则没有工具。"""
+    names = default_registry().parse_names((cfg or {}).get("AGENT_TOOLS"))
+    if not names:
+        return []
+    return default_registry().specs(names)
 
 
 def build_system_prompt(agent_name=None, channel=None, sender=None,

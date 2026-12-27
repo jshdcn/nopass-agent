@@ -44,7 +44,6 @@ import uuid
 from config import load_config, profile_allows_shell
 from nopass_agent import (
     HOME_FILE,
-    TOOLS,
     build_system_prompt,
     chat,
     configured_tools,
@@ -54,6 +53,7 @@ from nopass_agent import (
     _sys_shell,
     _sys_shell_stream,
 )
+from tool_registry import default_registry
 
 COMMAND_PREFIX = "/sys"
 # 与 match_command 共用一张表：/sys 带参数，其余是无参运维命令（人发 IM 入口）。
@@ -328,9 +328,6 @@ def _normalize_propose(cmd):
     return (COMMAND_PREFIX + " " + c).strip()
 
 
-KNOWN_TOOL_NAMES = frozenset(t["function"]["name"] for t in TOOLS)
-
-
 def _allowed_tools(ctx):
     """当前 profile 通过 AGENT_TOOLS 配置开放的工具名集合；与 allow_shell 无关。"""
     return {t["function"]["name"] for t in configured_tools(ctx.get("cfg") or {})}
@@ -383,8 +380,9 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                 if persist:
                     _append_message(key, tool_msg)
                 continue
-            if name not in KNOWN_TOOL_NAMES or name not in allowed_tools:
-                receipt = (f"未知工具：{name}" if name not in KNOWN_TOOL_NAMES
+            tool = default_registry().get(name)
+            if tool is None or name not in allowed_tools:
+                receipt = (f"未知工具：{name}" if tool is None
                            else f"工具 {name} 未在当前 profile 开放")
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": receipt}
@@ -430,8 +428,9 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                         _append_message(key, tail)
                 return [confirm(_pend(cmd, ctx), cmd)]
             else:
+                _, receipt = default_registry().call(name, args, ctx)
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
-                            "content": f"未知工具：{name}"}
+                            "content": receipt}
                 messages.append(tool_msg)
                 if persist:
                     _append_message(key, tool_msg)

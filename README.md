@@ -284,6 +284,7 @@ python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回�
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
 python3 tests/test_profile.py         # 23 项，多 profile 映射、配置覆盖、会话与授权隔离
 python3 tests/test_agent_plugins.py   # 30 项，Agent Plugins 1.1 manifest、路径安全与组件隔离
+python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、冲突隔离与编排调用
 ```
 
 ## 依赖的 apt 包

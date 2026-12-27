@@ -52,7 +52,7 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, agent_plugins
+          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, agent_plugins, tool_registry
           import lark_oapi.ws.client
           import dingtalk_stream
           import aibot
@@ -70,6 +70,7 @@ jobs:
           python3 tests/test_adapter_dedup.py
           python3 tests/test_feishu_card.py
           python3 tests/test_agent_plugins.py
+          python3 tests/test_tool_registry.py
 
       - name: 生成校验文件
         run: |
