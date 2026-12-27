@@ -62,6 +62,9 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，没有对应权限就不出现。
 - 映射命中的消息才进 profile：会话历史/未送达/待确认按 profile 分键。未映射或拿不到
   用户身份的平台测试/探活流量不进任何 profile，由 adapter 按渠道协议直接确认或忽略。
+- 本机 REPL 和定时任务没有 IM 身份，必须显式指定 profile，不再默认任何 profile：
+  本机 REPL 用 `--profile <名>` 或 `NOPASS_PROFILE`（`--mock` 可省略）；
+  `/usr/bin/nopass-run <任务名>` 通过 `NOPASS_PROFILE=<名>` 指定。
 
 ## 构建
 
@@ -197,8 +200,9 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   `role="tool"` 回执；回灌前全局清理悬空 `tool_calls` 与孤儿 `tool`，只保留标准字段。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
   `/etc/cron.d/nopass-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
-  和 `/var/lib/nopass-agent/jobs/<名>.txt`（提示词）。执行器 `/usr/bin/nopass-run <名>`
-  只做「读提示词 → 问 LLM → 推主渠道」，不存任务、不解析 cron 表达式。
+  和 `/var/lib/nopass-agent/jobs/<名>.txt`（提示词）。执行器
+  `NOPASS_PROFILE=<名> /usr/bin/nopass-run <名>` 只做「读提示词 → 问 LLM → 推主渠道」，
+  不存任务、不解析 cron 表达式；未指定 `NOPASS_PROFILE` 直接报错退出。
   任务名只能用小写字母、数字、连字符——cron.d 会忽略含点号的文件名。
 - `/sys help` / `/sys status` — 带外命令通道自描述。
 

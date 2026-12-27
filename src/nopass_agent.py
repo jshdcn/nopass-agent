@@ -14,6 +14,7 @@
 它只是众多接入渠道里的一个本地渠道，路由仍走编排层。
 
 用法：
+  python3 nopass_agent.py --profile <profile>
   python3 nopass_agent.py --mock
   printf '你好\n/sys df -h\n' | python3 nopass_agent.py --mock
 """
@@ -562,13 +563,28 @@ def chat(history, cfg, mock, allow_tools=True):
 
 # ---------------- 本地渠道（终端 REPL）----------------
 
+def _local_profile(argv):
+    """本机 REPL 的 profile：--profile <名> 优先，其次 NOPASS_PROFILE。"""
+    env_profile = (os.getenv("NOPASS_PROFILE") or "").strip()
+    for i, arg in enumerate(argv):
+        if arg == "--profile":
+            return (argv[i + 1].strip() if i + 1 < len(argv) else "")
+        if arg.startswith("--profile="):
+            return arg.split("=", 1)[1].strip()
+    return env_profile
+
+
 def main():
     # 延迟导入：编排层依赖本模块的执行原语，顶层互导会成环。
     from orchestrator import respond, texts
 
     mock = "--mock" in sys.argv
-    # 本机交互是管理员通道，默认按 hand profile 读取模型/工具配置
-    cfg = load_profile_config(os.getenv("NOPASS_PROFILE") or "hand")
+    profile = _local_profile(sys.argv)
+    if not profile and not mock:
+        print("本机 REPL 需要显式指定 profile：--profile <名> 或 NOPASS_PROFILE=<名>；"
+              "仅调试可加 --mock。")
+        return 2
+    cfg = load_profile_config(profile)
     # 本机交互模式：终端里的人就是服务器本人，/sys 免白名单
     ctx = {
         "cfg": cfg, "mock": mock, "allow_shell": True, "local_trust": True,
@@ -597,4 +613,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)
