@@ -54,7 +54,8 @@ SANDBOX_MAX_OUTPUT = 4096
 SANDBOX_MAX_READ_BYTES = 16384   # 读端硬上限，防止父进程被大输出 OOM
 SANDBOX_CWD = "/tmp"             # PrivateTmp 下为私有 tmpfs；不能落在 InaccessiblePaths 里
 INACCESSIBLE_PATHS = (
-    "/opt/nopass-agent",
+    # 只封配置与状态数据；/opt/nopass-agent 是开源代码与插件，需对 probe
+    # 只读可见以便执行 skill/插件脚本，写保护由 ProtectSystem=strict 兜底。
     "/etc/nopass-agent",
     "/var/lib/nopass-agent",
 )
@@ -323,7 +324,8 @@ def _sandbox_shell(argv, ctx):
       账号权限：DynamicUser=yes（跑完即销、不留静态账号）、PrivateTmp=yes、
                 PrivateIPC=yes（私有 /dev/shm）、NoNewPrivileges=yes（禁提权）、
                 ProtectSystem=strict（根目录整体只读）、InaccessiblePaths 封掉
-                代码/配置/状态目录；无读写豁免。
+                配置与状态目录（/etc/nopass-agent、/var/lib/nopass-agent），
+                /opt/nopass-agent 只读可见以便执行插件/skill 脚本；无读写豁免。
       网络权限：PrivateNetwork=yes（独立 netns，只留私有 loopback，
                 不请求自定义外部接口，IMDS 与宿主本机服务均不可达）。
       RuntimeMaxSec：单元自身到点被 systemd 收掉，不依赖外层 sudo 被杀。

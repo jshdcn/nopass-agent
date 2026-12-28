@@ -499,7 +499,9 @@ check("账号隔离属性齐全", all(p in props for p in (
     "DynamicUser=yes", "PrivateTmp=yes", "PrivateIPC=yes", "NoNewPrivileges=yes",
     "ProtectSystem=strict", "ProtectHome=yes", "PrivateDevices=yes")), props)
 check("网络隔离生效", "PrivateNetwork=yes" in props, props)
-check("敏感路径不可访问", all(f"InaccessiblePaths=-{p}" in props for p in PA.INACCESSIBLE_PATHS), props)
+check("敏感配置与状态目录不可访问", all(f"InaccessiblePaths=-{p}" in props for p in PA.INACCESSIBLE_PATHS), props)
+check("配置与状态目录被封", PA.INACCESSIBLE_PATHS == ("/etc/nopass-agent", "/var/lib/nopass-agent"), PA.INACCESSIBLE_PATHS)
+check("插件与源码目录只读可见", all("/opt/nopass-agent" not in p for p in props if p.startswith("InaccessiblePaths=")), props)
 check("带 RuntimeMaxSec", "RuntimeMaxSec=60" in props, props)
 check("无读写豁免路径", not any(p.startswith(("ReadWritePaths=", "StateDirectory=")) for p in props), props)
 check("工作目录挪到 /tmp", launch[launch.index("--working-directory") + 1] == "/tmp", launch)

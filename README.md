@@ -339,8 +339,9 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   - **账号权限**：`DynamicUser=yes`（跑完即销、不留静态账号）、`PrivateTmp=yes`、
     `PrivateIPC=yes`（私有 `/dev/shm`）、`NoNewPrivileges=yes`、`ProtectSystem=strict`
     （根目录整体只读）、`ProtectHome=yes`、`PrivateDevices=yes`；
-    `InaccessiblePaths` 封掉 `/opt/nopass-agent`、`/etc/nopass-agent`、
-    `/var/lib/nopass-agent`，不设任何 `ReadWritePaths` / `StateDirectory`，不在硬盘存留任何内容。
+    `InaccessiblePaths` 封掉 `/etc/nopass-agent`、`/var/lib/nopass-agent` 配置与状态目录，
+    `/opt/nopass-agent`（源码与插件）只读可见以便 probe 执行插件/skill 脚本，
+    不设任何 `ReadWritePaths` / `StateDirectory`，不在硬盘存留任何内容。
   - **网络权限**：`PrivateNetwork=yes`（独立 netns，只留私有 loopback），不请求自定义
     外部接口，IMDS 与宿主本机服务均不可达；Agent 自身的模型端点与 IM 网关调用在宿主
     进程完成，不受影响。
