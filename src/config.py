@@ -23,7 +23,7 @@ DEFAULTS = {
     "AGENT_ALLOW_SHELL": "false",
     # 当前 profile 可用的模型工具列表（逗号/空格分隔）；默认空=不开放
     "AGENT_TOOLS": "",
-    # 当前 profile 可见的插件名列表（逗号/空格分隔）；默认空=全部已安装插件
+    # 当前 profile 可见的插件名列表（逗号/空格分隔）；默认空=不启用任何插件，* 表示全部
     "AGENT_PLUGINS": "",
     # 允许在首次关注/首条消息时自动创建专属 profile 的渠道（逗号/空格分隔）；默认空=关闭
     "PROFILE_AUTO_CREATE": "",

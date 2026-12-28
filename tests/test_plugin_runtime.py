@@ -127,7 +127,7 @@ check("坏插件隔离为failure", len(runtime.failures) == 1 and
       runtime.failures[0][0].endswith("broken"), runtime.failures)
 check("PLUGIN_DATA目录已创建",
       os.path.isdir(os.path.join(data_dir, "alpha")), runtime.issues)
-prompt = runtime.skill_prompt()
+prompt = runtime.skill_prompt({"AGENT_PLUGINS": "*"})
 check("技能索引包含两个插件技能",
       "## 可用技能" in prompt and "summarize" in prompt and "notes" in prompt,
       prompt)
@@ -137,11 +137,19 @@ check("注册use_skill", registry.get("use_skill") is not None)
 check("MCP工具已按插件前缀注册",
       registry.get("alpha__local__echo") is not None, registry.names())
 check("plugin工具名集合完整",
-      set(runtime.tool_names()) == {"use_skill", "alpha__local__echo"},
-      runtime.tool_names())
+      set(runtime.tool_names({"AGENT_PLUGINS": "*"})) ==
+      {"use_skill", "alpha__local__echo"},
+      runtime.tool_names({"AGENT_PLUGINS": "*"}))
+check("AGENT_PLUGINS默认空不启用任何插件",
+      runtime.skill_prompt({}) == "" and runtime.tool_names({}) == [] and
+      runtime.tool_names({"AGENT_PLUGINS": ""}) == [] and
+      runtime.tool_names({"AGENT_PLUGINS": ", "}) == [] and
+      runtime.skill_prompt({"AGENT_PLUGINS": "*"}) != "",
+      (runtime.skill_prompt({}), runtime.tool_names({})))
 
 print("== 工具调用 ==")
-ok_skill, skill_text = registry.call("use_skill", {"name": "summarize"})
+ok_skill, skill_text = registry.call(
+    "use_skill", {"name": "summarize"}, {"cfg": {"AGENT_PLUGINS": "*"}})
 check("use_skill加载完整技能",
       ok_skill and "SECRET_BODY" in skill_text, skill_text)
 ok_mcp, mcp_text = registry.call("alpha__local__echo", {"text": "hi"})
@@ -159,6 +167,10 @@ check("AGENT_PLUGINS过滤MCP工具",
 check("AGENT_PLUGINS=none时无插件工具",
       runtime.tool_names({"AGENT_PLUGINS": "none"}) == [],
       runtime.tool_names({"AGENT_PLUGINS": "none"}))
+check("未配置AGENT_PLUGINS时use_skill拒绝激活",
+      not registry.call(
+          "use_skill", {"name": "summarize"}, {"cfg": {}})[0],
+      registry.call("use_skill", {"name": "summarize"}, {"cfg": {}}))
 ok_deny, deny_text = registry.call(
     "use_skill", {"name": "notes"}, {"cfg": {"AGENT_PLUGINS": "alpha"}})
 check("未启用插件的技能不可激活",
@@ -185,11 +197,19 @@ print("== 主流程注入与关闭清理 ==")
 PR.close_plugin_runtime()
 global_rt = PR.initialize_plugin_runtime(
     plugin_dir=plugins_dir, data_root=data_dir, timeout=5)
-tool_names = [s["function"]["name"] for s in PA.configured_tools({})]
-check("空AGENT_TOOLS仍启用插件工具",
+default_tools = [s["function"]["name"] for s in PA.configured_tools({})]
+check("默认空AGENT_PLUGINS不注入任何插件工具", default_tools == [],
+      default_tools)
+default_prompt = OR._system_prompt("test:local", {"cfg": {}})
+check("默认空AGENT_PLUGINS不注入技能索引",
+      "summarize" not in default_prompt and "notes" not in default_prompt,
+      default_prompt[-300:])
+tool_names = [s["function"]["name"]
+              for s in PA.configured_tools({"AGENT_PLUGINS": "*"})]
+check("空AGENT_TOOLS在*下仍启用插件工具",
       "use_skill" in tool_names and "alpha__local__echo" in tool_names,
       tool_names)
-system_prompt = OR._system_prompt("test:local", {"cfg": {}})
+system_prompt = OR._system_prompt("test:local", {"cfg": {"AGENT_PLUGINS": "*"}})
 check("system prompt注入技能索引", "summarize" in system_prompt and
       "notes" in system_prompt, system_prompt[-300:])
 check("system prompt含工具与轮次说明",
