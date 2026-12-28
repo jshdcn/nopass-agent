@@ -81,11 +81,19 @@ check("资源索引包含references和scripts",
       "scripts/run.sh" in skill.resources and
       "SKILL.md" not in skill.resources, skill.resources)
 check("读取技能资源", skill.read_resource("references/guide.md") == "REFERENCE_CONTENT\n")
+activation = skill.activation_text()
 check("激活文本完整但不内联资源正文",
-      "UNIQUE_BODY_TEXT" in skill.activation_text() and
-      "metadata:" in skill.activation_text() and
-      "references/guide.md" in skill.activation_text() and
-      "REFERENCE_CONTENT" not in skill.activation_text())
+      "UNIQUE_BODY_TEXT" in activation and
+      "metadata:" in activation and
+      "references/guide.md" in activation and
+      "REFERENCE_CONTENT" not in activation)
+check("激活文本带技能目录与结构化标签",
+      '<skill_content name="pdf-processing">' in activation and
+      f"Skill directory: {skill.root}" in activation and
+      "Relative paths in this skill are relative to the skill directory." in activation and
+      "<skill_resources>" in activation and
+      "<file>scripts/run.sh</file>" in activation and
+      activation.rstrip().endswith("</skill_content>"), activation)
 check("传resource只返回资源内容",
       "REFERENCE_CONTENT" in skill.activation_text("references/guide.md") and
       "UNIQUE_BODY_TEXT" not in skill.activation_text("references/guide.md"))

@@ -106,6 +106,7 @@ jobs:
           python3 tests/test_tool_registry.py
           python3 tests/test_mcp_client.py
           python3 tests/test_skills.py
+          python3 tests/test_skill_e2e.py
           python3 tests/test_plugin_runtime.py
           python3 tests/test_plugin_deb.py
           python3 tests/test_wechat_auto_profile.py

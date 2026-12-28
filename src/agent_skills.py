@@ -82,7 +82,8 @@ class Skill:
         if resource is not None:
             content = self.read_resource(resource)
             return f"# Skill资源: {self.name}/{resource}\n\n{content}"
-        lines = [f"# Skill: {self.name}",
+        lines = [f'<skill_content name="{self.name}">',
+                 f"# Skill: {self.name}",
                  f"description: {self.description}"]
         if self.license:
             lines.append(f"license: {self.license}")
@@ -95,15 +96,22 @@ class Skill:
             for key in sorted(self.metadata):
                 lines.append(f"  {key}: {self.metadata[key]}")
         lines.extend(["", "## Instructions", self.body.rstrip() or "（无正文）"])
+        lines.extend([
+            "",
+            f"Skill directory: {self.root}",
+            "Relative paths in this skill are relative to the skill directory.",
+        ])
         if self.resources:
-            lines.extend(["", "## Resources"])
+            lines.extend(["", "<skill_resources>"])
             for rel_path in self.resources:
-                lines.append(f"- {rel_path}")
+                lines.append(f"<file>{rel_path}</file>")
             lines.extend([
+                "</skill_resources>",
                 "",
                 f"需要读取参考文件时调用use_skill(name=\"{self.name}\", "
                 "resource=\"<上面的相对路径>\")。",
             ])
+        lines.append("</skill_content>")
         return "\n".join(lines)
 
 
