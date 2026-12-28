@@ -19,12 +19,15 @@
 """
 import json
 import os
+import socketserver
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 import lark_oapi as lark
+import requests
 from lark_oapi.api.im.v1 import (
     CreateMessageRequest,
     CreateMessageRequestBody,
@@ -62,6 +65,98 @@ WEBHOOK_VERIFICATION_TOKEN = ""
 # 接入层自己防重投：报文 message_id 只在本渠道去重用，不上交编排层。
 # 飞书每条消息起独立线程处理，去重表带锁，检查与写入在临界区内完成。
 _seen = make_seen(lock=threading.Lock())
+
+FEISHU_API_BASE = "https://open.feishu.cn/open-apis"
+_SIGN_TOKEN_LOCK = threading.Lock()
+_SIGN_TOKENS = {}
+
+
+def _signing_env(key, default=""):
+    """读加签所需配置：进程环境优先，其次 /etc/nopass-agent/env。"""
+    val = os.getenv(key, "")
+    if val:
+        return val
+    try:
+        from dotenv import dotenv_values
+        return dotenv_values("/etc/nopass-agent/env").get(key) or default
+    except Exception:
+        return default
+
+
+def _cached_signing_token(fetch, force=False):
+    if not force:
+        token, expires_at = _SIGN_TOKENS.get("feishu", ("", 0.0))
+        if token and time.time() < expires_at:
+            return token
+    with _SIGN_TOKEN_LOCK:
+        if not force:
+            token, expires_at = _SIGN_TOKENS.get("feishu", ("", 0.0))
+            if token and time.time() < expires_at:
+                return token
+        token, ttl = fetch()
+        # 提前 2 分钟过期，避免踩边界
+        _SIGN_TOKENS["feishu"] = (token, time.time() + max(ttl - 120, 60))
+        return token
+
+
+def _tenant_token():
+    app_id = _signing_env("FEISHU_APP_ID")
+    app_secret = _signing_env("FEISHU_APP_SECRET")
+    if not (app_id and app_secret):
+        raise RuntimeError("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET")
+    resp = requests.post(
+        f"{FEISHU_API_BASE}/auth/v3/tenant_access_token/internal",
+        json={"app_id": app_id, "app_secret": app_secret}, timeout=15,
+    )
+    data = resp.json() or {}
+    if not data.get("tenant_access_token"):
+        raise RuntimeError(
+            f"取 tenant_access_token 失败：HTTP {resp.status_code} {str(data)[:200]}"
+        )
+    return data["tenant_access_token"], int(data.get("expire", 7200))
+
+
+def sign_request(force=False):
+    """给 deliver 的 HTTP 外发提供加签结果；token 缓存仍在本 Connector 内。"""
+    token = _cached_signing_token(_tenant_token, force=force)
+    return {"headers": {"Authorization": f"Bearer {token}"}}
+
+
+SIGN_SOCK = "/var/lib/nopass-agent/feishu-sign.sock"
+
+
+class _SignHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            req = json.loads(self.rfile.readline().decode() or "{}")
+            if req.get("action") != "sign":
+                raise ValueError("unsupported action")
+            signed = sign_request(force=bool(req.get("force", False)))
+            resp = {"ok": True, "signed": signed}
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        try:
+            self.wfile.write(json.dumps(resp, ensure_ascii=False).encode() + b"\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+
+def start_sign_server(path=None):
+    """启动本地加签接口，只有本机服务账号可连；token 只留在本进程。"""
+    path = path or SIGN_SOCK
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    server = socketserver.ThreadingUnixStreamServer(path, _SignHandler)
+    os.chmod(path, 0o600)
+    thread = threading.Thread(
+        target=server.serve_forever, name="feishu-sign", daemon=True
+    )
+    thread.start()
+    return server
 
 
 def send_text(chat_id, text):
@@ -443,6 +538,11 @@ def main():
     agent_name = os.getenv("AI_NAME", "").strip()
     bot_id = app_id
     _lark_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
+    try:
+        start_sign_server()
+    except Exception as exc:
+        print(f"[飞书] 加签端点启动失败：{exc}", flush=True)
+        return 1
 
     webhook_host = "127.0.0.1"
     webhook_port = 9001

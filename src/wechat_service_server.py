@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import queue
+import socketserver
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -38,6 +39,7 @@ from config import (
     load_profile_config,
 )
 from dedup import make_seen
+from deliver import deliver
 from orchestrator import purge_session, respond
 from profile_memory import clear_profile_memory
 from wxcrypto import WXBizMsgCrypt
@@ -88,33 +90,57 @@ def access_token(force=False):
         return token
 
 
-def send_text(openid, content):
-    """客服消息推送文本。返回是否送达。"""
-    for attempt in range(2):
-        token = access_token(force=(attempt == 1))
-        if not token:
-            return False
-        payload = {"touser": openid, "msgtype": "text", "text": {"content": content}}
+def sign_request(force=False):
+    """给 deliver 的 HTTP 外发提供加签参数；token 缓存和刷新都在本进程内。"""
+    token = access_token(force=force)
+    if not token:
+        raise RuntimeError("获取微信服务号 access_token 失败")
+    return {"params": {"access_token": token}}
+
+
+SIGN_SOCK = "/var/lib/nopass-agent/wechat-service-sign.sock"
+
+
+class _SignHandler(socketserver.StreamRequestHandler):
+    def handle(self):
         try:
-            resp = requests.post(
-                f"{API_BASE}/message/custom/send",
-                params={"access_token": token},
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                timeout=8,
-            )
-            data = resp.json()
+            req = json.loads(self.rfile.readline().decode() or "{}")
+            if req.get("action") != "sign":
+                raise ValueError("unsupported action")
+            signed = sign_request(force=bool(req.get("force", False)))
+            resp = {"ok": True, "signed": signed}
         except Exception as exc:
-            log.error("客服消息推送异常: %s", exc)
-            return False
-        errcode = data.get("errcode", -1)
-        if errcode == 0:
-            return True
-        if errcode in (40001, 40014, 42001) and attempt == 0:
-            continue        # 令牌失效，强制刷新后重试一次
-        log.warning("客服消息推送失败 errcode=%s", errcode)
-        return False
-    return False
+            resp = {"ok": False, "error": str(exc)}
+        try:
+            self.wfile.write(json.dumps(resp, ensure_ascii=False).encode() + b"\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+
+def start_sign_server(path=None):
+    """启动本地加签接口，只有本机服务账号可连；token 只留在本进程。"""
+    path = path or SIGN_SOCK
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    server = socketserver.ThreadingUnixStreamServer(path, _SignHandler)
+    os.chmod(path, 0o600)
+    thread = threading.Thread(
+        target=server.serve_forever, name="wechat-service-sign", daemon=True
+    )
+    thread.start()
+    return server
+
+
+def send_text(openid, content):
+    """客服消息推送文本（HTTP 请求统一由 deliver 发）。返回是否送达。"""
+    ok, detail = deliver(CHANNEL, openid, content)
+    if not ok:
+        log.warning("客服消息推送失败: %s", detail)
+    return ok
 
 
 def _ctx_for(profile, pcfg, openid):
@@ -304,6 +330,11 @@ def main():
         return 1
     BOT_ID = app_id
     CRYPT = WXBizMsgCrypt(token, aes_key, app_id)
+    try:
+        start_sign_server()
+    except Exception as exc:
+        log.error("加签端点启动失败: %s", exc)
+        return 1
 
     for i in range(2):
         threading.Thread(target=_worker_loop, name=f"wechat-service-worker-{i}", daemon=True).start()

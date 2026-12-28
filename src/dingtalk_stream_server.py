@@ -17,9 +17,14 @@
 用法：python3 dingtalk_stream_server.py
 """
 import asyncio
+import json
 import os
+import socketserver
 import sys
+import threading
+import time
 
+import requests
 from dotenv import load_dotenv
 import dingtalk_stream
 from dingtalk_stream import AckMessage
@@ -35,6 +40,104 @@ CHANNEL_KEY = "dingtalk"
 # 接入层自己防重投：长连接断线重连 / 上游超时重试会把同一条消息再推一遍。
 # 报文标识（msgId）只在本渠道内去重用，不上交给编排层。
 _seen = make_seen()
+
+DINGTALK_API_BASE = "https://api.dingtalk.com"
+_SIGN_TOKEN_LOCK = threading.Lock()
+_SIGN_TOKENS = {}
+
+
+def _signing_env(key, default=""):
+    """读加签所需配置：进程环境优先，其次 /etc/nopass-agent/env。"""
+    val = os.getenv(key, "")
+    if val:
+        return val
+    try:
+        from dotenv import dotenv_values
+        return dotenv_values("/etc/nopass-agent/env").get(key) or default
+    except Exception:
+        return default
+
+
+def _cached_signing_token(fetch, force=False):
+    if not force:
+        token, expires_at = _SIGN_TOKENS.get("dingtalk", ("", 0.0))
+        if token and time.time() < expires_at:
+            return token
+    with _SIGN_TOKEN_LOCK:
+        if not force:
+            token, expires_at = _SIGN_TOKENS.get("dingtalk", ("", 0.0))
+            if token and time.time() < expires_at:
+                return token
+        token, ttl = fetch()
+        # 提前 2 分钟过期，避免踩边界
+        _SIGN_TOKENS["dingtalk"] = (token, time.time() + max(ttl - 120, 60))
+        return token
+
+
+def _access_token():
+    client_id = _signing_env("DINGTALK_CLIENT_ID")
+    client_secret = _signing_env("DINGTALK_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        raise RuntimeError("缺少 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET")
+    resp = requests.post(
+        f"{DINGTALK_API_BASE}/v1.0/oauth2/accessToken",
+        json={"appKey": client_id, "appSecret": client_secret}, timeout=15,
+    )
+    data = resp.json() or {}
+    if not data.get("accessToken"):
+        raise RuntimeError(
+            f"取钉钉 accessToken 失败：HTTP {resp.status_code} {str(data)[:200]}"
+        )
+    return data["accessToken"], int(data.get("expireIn", 7200))
+
+
+def sign_request(force=False):
+    """给 deliver 的 HTTP 外发提供加签头和机器人编码；token 缓存仍在本 Connector 内。"""
+    token = _cached_signing_token(_access_token, force=force)
+    robot_code = _signing_env("DINGTALK_ROBOT_CODE") or _signing_env("DINGTALK_CLIENT_ID")
+    if not robot_code:
+        raise RuntimeError("缺少 DINGTALK_ROBOT_CODE / DINGTALK_CLIENT_ID")
+    return {
+        "headers": {"x-acs-dingtalk-access-token": token},
+        "fields": {"robotCode": robot_code},
+    }
+
+
+SIGN_SOCK = "/var/lib/nopass-agent/dingtalk-sign.sock"
+
+
+class _SignHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            req = json.loads(self.rfile.readline().decode() or "{}")
+            if req.get("action") != "sign":
+                raise ValueError("unsupported action")
+            signed = sign_request(force=bool(req.get("force", False)))
+            resp = {"ok": True, "signed": signed}
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        try:
+            self.wfile.write(json.dumps(resp, ensure_ascii=False).encode() + b"\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+
+def start_sign_server(path=None):
+    """启动本地加签接口，只有本机服务账号可连；token 只留在本进程。"""
+    path = path or SIGN_SOCK
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    server = socketserver.ThreadingUnixStreamServer(path, _SignHandler)
+    os.chmod(path, 0o600)
+    thread = threading.Thread(
+        target=server.serve_forever, name="dingtalk-sign", daemon=True
+    )
+    thread.start()
+    return server
 
 
 def send_text(chat_id, text):
@@ -124,6 +227,12 @@ def main():
         start_plugin_runtime()
     except Exception as exc:
         print(f"[插件] 初始化失败：{exc}", flush=True)
+
+    try:
+        start_sign_server()
+    except Exception as exc:
+        print(f"[钉钉] 加签端点启动失败：{exc}", flush=True)
+        return 1
 
     credential = dingtalk_stream.Credential(client_id, client_secret)
     client = dingtalk_stream.DingTalkStreamClient(credential)

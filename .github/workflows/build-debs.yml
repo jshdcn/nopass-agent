@@ -99,6 +99,7 @@ jobs:
           python3 tests/test_orchestrator.py
           python3 tests/test_stream_echo.py
           python3 tests/test_adapter_dedup.py
+          python3 tests/test_deliver.py
           python3 tests/test_feishu_card.py
           python3 tests/test_feishu_webhook.py
           python3 tests/test_profile.py
