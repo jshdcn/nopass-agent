@@ -105,8 +105,8 @@ Hooks排在后续版本。
   （创建时自动往 `AGENT_TOOLS` 里补 `memory`，模板不用写）；管理员手工创建的 profile
   由管理员决定，默认不启用，需要时在 profile 的 `AGENT_TOOLS` 里显式写 `memory`。
 - `AGENT_PLUGINS` 按 profile 控制插件可见性（逗号或空格分隔，如
-  `anti-cheating-assistant`），默认空=全部已安装插件；配置后只注入列表内插件的技能索引
-  和MCP工具，`use_skill` 也不能激活未启用插件的技能。
+  `anti-cheating-assistant`），默认空=不启用任何插件；写 `*` 表示全部已安装插件。
+  配置后只注入列表内插件的技能索引和MCP工具，`use_skill` 也不能激活未启用插件的技能。
 - 系统提示词分段自动生成：基础人设为通用聊天助手；只有配置了 `AGENT_TOOLS` 或启用了
   插件工具才追加工具说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，
   没有对应权限就不出现。
@@ -395,7 +395,7 @@ python3 tests/test_agent_plugins.py   # 39 项，Agent Plugins 1.1 manifest、�
 python3 tests/test_tool_registry.py    # 19 项，动态工具注册、过滤、冲突隔离与编排调用
 python3 tests/test_mcp_client.py       # 29 项，MCP 2026-07-28 stdio/HTTP/SSE与插件注入
 python3 tests/test_skills.py           # 35 项，Agent Skills完整frontmatter、资源与索引注入
-python3 tests/test_plugin_runtime.py   # 28 项，插件运行态、profile可见性、环境隔离与主流程注入
+python3 tests/test_plugin_runtime.py   # 32 项，插件运行态、profile可见性、环境隔离与主流程注入
 python3 tests/test_plugin_deb.py       # 20 项，插件deb构建、包元数据与安装路径
 ```
 

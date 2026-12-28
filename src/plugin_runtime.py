@@ -86,7 +86,7 @@ class PluginRuntime:
 
     @staticmethod
     def parse_profile_plugins(raw):
-        """解析profile的AGENT_PLUGINS；空或*表示全部插件。"""
+        """解析profile的AGENT_PLUGINS；空表示不启用任何插件，*表示全部插件。"""
         return {
             part.strip().lower()
             for part in str(raw or "").replace(",", " ").split()
@@ -94,14 +94,13 @@ class PluginRuntime:
         }
 
     def plugin_enabled(self, plugin_name, cfg=None):
+        """判断插件对当前profile是否启用；未配置或为空时默认不启用。"""
         names = self.parse_profile_plugins((cfg or {}).get("AGENT_PLUGINS"))
-        if not names or "*" in names:
+        if "*" in names:
             return True
         return str(plugin_name or "").lower() in names
 
     def _enabled_skill_plugins(self, cfg=None):
-        if cfg is None:
-            return None
         return {name for name in self.plugins
                 if self.plugin_enabled(name, cfg)}
 
@@ -113,12 +112,11 @@ class PluginRuntime:
         if self._skill_tool_registered:
             tool = self.registry.get(_SKILL_TOOL_NAME)
             if tool is not None and tool.source == "skills":
-                if cfg is None or self.skill_index.skill_names(
+                if self.skill_index.skill_names(
                         self._enabled_skill_plugins(cfg)):
                     names.append(tool.name)
         for name, info in self.mcp_bridge.function_tools.items():
-            if cfg is None or self.plugin_enabled(
-                    info.get("plugin", ""), cfg):
+            if self.plugin_enabled(info.get("plugin", ""), cfg):
                 if self.registry.get(name) is not None:
                     names.append(name)
         return names
