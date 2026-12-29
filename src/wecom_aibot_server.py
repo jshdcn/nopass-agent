@@ -35,8 +35,9 @@ from aibot import WSClient, WSClientOptions, generate_req_id
 from config import load_config, profile_allows_shell, resolve_profile_config
 from dedup import make_seen
 from deliver import deliver
-from orchestrator import respond, texts
+from orchestrator import on_choice, respond, texts
 from receive import make_server
+from wecom_card import build_confirm_card, parse_confirm_choice
 from wecom_webhook import verify_inbound
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
@@ -96,17 +97,13 @@ def _get_response_url(chat_id):
         return url
 
 
-def _send_via_response_url(chat_id, text):
-    """用缓存里的 response_url 发 markdown；没有 URL 返回 None。"""
+def _post_via_response_url(chat_id, body):
+    """用缓存里的 response_url 发消息体；没有 URL 返回 None。"""
     url = _get_response_url(chat_id)
     if not url:
         return None
     try:
-        r = requests.post(
-            url,
-            json={"msgtype": "markdown", "markdown": {"content": text}},
-            timeout=12,
-        )
+        r = requests.post(url, json=body, timeout=12)
     except Exception as exc:
         return False, f"企业微信 response_url 发送异常：{exc}"
     try:
@@ -122,14 +119,61 @@ def _send_via_response_url(chat_id, text):
     return True, ""
 
 
+def _send_via_response_url(chat_id, text):
+    """用缓存里的 response_url 发 markdown；没有 URL 返回 None。"""
+    return _post_via_response_url(
+        chat_id, {"msgtype": "markdown", "markdown": {"content": text}})
+
+
+def _send_card(chat_id, card_body):
+    """用缓存里的 response_url 发模板卡片；没有 URL 返回 None。"""
+    return _post_via_response_url(chat_id, card_body)
+
+
+def _dispatch_http_actions(chat_id, actions):
+    """把编排层动作发回 HTTP 会话：文本走 markdown，确认走模板卡片。"""
+    out = texts(actions)
+    if out:
+        send_text(chat_id, out)
+    for action in actions:
+        kind = action.get("type")
+        if kind == "text":
+            continue
+        if kind == "confirm":
+            try:
+                body = build_confirm_card(action)
+            except Exception as exc:
+                print(f"[企业微信] 构造确认卡片失败: {exc}", flush=True)
+                continue
+            sent = _send_card(chat_id, body)
+            if sent is None:
+                print("[企业微信] 缺少 response_url，无法发送确认卡片",
+                      flush=True)
+            elif not sent[0]:
+                print(f"[企业微信] 确认卡片发送失败: {sent[1]}", flush=True)
+            continue
+        print("[企业微信] 有未支持的动作，已跳过", flush=True)
+
+
+def _http_ctx(event, profile, pcfg, bot_id, sender, chat_id):
+    return {
+        "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+        "mock": False, "channel": CHANNEL, "chat_id": chat_id,
+        "sender": sender, "allow_shell": profile_allows_shell(pcfg),
+        "reply_text": event.get("reply_text") or "",
+        "notify": lambda line: send_text(chat_id, line),
+        "confirm_supported": True,
+    }
+
+
 def _process_http_event(event):
-    """处理一条已验签的 HTTP 回调消息；在独立线程里跑。"""
+    """处理一条已验签的 HTTP 回调消息或卡片事件；在独立线程里跑。"""
     try:
-        text = (event.get("text") or "").strip()
+        kind = event.get("kind") or "message"
         sender = (event.get("sender") or "").strip()
         chat_id = (event.get("chat_id") or "").strip()
         _put_response_url(chat_id, event.get("response_url") or "")
-        if not (text and sender and chat_id):
+        if not (sender and chat_id):
             return
         msgid = event.get("dedup_key") or ""
         if not _seen.first_seen(msgid):
@@ -140,19 +184,18 @@ def _process_http_event(event):
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
             return
-        actions = respond(text, {
-            "cfg": pcfg, "profile": profile, "bot_id": bot_id,
-            "mock": False, "channel": CHANNEL, "chat_id": chat_id,
-            "sender": sender, "allow_shell": profile_allows_shell(pcfg),
-            "reply_text": event.get("reply_text") or "",
-            "notify": lambda line: send_text(chat_id, line),
-            "confirm_supported": False,
-        })
-        out = texts(actions)
-        if sum(1 for a in actions if a.get("type") == "text") != len(actions):
-            print("[企业微信] 有未支持的动作，已跳过", flush=True)
-        if out:
-            send_text(chat_id, out)
+        ctx = _http_ctx(event, profile, pcfg, bot_id, sender, chat_id)
+        if kind == "card_action":
+            pid = str(event.get("pid") or "").strip()
+            if not pid:
+                return
+            actions = on_choice(ctx, pid, bool(event.get("accept")))
+        else:
+            text = (event.get("text") or "").strip()
+            if not text:
+                return
+            actions = respond(text, ctx)
+        _dispatch_http_actions(chat_id, actions)
     except Exception as exc:
         print(f"[企业微信 HTTP] 处理异常: {exc}", flush=True)
 
@@ -233,6 +276,63 @@ def _resolve_mode(raw):
     return ""
 
 
+def _ws_ctx(profile, pcfg, bot_id, sender, chat_id, notify, reply_text=""):
+    return {
+        "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+        "mock": False, "channel": CHANNEL, "chat_id": chat_id,
+        "sender": sender, "allow_shell": profile_allows_shell(pcfg),
+        "reply_text": reply_text,
+        "notify": notify, "confirm_supported": True,
+    }
+
+
+def _ws_notify(ws_client, chat_id, loop):
+    """把进度消息丢回事件循环发送，并等待结果。"""
+    def notify(line):
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                ws_client.send_message(
+                    chat_id, {"msgtype": "markdown", "markdown": {"content": line}}
+                ),
+                loop,
+            )
+            fut.result(timeout=30)
+            return True
+        except Exception as exc:
+            print(f"[企业微信] 发送失败: {exc}", flush=True)
+            return False
+    return notify
+
+
+async def _send_ws_actions(ws_client, frame, chat_id, actions):
+    """把编排层动作发回长连接会话：文本走流式回复，确认走模板卡片。"""
+    out = texts(actions)
+    cards = []
+    for action in actions:
+        kind = action.get("type")
+        if kind == "text":
+            continue
+        if kind == "confirm":
+            try:
+                cards.append(build_confirm_card(action))
+            except Exception as exc:
+                print(f"[企业微信] 构造确认卡片失败: {exc}", flush=True)
+            continue
+        print("[企业微信] 有未支持的动作，已跳过", flush=True)
+    if out:
+        if frame is not None:
+            await ws_client.reply_stream(
+                frame, generate_req_id("stream"), out, True)
+        else:
+            await ws_client.send_message(
+                chat_id, {"msgtype": "markdown", "markdown": {"content": out}})
+    for idx, body in enumerate(cards):
+        if frame is not None and not out and idx == 0:
+            await ws_client.reply_template_card(frame, body["template_card"])
+        else:
+            await ws_client.send_message(chat_id, body)
+
+
 def _run_ws_client(bot_id, secret, agent_name):
     ws_client = WSClient(
         WSClientOptions(
@@ -296,44 +396,42 @@ def _run_ws_client(bot_id, secret, agent_name):
 
         # 进度回报：编排层的心跳跑在别的线程，必须回到本事件循环再发帧
         loop_now = asyncio.get_running_loop()
-
-        def notify(line):
-            """把一条进度消息丢回事件循环发送，并等待结果。
-
-            必须取结果：Future 一丢，发不出去也没人知道，编排层会把拒收
-            统计成 0。调用方都在非事件循环线程，所以可以安全等待。
-            """
-            try:
-                fut = asyncio.run_coroutine_threadsafe(
-                    ws_client.send_message(
-                        chat_id, {"msgtype": "markdown", "markdown": {"content": line}}
-                    ),
-                    loop_now,
-                )
-                fut.result(timeout=30)
-                return True
-            except Exception as exc:
-                print(f"[企业微信] 进度发送失败: {exc}", flush=True)
-                return False
+        ctx = _ws_ctx(
+            profile, pcfg, bot_id, sender, chat_id,
+            _ws_notify(ws_client, chat_id, loop_now),
+            reply_text=reply_text,
+        )
 
         # respond() 内部同步调模型，丢线程避免卡住事件循环
-        actions = await asyncio.to_thread(respond, content, {
-            "cfg": pcfg, "profile": profile, "bot_id": bot_id,
-            "mock": False, "channel": CHANNEL, "chat_id": chat_id,
-            "sender": sender, "allow_shell": profile_allows_shell(pcfg),
-            "reply_text": reply_text,
-            "notify": notify,
-            # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
-            "confirm_supported": False,
-        })
+        actions = await asyncio.to_thread(respond, content, ctx)
+        await _send_ws_actions(ws_client, frame, chat_id, actions)
 
-        out = texts(actions)
-        if sum(1 for a in actions if a.get("type") == "text") != len(actions):
-            print("[企业微信] 有未支持的动作，已跳过", flush=True)
-        if not out:
+    @ws_client.on("event.template_card_event")
+    async def on_card_event(frame):
+        body = frame.get("body", {}) or {}
+        event = body.get("event") or {}
+        pid, accept = parse_confirm_choice(event)
+        if not pid:
             return
-        # 长连接上游按 req_id 流式回复，整段一次发完
-        await ws_client.reply_stream(frame, generate_req_id("stream"), out, True)
+        # 事件帧同样按 msgid 排重；空 msgid 由 RecentSeen 直接放行
+        msgid = str(body.get("msgid") or "")
+        if not _seen.first_seen(msgid):
+            return
+        sender = ((body.get("from", {}) or {}).get("userid", "") or "").strip()
+        if not sender:
+            return
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
+        if not profile:
+            return
+        # 与 on_text 一致：长连接只做单聊，会话 ID 就是对方 userid
+        chat_id = sender
+        loop_now = asyncio.get_running_loop()
+        ctx = _ws_ctx(
+            profile, pcfg, bot_id, sender, chat_id,
+            _ws_notify(ws_client, chat_id, loop_now),
+        )
+        actions = await asyncio.to_thread(on_choice, ctx, pid, accept)
+        await _send_ws_actions(ws_client, None, chat_id, actions)
 
     # 自己管事件循环：SDK 的 run() 不方便在同一条 loop 上再挂一个本地服务
     loop = asyncio.new_event_loop()
