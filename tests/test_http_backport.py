@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,8 +25,41 @@ sys.path.insert(0, SRC)
 
 import deliver as D  # noqa: E402
 import dingtalk_webhook as DW  # noqa: E402
+
+# 离线测试不依赖钉钉/企微原生 SDK；常驻服务模块只做导入占位。
+_ding = types.ModuleType("dingtalk_stream")
+class _AckMessage:
+    STATUS_OK = 200
+class _ChatbotHandler:
+    pass
+class _ChatbotMessage:
+    pass
+class _Credential:
+    def __init__(self, *args, **kwargs):
+        pass
+class _DingTalkStreamClient:
+    def __init__(self, *args, **kwargs):
+        pass
+_ding.AckMessage = _AckMessage
+_ding.ChatbotHandler = _ChatbotHandler
+_ding.ChatbotMessage = _ChatbotMessage
+_ding.Credential = _Credential
+_ding.DingTalkStreamClient = _DingTalkStreamClient
+sys.modules["dingtalk_stream"] = _ding
+
+_aibot = types.ModuleType("aibot")
+class _Stub:
+    def __init__(self, *args, **kwargs):
+        pass
+_aibot.WSClient = _Stub
+_aibot.WSClientOptions = _Stub
+_aibot.generate_req_id = lambda: "req"
+sys.modules["aibot"] = _aibot
+
+import dingtalk_stream_server as DS  # noqa: E402
 import receive as R  # noqa: E402
 import wecom_response_urls as WU  # noqa: E402
+import wecom_aibot_server as WS  # noqa: E402
 import wecom_webhook as WW  # noqa: E402
 from wecom_webhook import WeComCrypto  # noqa: E402
 
@@ -211,7 +245,7 @@ resp = DW.verify_inbound({
 check("钉钉 GET 返回 405", resp["status"] == 405, resp)
 
 ding_events = []
-ding_server = DW.make_webhook_server("127.0.0.1", 0, ding_events.append)
+ding_server = DS.make_webhook_server("127.0.0.1", 0, ding_events.append)
 ding_port = ding_server.server_address[1]
 threading.Thread(target=ding_server.serve_forever, daemon=True).start()
 try:

@@ -29,11 +29,13 @@ from dingtalk_stream import AckMessage
 from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
-from dingtalk_webhook import make_webhook_server
+from dingtalk_webhook import verify_inbound
 from orchestrator import respond, texts
+from receive import make_server
 
 CHANNEL = "钉钉"
 CHANNEL_KEY = "dingtalk"
+CALLBACK_PATH = "/dingtalk"
 
 # 接入层自己防重投：长连接断线重连 / 上游超时重试会把同一条消息再推一遍。
 # 报文标识（msgId）只在本渠道内去重用，不上交给编排层。
@@ -143,6 +145,26 @@ def _process_http_event(event):
             send_text(chat_id, out)
     except Exception as exc:
         print(f"[钉钉 HTTP] 处理异常: {exc}", flush=True)
+
+
+class _LocalManager:
+    def names(self):
+        return ["dingtalk"]
+
+    def verify_inbound(self, connector, request):
+        return verify_inbound(request)
+
+
+def make_webhook_server(host="127.0.0.1", port=9003, on_event=None):
+    """本机内部回调端口：由统一 receive 按 /dingtalk 转发。"""
+    def _dispatch(connector, event):
+        if on_event is not None:
+            on_event(event)
+
+    return make_server(
+        (host, port), _LocalManager(), _dispatch,
+        {CALLBACK_PATH: "dingtalk"},
+    )
 
 
 def _resolve_mode(raw):

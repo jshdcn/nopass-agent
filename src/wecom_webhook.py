@@ -1,4 +1,4 @@
-"""企业微信智能机器人 URL 回调协议与本地入口。"""
+"""企业微信智能机器人 URL 回调协议。"""
 import base64
 import hashlib
 import json
@@ -9,12 +9,10 @@ import time
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from receive import make_server
 from wecom_response_urls import put_response_url
 
 CHANNEL = "企业微信"
 CHANNEL_KEY = "wecom"
-CALLBACK_PATH = "/wecom"
 
 
 class WeComCrypto:
@@ -180,22 +178,3 @@ def verify_inbound(args):
     }
     return {"status": 200, "headers": {"Content-Type": "application/json"},
             "body": ok_body, "events": [event]}
-
-
-class _LocalManager:
-    def names(self):
-        return ["wecom"]
-
-    def verify_inbound(self, connector, request):
-        return verify_inbound(request)
-
-
-def make_webhook_server(host="127.0.0.1", port=9004, on_event=None):
-    def _dispatch(connector, event):
-        if on_event is not None:
-            on_event(event)
-
-    return make_server(
-        (host, port), _LocalManager(), _dispatch,
-        {CALLBACK_PATH: "wecom"},
-    )

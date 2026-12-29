@@ -34,11 +34,13 @@ from config import load_config, profile_allows_shell, resolve_profile_config
 from dedup import make_seen
 from deliver import deliver
 from orchestrator import respond, texts
-from wecom_webhook import make_webhook_server
+from receive import make_server
+from wecom_webhook import verify_inbound
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
 CHANNEL_KEY = "wecom"
+CALLBACK_PATH = "/wecom"
 
 # 接入层自己防重投：body.msgid 是本次回调的唯一排重标志，只在本渠道去重用，
 # 不上交编排层；headers.req_id 只用于回复时透传关联请求，不参与判重。
@@ -88,6 +90,26 @@ def _process_http_event(event):
             send_text(chat_id, out)
     except Exception as exc:
         print(f"[企业微信 HTTP] 处理异常: {exc}", flush=True)
+
+
+class _LocalManager:
+    def names(self):
+        return ["wecom"]
+
+    def verify_inbound(self, connector, request):
+        return verify_inbound(request)
+
+
+def make_webhook_server(host="127.0.0.1", port=9004, on_event=None):
+    """本机内部回调端口：由统一 receive 按 /wecom 转发。"""
+    def _dispatch(connector, event):
+        if on_event is not None:
+            on_event(event)
+
+    return make_server(
+        (host, port), _LocalManager(), _dispatch,
+        {CALLBACK_PATH: "wecom"},
+    )
 
 
 async def _handle_push(reader, writer, client):

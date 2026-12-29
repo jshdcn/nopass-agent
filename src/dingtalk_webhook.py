@@ -1,4 +1,4 @@
-"""钉钉机器人 HTTP 回调协议与本地入口。
+"""钉钉机器人 HTTP 回调协议。
 
 签名：Base64(HMAC-SHA256(key=appSecret, msg=timestamp + "\\n" + appSecret))；
 timestamp 单位为毫秒，与当前时间相差超过 1 小时视为非法。
@@ -10,11 +10,8 @@ import json
 import os
 import time
 
-from receive import make_server
-
 CHANNEL = "钉钉"
 CHANNEL_KEY = "dingtalk"
-CALLBACK_PATH = "/dingtalk"
 
 
 def _env(key, default=""):
@@ -110,22 +107,3 @@ def verify_inbound(args):
         "body": json.dumps({"success": True}),
         "events": [event],
     }
-
-
-class _LocalManager:
-    def names(self):
-        return ["dingtalk"]
-
-    def verify_inbound(self, connector, request):
-        return verify_inbound(request)
-
-
-def make_webhook_server(host="127.0.0.1", port=9003, on_event=None):
-    def _dispatch(connector, event):
-        if on_event is not None:
-            on_event(event)
-
-    return make_server(
-        (host, port), _LocalManager(), _dispatch,
-        {CALLBACK_PATH: "dingtalk"},
-    )
