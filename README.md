@@ -13,19 +13,21 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
    `propose` 渲染确认卡片由人审批；人发 IM 的 `/sys` 等带外命令在入口处硬编码匹配。
    聊天通道本身不直接执行，模型也不输出斜杠命令文本。
 3. **出站优先走长连接**：企微 WS / 钉钉 Stream / 飞书默认 WebSocket，无公网入口。
-   回调模式按渠道配置：微信服务号固定走公网回调 `/wechat`（安全模式验签 + 加解密），
-   由反向代理转发到本机 `127.0.0.1:9002`，验签解密后秒回 `success`，回复走客服消息接口；
-   飞书可设 `FEISHU_MODE=webhook`（或 `both`），走 `/lark` + `X-Lark-Signature`/Encrypt Key
-   验签解密，默认监听 `127.0.0.1:9001`（`FEISHU_WEBHOOK_HOST` / `FEISHU_WEBHOOK_PORT`）。
+   回调模式按渠道配置：所有 HTTP 回调统一经主体 `receive` 入口收口（默认监听
+   `127.0.0.1:9000`，`NOPASS_RECEIVE_HOST` / `NOPASS_RECEIVE_PORT`），按路径转发到各连接器本机端口。
+   微信服务号固定走 `/wechat`（安全模式验签 + 加解密），秒回 `success`，回复走客服消息接口；
+   飞书设 `FEISHU_MODE=webhook`（或 `both`）走 `/lark` + `X-Lark-Signature`/Encrypt Key；
+   钉钉设 `DINGTALK_MODE=webhook`（或 `both`）走 `/dingtalk` 验签；
+   企微设 `WECOM_MODE=webhook`（或 `both`）走 `/wecom` 验签解密与 `response_url` 回复。
 4. **调度用系统 cron**（`/etc/cron.d/` + `CRON_TZ=Asia/Shanghai`），不自造调度器。
 
 ## 包结构
 
 | deb | 内容 |
 |---|---|
-| `python3-nopass-agent` | 主体：chat 核心、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、各渠道共用的报文去重 `dedup` |
-| `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 adapter + systemd unit |
-| `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream adapter + systemd unit |
+| `python3-nopass-agent` | 主体：chat 核心、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、统一 HTTP 入站 `receive`、各渠道共用的报文去重 `dedup` |
+| `python3-nopass-agent-connector-wecom` | 企微 AIBot 长连接 / HTTP 回调双模式 adapter + systemd unit |
+| `python3-nopass-agent-connector-dingtalk` | 钉钉 Stream / HTTP 回调双模式 adapter + systemd unit |
 | `python3-nopass-agent-connector-feishu` | 飞书 WebSocket / Webhook 双模式 adapter + systemd unit |
 | `python3-nopass-agent-connector-wechat-service` | 微信服务号回调 adapter（`/wechat`）+ systemd unit |
 
@@ -41,7 +43,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 /opt/nopass-agent/plugins/    系统级插件目录（管理员或插件 deb 安装，启动时自动加载）
 /var/lib/nopass-agent/plugins/ 插件数据目录（${PLUGIN_DATA}）
 /etc/cron.d/nopass-agent-*    定时任务调度（一行一个任务）
-/usr/lib/systemd/system/        连接器 unit（来自 deb）
+/usr/lib/systemd/system/        接收入口与连接器 unit（来自 deb）
 /usr/local/sbin/agent-maintenance   整机维护脚本（snap/apt/journald/日志轮转）
 ```
 
@@ -127,12 +129,25 @@ Hooks排在后续版本。
   并清掉该会话的会话历史、待确认命令，以及自动创建 profile 的长期记忆三表数据
   （手工映射到既有 profile 的用户只删映射与会话历史，不删共用 profile 文件和记忆）。
   微信要求 5 秒内响应，adapter 先回 `success` 再清理。
+- **统一 HTTP 入站**：`nopass-agent-receive.service` 监听 `NOPASS_RECEIVE_HOST`:`NOPASS_RECEIVE_PORT`
+  （默认 `127.0.0.1:9000`），`/health` 探活，默认把 `/lark`、`/dingtalk`、`/wecom`、`/wechat`
+  分别转给对应连接器的本机内部端口；连接器未安装或未开启回调模式时该路径返回 404。
+  nginx 只需把这四条路径反代到 `127.0.0.1:9000`。`CONNECTOR_ROUTES` 可覆盖路由表。
 - **飞书双模式**：全局 env 里 `FEISHU_MODE` 取 `ws`（默认长连接）/ `webhook`（HTTP 回调）/
   `both`（同时启动）。`webhook` 模式使用 `/lark` 路径，配置 `/etc/nopass-agent/env` 的
   `FEISHU_ENCRYPT_KEY`（必需，用于 `X-Lark-Signature` 验签与密文解密）和
-  `FEISHU_VERIFICATION_TOKEN`（可选），监听 `FEISHU_WEBHOOK_HOST`（默认 `127.0.0.1`）:
-  `FEISHU_WEBHOOK_PORT`（默认 `9001`），nginx 把 `/lark` 反代到该地址；消息、引用与确认
+  `FEISHU_VERIFICATION_TOKEN`（可选），内部监听 `FEISHU_WEBHOOK_HOST`（默认 `127.0.0.1`）:
+  `FEISHU_WEBHOOK_PORT`（默认 `9001`），由统一 `receive` 转发；消息、引用与确认
   卡片复用与长连接相同的处理逻辑。
+- **钉钉双模式**：`DINGTALK_MODE` 取 `stream`（默认长连接）/ `webhook`（HTTP 回调）/ `both`。
+  `webhook` 模式走 `/dingtalk`，用 `DINGTALK_CLIENT_SECRET` 按钉钉官方
+  `HMAC-SHA256(timestamp + "\n" + appSecret)` 验签；内部监听 `DINGTALK_WEBHOOK_HOST`:
+  `DINGTALK_WEBHOOK_PORT`（默认 `127.0.0.1:9003`）。HTTP 回复与进度走现有 `deliver` 单聊接口。
+- **企微双模式**：`WECOM_MODE` 取 `ws`（默认长连接）/ `webhook`（HTTP 回调）/ `both`。
+  `webhook` 模式走 `/wecom`，配置 `WECOM_BOT_TOKEN` 与 `WECOM_BOT_ENCODING_AES_KEY`
+  验签解密（`WECOM_BOT_ID` 可选，默认取 `WECHAT_BOT_ID`），内部监听
+  `WECOM_WEBHOOK_HOST`:`WECOM_WEBHOOK_PORT`（默认 `127.0.0.1:9004`）。回调里的
+  `response_url` 按会话落盘，`deliver` 优先用它发 markdown，取不到时回退长连接 socket。
 - 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
   `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
   755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。
@@ -153,7 +168,7 @@ sudo apt-get install -y ./dist/nopass-agent-plugin-<插件名>_<版本>_all.deb
 
 - 包文件落到 `/opt/nopass-agent/plugins/<plugin.json里的name>/`，归属root、服务账号只读；
   插件运行数据在 `/var/lib/nopass-agent/plugins/<name>/`，升级或卸载代码包时保留。
-- 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启四个连接器服务后生效，不在deb脚本里
+- 卸载用 `apt-get remove`/`dpkg -r`；装完或卸完重启 receive 与连接器服务后生效，不在deb脚本里
   自动重启全部服务。
 - 插件打包清单在`packaging/plugins.json`：只保存插件名、上游Release仓库/tag/资产与
   sha256，不保存插件文件；打包时逐项下载并校验上游zip，随主包一起构建为
@@ -243,7 +258,7 @@ NOPASS_SRC=./src python3 packaging/build_debs.py
 
 流程顺序：打包 → apt 装运行时依赖 → `dpkg -i` 实装 → 安装后导入自检（系统 Python
 下自有模块从 `/opt/nopass-agent` 加载、三个上游 SDK 与微信加解密模块可导入）→ 跑全部离线回归 →
-只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与四个 systemd unit 是否随包就位
+只读校验上游载荷、飞书 `Crypto -> Cryptodome` 符号链接与五个 systemd unit 是否随包就位
 → 上传 artifact。
 
 - `release-debs.yml` — 只认 `v*` tag 或手动指定一个已存在的 tag：同样的打包步骤，另加
@@ -272,13 +287,13 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   - 未安装的连接器不装，Release 里没有它的资产也不影响；已安装连接器缺资产则中止，避免主体升级后连接器的同版本依赖失配
   - 同时查询本机已安装的 `nopass-agent-plugin-*`，只挑这些已安装包在 Release 里对应架构、且版本不同的插件 deb；未安装插件即使有资产也不动，同版本跳过
   - 每个选中包逐一比对 sha256，摘要缺失或不符就中止，本机不做任何改动
-  - 主体、已安装连接器与选中的插件包一起校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启四个连接器
+  - 主体、已安装连接器与选中的插件包一起校验通过才安装，然后延迟 5 秒 `daemon-reload` + 重启 receive 与四个连接器
   - 下载留档在 `/var/lib/nopass-agent/debs/<tag>/`，回滚直接拿上一版目录重装
   - 安装带 `--allow-downgrades`，这样从 develop 快照切回当前已发布的旧版 release 时不会被 apt 拒绝（下一次正式版发布后，正式版版本号已高于快照，不再需要降级）
 - `UPDATE_CHANNEL=develop`：拉 `main` 分支最新源码编译。
   - 源码检出目录 `/var/lib/nopass-agent/repo`：没有就 `git clone --depth 1 --branch main`，已有就重置 origin 后 `fetch --depth 1 origin main` 并强制切到 `FETCH_HEAD`
   - 调用 `packaging/build_debs.py` 在服务器上打出五个快照版 deb（并按仓库插件打包清单打出插件deb），留档在 `/var/lib/nopass-agent/debs/develop-<UTC时间>/`
-  - 编译成功后安装主体 + 本机已安装连接器 + 本机已安装插件的 deb；未安装连接器和未安装插件都不装；同样延迟 5 秒 `daemon-reload` + 重启四个连接器；任一阶段失败即中止，不进入下一步
+  - 编译成功后安装主体 + 本机已安装连接器 + 本机已安装插件的 deb；未安装连接器和未安装插件都不装；同样延迟 5 秒 `daemon-reload` + 重启 receive 与四个连接器；任一阶段失败即中止，不进入下一步
 - `UPDATE_CHANNEL` 其它值直接报错，不访问网络、不改动本机。
 
 公开仓库匿名读即可；机器在共享出口 IP 上时匿名 API 额度（60 次/小时）可能被打满，
@@ -355,7 +370,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
   （卡片展示与 main 一致的带前缀完整命令，如 `/sys df -h`、`/status`），
   人点接受后走 `match_command` 执行并回显。
   支持一条 shell 命令，或 `/sethome`、`/update`、`/status`（`/update` 耗时较长且会重启
-  四个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
+  receive 与四个连接器服务）；不支持确认卡片的渠道不渲染卡片、不附命令注解。
 - 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 6 轮（前 5 轮
   允许工具、最后 1 轮关闭 `tools` 保证产摘要）；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
   `role="tool"` 回执；回灌前全局清理悬空 `tool_calls` 与孤儿 `tool`，只保留标准字段。

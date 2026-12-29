@@ -111,6 +111,7 @@ jobs:
           python3 tests/test_plugin_deb.py
           python3 tests/test_wechat_auto_profile.py
           python3 tests/test_profile_memory.py
+          python3 tests/test_http_backport.py
 
       - name: 校验上游载荷已就位
         run: |
@@ -131,7 +132,7 @@ jobs:
           for f in dist/*.deb; do
             all="$all$(dpkg-deb -c "$f")"$'\n'
           done
-          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service nopass-agent-wechat-service.service; do
+          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service nopass-agent-wechat-service.service nopass-agent-receive.service; do
             echo "$all" | grep -q "lib/systemd/system/$u" || { echo "缺少 unit: $u"; exit 1; }
             echo "ok: $u"
           done

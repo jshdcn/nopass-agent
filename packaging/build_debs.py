@@ -137,10 +137,12 @@ JOBS = [
         "deps": "python3, python3-dotenv, python3-requests",
         "desc": "nopass-agent core (chat + /sys commands + cron runner)",
         "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
+                  "receive.py", "wecom_response_urls.py",
                   "orchestrator.py", "dedup.py", "agent_plugins.py", "tool_registry.py",
                   "mcp_client.py", "agent_skills.py", "plugin_runtime.py",
                   "profile_memory.py"],
-        "units": {},
+        "units": {"nopass-agent-receive.service": UNIT_TEMPLATE.format(
+            desc="Unified HTTP ingress", opt=OPT, script="receive.py")},
         "examples": True,
         "bins": {"/usr/bin/nopass-run": (
             "#!/usr/bin/python3\n"
@@ -155,8 +157,8 @@ JOBS = [
         "deps": ("python3-nopass-agent (= {ver}), python3-aiohttp, "
                  "python3-websockets, python3-pyee, python3-cryptography, "
                  "python3-certifi, python3-dotenv"),
-        "desc": "WeCom AIBot long-connection adapter (vendored aibot)",
-        "files": ["wecom_aibot_server.py"],
+        "desc": "WeCom AIBot long-connection / HTTP callback adapter (vendored aibot)",
+        "files": ["wecom_aibot_server.py", "wecom_webhook.py", "wecom_crypto.py"],
         "units": {"nopass-agent.service": UNIT_TEMPLATE.format(
             desc="WeCom aibot long connection", opt=OPT, script="wecom_aibot_server.py")},
         "vendor": ["wecom_aibot"],
@@ -165,8 +167,8 @@ JOBS = [
         "name": "python3-nopass-agent-connector-dingtalk",
         "deps": ("python3-nopass-agent (= {ver}), python3-aiohttp, "
                  "python3-websockets, python3-requests, python3-dotenv"),
-        "desc": "DingTalk Stream adapter (vendored dingtalk_stream)",
-        "files": ["dingtalk_stream_server.py"],
+        "desc": "DingTalk Stream / HTTP callback adapter (vendored dingtalk_stream)",
+        "files": ["dingtalk_stream_server.py", "dingtalk_webhook.py"],
         "units": {"nopass-agent-dingtalk.service": UNIT_TEMPLATE.format(
             desc="DingTalk Stream bot", opt=OPT, script="dingtalk_stream_server.py")},
         "vendor": ["dingtalk_stream"],

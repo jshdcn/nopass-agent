@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""企业微信智能机器人 - 长连接（WebSocket）版入口。
+"""企业微信智能机器人 - 长连接（WebSocket）/ HTTP 回调双模式入口。
 
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-与 wecom_server.py（回调 URL 版）的区别：
-- 主动出站 wss://openws.work.weixin.qq.com，无需公网 IP、nginx、回调加解密。
-- 消息明文传输（通道自带加密），无 Token/EncodingAESKey。
-- 每个机器人同一时间只允许一条长连接；新连接会踢掉旧连接。
+模式由 WECOM_MODE 选择：ws（默认长连接）/ webhook（HTTP 回调）/ both。
+HTTP 回调由统一 receive 入口按 /wecom 收口，本进程只监听本机内部回调端口。
 
 主动推送端点：
   企微 SDK 的 send_message 必须在已认证的连接上发帧，而机器人只允许一条长连接，
   cron 起的进程既拿不到这条连接、也不能自己再连一条（会把这台服务的连接踢掉）。
   所以本进程在 /var/lib/nopass-agent/wecom.sock 上开一个极小的本地端点，
   由 deliver() 把「会话 ID + 文本」递进来，这里转成长连接上的帧发出去。
+  HTTP 回调模式没有长连接，回复由 deliver() 优先走回调里的 response_url。
 
 凭据（.env）：
   WECHAT_BOT_ID / WECHAT_BOT_SECRET   长连接专用（Secret 与回调版 Token/AESKey 不同）
+  WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY  HTTP 回调验签解密
+  WECOM_BOT_ID（可选，默认取 WECHAT_BOT_ID）     HTTP 回调模式 profile 映射标识
   AI_BASE_URL / AI_MODEL / AI_API_KEY 聊天模型配置
 
 用法：python3 wecom_aibot_server.py
@@ -24,13 +25,16 @@
 import asyncio
 import json
 import os
+import threading
 
 from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
 
 from config import load_config, profile_allows_shell, resolve_profile_config
 from dedup import make_seen
+from deliver import deliver
 from orchestrator import respond, texts
+from wecom_webhook import make_webhook_server
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 CHANNEL = "企业微信"
@@ -38,10 +42,52 @@ CHANNEL_KEY = "wecom"
 
 # 接入层自己防重投：body.msgid 是本次回调的唯一排重标志，只在本渠道去重用，
 # 不上交编排层；headers.req_id 只用于回复时透传关联请求，不参与判重。
-_seen = make_seen()
+_seen = make_seen(lock=threading.Lock())
 
 # 给 deliver() 用的本地推送端点
 PUSH_SOCK = "/var/lib/nopass-agent/wecom.sock"
+
+
+def send_text(chat_id, text):
+    """HTTP 回调模式发送文本：优先 response_url，没有时回退长连接 socket。"""
+    ok, detail = deliver(CHANNEL, chat_id, text)
+    if not ok:
+        print(f"[企业微信] 发送失败: {detail}", flush=True)
+    return ok
+
+
+def _process_http_event(event):
+    """处理一条已验签的 HTTP 回调消息；在独立线程里跑。"""
+    try:
+        text = (event.get("text") or "").strip()
+        sender = (event.get("sender") or "").strip()
+        chat_id = (event.get("chat_id") or "").strip()
+        if not (text and sender and chat_id):
+            return
+        msgid = event.get("dedup_key") or ""
+        if not _seen.first_seen(msgid):
+            return
+        bot_id = (event.get("bot_id")
+                  or os.getenv("WECOM_BOT_ID", "").strip()
+                  or os.getenv("WECHAT_BOT_ID", "").strip())
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
+        if not profile:
+            return
+        actions = respond(text, {
+            "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+            "mock": False, "channel": CHANNEL, "chat_id": chat_id,
+            "sender": sender, "allow_shell": profile_allows_shell(pcfg),
+            "reply_text": event.get("reply_text") or "",
+            "notify": lambda line: send_text(chat_id, line),
+            "confirm_supported": False,
+        })
+        out = texts(actions)
+        if sum(1 for a in actions if a.get("type") == "text") != len(actions):
+            print("[企业微信] 有未支持的动作，已跳过", flush=True)
+        if out:
+            send_text(chat_id, out)
+    except Exception as exc:
+        print(f"[企业微信 HTTP] 处理异常: {exc}", flush=True)
 
 
 async def _handle_push(reader, writer, client):
@@ -80,25 +126,18 @@ async def start_push_server(client):
     return server
 
 
-def main():
-    load_dotenv("/etc/nopass-agent/env")
-    bot_id = os.getenv("WECHAT_BOT_ID", "")
-    secret = os.getenv("WECHAT_BOT_SECRET", "")
-    if not (bot_id and secret):
-        print("缺少 WECHAT_BOT_ID / WECHAT_BOT_SECRET，无法建立长连接。")
-        return 1
+def _resolve_mode(raw):
+    value = (raw or "").strip().lower()
+    if value in ("", "ws", "websocket", "long", "long-connection", "长连接"):
+        return "ws"
+    if value in ("webhook", "callback", "http", "回调"):
+        return "webhook"
+    if value in ("both", "dual", "双模式"):
+        return "both"
+    return ""
 
-    cfg = load_config()
-    try:
-        from plugin_runtime import start_plugin_runtime
-        start_plugin_runtime()
-    except Exception as exc:
-        print(f"[插件] 初始化失败：{exc}", flush=True)
-    ctx = {"cfg": cfg, "mock": False}
 
-    # 名字由配置注入（企微报文不含机器人名；AI_NAME 为空则不自我介绍名字）
-    agent_name = os.getenv("AI_NAME", "").strip()
-
+def _run_ws_client(bot_id, secret, agent_name):
     ws_client = WSClient(
         WSClientOptions(
             bot_id=bot_id,
@@ -215,6 +254,69 @@ def main():
         except OSError:
             pass
         loop.close()
+
+
+def main():
+    load_dotenv("/etc/nopass-agent/env")
+    mode = _resolve_mode(os.getenv("WECOM_MODE", "ws"))
+    if not mode:
+        print("WECOM_MODE 只支持 ws / webhook / both。")
+        return 1
+
+    bot_id = os.getenv("WECHAT_BOT_ID", "").strip()
+    secret = os.getenv("WECHAT_BOT_SECRET", "").strip()
+    if mode in ("ws", "both") and not (bot_id and secret):
+        print("缺少 WECHAT_BOT_ID / WECHAT_BOT_SECRET，无法建立长连接。")
+        return 1
+    if mode in ("webhook", "both"):
+        token = os.getenv("WECOM_BOT_TOKEN", "").strip()
+        aes_key = os.getenv("WECOM_BOT_ENCODING_AES_KEY", "").strip()
+        if not (token and aes_key):
+            print("缺少 WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY，"
+                  "无法接收 HTTP 回调。")
+            return 1
+
+    cfg = load_config()
+    try:
+        from plugin_runtime import start_plugin_runtime
+        start_plugin_runtime()
+    except Exception as exc:
+        print(f"[插件] 初始化失败：{exc}", flush=True)
+
+    # 名字由配置注入（企微报文不含机器人名；AI_NAME 为空则不自我介绍名字）
+    agent_name = os.getenv("AI_NAME", "").strip()
+
+    if mode == "ws":
+        _run_ws_client(bot_id, secret, agent_name)
+        return 0
+
+    if mode == "both":
+        def _run_ws():
+            try:
+                _run_ws_client(bot_id, secret, agent_name)
+            except Exception as exc:
+                print(f"[企业微信] 长连接线程异常: {exc}", flush=True)
+
+        threading.Thread(target=_run_ws, name="wecom-ws", daemon=True).start()
+
+    host = os.getenv("WECOM_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        port = int(os.getenv("WECOM_WEBHOOK_PORT", "9004") or "9004")
+    except ValueError:
+        print("WECOM_WEBHOOK_PORT 不是合法端口。")
+        return 1
+
+    def _on_event(event):
+        threading.Thread(target=_process_http_event, args=(event,),
+                         daemon=True).start()
+
+    server = make_webhook_server(host, port, _on_event)
+    print(f"企业微信 HTTP 回调启动中 {host}:{port} path=/wecom mode={mode}",
+          flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
     return 0
 
 
