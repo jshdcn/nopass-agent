@@ -147,7 +147,7 @@ Hooks排在后续版本。
   `webhook` 模式走 `/wecom`，配置 `WECOM_BOT_TOKEN` 与 `WECOM_BOT_ENCODING_AES_KEY`
   验签解密（`WECOM_BOT_ID` 可选，默认取 `WECHAT_BOT_ID`），内部监听
   `WECOM_WEBHOOK_HOST`:`WECOM_WEBHOOK_PORT`（默认 `127.0.0.1:9004`）。回调里的
-  `response_url` 按会话落盘，`deliver` 优先用它发 markdown，取不到时回退长连接 socket。
+  `response_url` 由企微连接器进程按会话保存在内存，回复与主动推送都通过本机端点交给该进程，优先用 `response_url` 发 markdown，取不到时回退长连接 socket。
 - 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
   `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
   755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。

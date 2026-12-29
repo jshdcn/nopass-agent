@@ -31,8 +31,6 @@ import time
 
 import requests
 
-from wecom_response_urls import get_response_url
-
 ENV_PATH = "/etc/nopass-agent/env"
 WECOM_SOCK = "/var/lib/nopass-agent/wecom.sock"
 
@@ -160,42 +158,9 @@ def _send_dingtalk(chat_id, text):
 
 # ---------------- 企业微信 ----------------
 
-def _send_wecom_response_url(chat_id, text):
-    """URL 回调模式下，用回调报文里的 response_url 发 markdown；无 URL 返回 None。"""
-    try:
-        url = get_response_url(chat_id)
-    except Exception:
-        url = ""
-    if not url:
-        return None
-    try:
-        r = requests.post(
-            url,
-            json={"msgtype": "markdown", "markdown": {"content": text}},
-            timeout=12,
-        )
-    except Exception as exc:
-        return False, f"企业微信 response_url 发送异常：{exc}"
-    try:
-        data = r.json() or {}
-    except ValueError:
-        data = {}
-    if r.status_code != 200:
-        return False, f"企业微信 response_url HTTP {r.status_code} {str(data)[:200]}"
-    errcode = data.get("errcode", 0)
-    if errcode not in (0, None):
-        return False, f"企业微信 response_url 发送失败 errcode={errcode}"
-    return True, ""
-
-
 def _send_wecom(chat_id, text):
     """递交给 adapter 进程，由它在自己的长连接上发帧。"""
-    via_url = _send_wecom_response_url(chat_id, text)
-    if via_url is not None and via_url[0]:
-        return via_url
     if not os.path.exists(WECOM_SOCK):
-        if via_url is not None:
-            return via_url
         return False, f"企微推送端点不存在（{WECOM_SOCK}），adapter 未运行或未升级"
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(20)
@@ -215,8 +180,6 @@ def _send_wecom(chat_id, text):
             return True, ""
         return False, f"企微 adapter 返回错误：{resp.get('error', '未知')}"
     except Exception as exc:
-        if via_url is not None:
-            return via_url
         return False, f"企微推送端点调用失败：{exc}"
     finally:
         sock.close()

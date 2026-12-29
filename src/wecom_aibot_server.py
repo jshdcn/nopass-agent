@@ -12,7 +12,7 @@ HTTP 回调由统一 receive 入口按 /wecom 收口，本进程只监听本机�
   cron 起的进程既拿不到这条连接、也不能自己再连一条（会把这台服务的连接踢掉）。
   所以本进程在 /var/lib/nopass-agent/wecom.sock 上开一个极小的本地端点，
   由 deliver() 把「会话 ID + 文本」递进来，这里转成长连接上的帧发出去。
-  HTTP 回调模式没有长连接，回复由 deliver() 优先走回调里的 response_url。
+  HTTP 回调模式没有长连接，回复由本进程按回调里的 response_url 发送。
 
 凭据（.env）：
   WECHAT_BOT_ID / WECHAT_BOT_SECRET   长连接专用（Secret 与回调版 Token/AESKey 不同）
@@ -26,7 +26,9 @@ import asyncio
 import json
 import os
 import threading
+import time
 
+import requests
 from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
 
@@ -51,11 +53,66 @@ PUSH_SOCK = "/var/lib/nopass-agent/wecom.sock"
 
 
 def send_text(chat_id, text):
-    """HTTP 回调模式发送文本：优先 response_url，没有时回退长连接 socket。"""
+    """发送文本：递交给本机 adapter 端点，由本进程按 response_url 或长连接发送。"""
     ok, detail = deliver(CHANNEL, chat_id, text)
     if not ok:
         print(f"[企业微信] 发送失败: {detail}", flush=True)
     return ok
+
+
+# HTTP 回调里的 response_url 只在下发回调的那次报文里出现；本进程内存按
+# chat_id 保存，供后续回复和主动推送使用。进程重启后等待下一条回调刷新。
+_RESPONSE_URL_TTL = 24 * 60 * 60
+_response_urls = {}
+_response_urls_lock = threading.Lock()
+
+
+def _put_response_url(chat_id, url):
+    if not (chat_id and url):
+        return
+    with _response_urls_lock:
+        _response_urls[str(chat_id)] = (
+            str(url), time.time() + _RESPONSE_URL_TTL)
+
+
+def _get_response_url(chat_id):
+    if not chat_id:
+        return ""
+    with _response_urls_lock:
+        item = _response_urls.get(str(chat_id))
+        if not item:
+            return ""
+        url, expires_at = item
+        if time.time() >= expires_at:
+            _response_urls.pop(str(chat_id), None)
+            return ""
+        return url
+
+
+def _send_via_response_url(chat_id, text):
+    """用缓存里的 response_url 发 markdown；没有 URL 返回 None。"""
+    url = _get_response_url(chat_id)
+    if not url:
+        return None
+    try:
+        r = requests.post(
+            url,
+            json={"msgtype": "markdown", "markdown": {"content": text}},
+            timeout=12,
+        )
+    except Exception as exc:
+        return False, f"企业微信 response_url 发送异常：{exc}"
+    try:
+        data = r.json() or {}
+    except ValueError:
+        data = {}
+    if r.status_code != 200:
+        return False, (
+            f"企业微信 response_url HTTP {r.status_code} {str(data)[:200]}")
+    errcode = data.get("errcode", 0)
+    if errcode not in (0, None):
+        return False, f"企业微信 response_url 发送失败 errcode={errcode}"
+    return True, ""
 
 
 def _process_http_event(event):
@@ -64,6 +121,7 @@ def _process_http_event(event):
         text = (event.get("text") or "").strip()
         sender = (event.get("sender") or "").strip()
         chat_id = (event.get("chat_id") or "").strip()
+        _put_response_url(chat_id, event.get("response_url") or "")
         if not (text and sender and chat_id):
             return
         msgid = event.get("dedup_key") or ""
@@ -121,10 +179,19 @@ async def _handle_push(reader, writer, client):
         text = data.get("text", "")
         if not (chatid and text):
             raise ValueError("缺少 chatid 或 text")
-        await client.send_message(
-            chatid, {"msgtype": "markdown", "markdown": {"content": text}}
-        )
-        reply = {"ok": True}
+        via_url = await asyncio.to_thread(
+            _send_via_response_url, chatid, text)
+        if via_url is not None and via_url[0]:
+            reply = {"ok": True}
+        elif client is not None:
+            await client.send_message(
+                chatid, {"msgtype": "markdown", "markdown": {"content": text}}
+            )
+            reply = {"ok": True}
+        elif via_url is not None:
+            reply = {"ok": False, "error": via_url[1]}
+        else:
+            raise RuntimeError("没有可用 response_url，且长连接未就绪")
     except Exception as exc:
         reply = {"ok": False, "error": str(exc)}
     try:
@@ -320,6 +387,21 @@ def main():
                 print(f"[企业微信] 长连接线程异常: {exc}", flush=True)
 
         threading.Thread(target=_run_ws, name="wecom-ws", daemon=True).start()
+
+    if mode == "webhook":
+        def _run_push_only():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            async def _serve_push():
+                push_server = await start_push_server(None)
+                await push_server.serve_forever()
+            try:
+                loop.run_until_complete(_serve_push())
+            except Exception as exc:
+                print(f"[企业微信] 主动推送端点异常: {exc}", flush=True)
+
+        threading.Thread(target=_run_push_only, name="wecom-push",
+                         daemon=True).start()
 
     host = os.getenv("WECOM_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
     try:

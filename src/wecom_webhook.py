@@ -9,8 +9,6 @@ import time
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from wecom_response_urls import put_response_url
-
 CHANNEL = "企业微信"
 CHANNEL_KEY = "wecom"
 
@@ -163,7 +161,6 @@ def verify_inbound(args):
     if not (text and sender and chat_id):
         return {"status": 200, "headers": {"Content-Type": "application/json"},
                 "body": ok_body, "events": []}
-    put_response_url(chat_id, payload.get("response_url") or "")
     event = {
         "kind": "message",
         "channel": CHANNEL,
@@ -174,6 +171,7 @@ def verify_inbound(args):
         "text": text,
         "reply_text": "",
         "dedup_key": str(payload.get("msgid") or ""),
+        "response_url": str(payload.get("response_url") or ""),
         "confirm_supported": False,
     }
     return {"status": 200, "headers": {"Content-Type": "application/json"},

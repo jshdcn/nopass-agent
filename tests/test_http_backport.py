@@ -58,7 +58,6 @@ sys.modules["aibot"] = _aibot
 
 import dingtalk_stream_server as DS  # noqa: E402
 import receive as R  # noqa: E402
-import wecom_response_urls as WU  # noqa: E402
 import wecom_aibot_server as WS  # noqa: E402
 import wecom_webhook as WW  # noqa: E402
 from wecom_webhook import WeComCrypto  # noqa: E402
@@ -271,7 +270,6 @@ os.environ["WECOM_BOT_TOKEN"] = "wctok"
 os.environ["WECOM_BOT_ENCODING_AES_KEY"] = AES_KEY
 os.environ["WECHAT_BOT_ID"] = "bot_wc"
 tmp_dir = tempfile.mkdtemp()
-os.environ["WECOM_RESPONSE_URLS_FILE"] = os.path.join(tmp_dir, "response_urls.json")
 wccrypt = WeComCrypto("wctok", AES_KEY)
 wc_echo = wccrypt.encrypt("hello")
 wc_ts, wc_nonce = "1700000000", "wcnonce"
@@ -307,16 +305,18 @@ check("企微 POST 解密并归一化事件",
       resp["status"] == 200 and len(resp["events"]) == 1
       and resp["events"][0]["sender"] == "u1"
       and resp["events"][0]["chat_id"] == "c1"
-      and resp["events"][0]["text"] == "企微你好", resp)
+      and resp["events"][0]["text"] == "企微你好"
+      and resp["events"][0]["response_url"]
+      == "https://example.invalid/response", resp)
 ack = json.loads(resp["body"])
 check("企微 ACK 是加密响应",
       "encrypt" in ack and "msgsignature" in ack
       and wccrypt.decrypt(ack["encrypt"]) == "success", ack)
-check("response_url 已按 chat_id 落盘",
-      WU.get_response_url("c1") == "https://example.invalid/response",
-      WU.get_response_url("c1"))
+check("企微事件携带 response_url",
+      resp["events"][0]["response_url"] == "https://example.invalid/response",
+      resp["events"][0])
 
-# deliver 优先走 response_url；只替换 requests.post，避免真实外网请求
+# adapter 进程内保存 response_url 并通过它发 markdown；只替换 requests.post
 class _FakeResp:
     status_code = 200
 
@@ -333,17 +333,53 @@ def _fake_post(url, **kwargs):
     return _FakeResp()
 
 
-orig_post = D.requests.post
-D.requests.post = _fake_post
+WS._response_urls.clear()
+WS._put_response_url("c1", resp["events"][0]["response_url"])
+orig_post = WS.requests.post
+WS.requests.post = _fake_post
+try:
+    ok_url, detail_url = WS._send_via_response_url("c1", "回复文本")
+finally:
+    WS.requests.post = orig_post
+check("企微 adapter 优先用 response_url 发 markdown",
+      ok_url is True and captured.get("url") == "https://example.invalid/response"
+      and captured.get("json") == {
+          "msgtype": "markdown", "markdown": {"content": "回复文本"}},
+      (ok_url, detail_url, captured))
+
+# deliver 只走企微 adapter 本机端点，由 adapter 决定 response_url 还是长连接
+sock_path = os.path.join(tmp_dir, "wecom.sock")
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(1)
+deliver_seen = {}
+
+
+def _serve_deliver():
+    conn, _ = srv.accept()
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    deliver_seen.update(json.loads(data.decode()))
+    conn.sendall(b'{"ok": true}\n')
+    conn.close()
+
+
+threading.Thread(target=_serve_deliver, daemon=True).start()
+orig_sock = D.WECOM_SOCK
+D.WECOM_SOCK = sock_path
 try:
     ok_send, detail = D.deliver("企业微信", "c1", "回复文本")
 finally:
-    D.requests.post = orig_post
-check("deliver 企微优先走 response_url",
-      ok_send is True and captured.get("url") == "https://example.invalid/response"
-      and captured.get("json") == {
-          "msgtype": "markdown", "markdown": {"content": "回复文本"}},
-      (ok_send, detail, captured))
+    D.WECOM_SOCK = orig_sock
+    srv.close()
+check("deliver 企微统一交给 adapter 本机端点",
+      ok_send is True and deliver_seen == {
+          "chatid": "c1", "text": "回复文本"},
+      (ok_send, detail, deliver_seen))
 
 
 print("== 打包清单 ==")
@@ -354,8 +390,9 @@ spec = importlib.util.spec_from_file_location(
 bd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bd)
 core = next(j for j in bd.JOBS if j["name"] == "python3-nopass-agent")
-check("主包含 receive.py 与 receive unit",
+check("主包含 receive.py 与 receive unit，且不含已删除的 response_url 缓存模块",
       "receive.py" in core["files"]
+      and "wecom_response_urls.py" not in core["files"]
       and "nopass-agent-receive.service" in core["units"], core)
 check("钉钉包含 webhook 模块；企微仅新增 webhook 模块",
       "dingtalk_webhook.py" in next(
