@@ -23,7 +23,7 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 | deb | 内容 |
 |---|---|
-| `python3-nopass-agent` | 宿主：统一 HTTP 入站 `receive`、编排、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、插件运行态、`deliver` 路由 |
+| `python3-nopass-agent` | 宿主：统一 HTTP 入站 `receive`、编排、原生 Function calling（`probe` / `propose`）、`/sys` 命令、定时任务执行器 `nopass-run`、插件运行态、`ConnectorManager` 统一调度连接器 |
 | `nopass-agent-plugin-feishu` | 飞书连接器插件：`verify_inbound` / `send` |
 | `nopass-agent-plugin-dingtalk` | 钉钉连接器插件：`verify_inbound` / `send` |
 | `nopass-agent-plugin-wecom` | 企业微信 URL 回调连接器插件：`verify_inbound` / `send` |

@@ -23,6 +23,14 @@ PLUGIN_CONFIG_DIR = os.environ.get(
     "NOPASS_PLUGIN_CONFIG_DIR", "/etc/nopass-agent/plugins")
 CORE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+CHANNEL_ALIASES = {
+    "feishu": "feishu", "飞书": "feishu", "lark": "feishu",
+    "dingtalk": "dingtalk", "钉钉": "dingtalk",
+    "wecom": "wecom", "企业微信": "wecom", "企微": "wecom",
+    "wechat-service": "wechat-service", "wechat": "wechat-service",
+    "微信服务号": "wechat-service", "服务号": "wechat-service",
+}
+
 
 class ConnectorError(Exception):
     """连接器插件不可用、返回非法结果或调用失败。"""
@@ -141,6 +149,46 @@ class ConnectorManager:
             "ok": bool(result.get("ok")),
             "detail": str(result.get("detail") or ""),
         }
+
+    @staticmethod
+    def channel_key(channel):
+        raw = str(channel or "").strip()
+        return CHANNEL_ALIASES.get(raw) or CHANNEL_ALIASES.get(raw.lower()) or ""
+
+    def _deliver_channel(self, channel, chat_id, payload):
+        key = self.channel_key(channel)
+        if not key:
+            return False, f"未知渠道：{channel}"
+        if not chat_id:
+            return False, "缺少会话 ID"
+        try:
+            result = self.send(key, payload)
+        except Exception as exc:
+            return False, f"{key} 推送异常：{exc}"
+        if result.get("ok"):
+            return True, ""
+        return False, result.get("detail") or f"{key} 发送失败"
+
+    def deliver(self, channel, chat_id, text):
+        """往指定渠道的指定会话推一条文本。返回 (ok, 错误详情)。"""
+        if not text:
+            return False, "内容为空"
+        return self._deliver_channel(channel, chat_id, {
+            "kind": "text",
+            "chat_id": str(chat_id),
+            "text": str(text),
+        })
+
+    def deliver_action(self, channel, chat_id, action, sender=""):
+        """发送编排层动作（text / confirm 等）；由连接器插件负责渲染。"""
+        if not isinstance(action, dict):
+            return False, "动作必须是对象"
+        return self._deliver_channel(channel, chat_id, {
+            "kind": "action",
+            "chat_id": str(chat_id),
+            "sender": str(sender or ""),
+            "action": action,
+        })
 
 
 _LOCK = threading.RLock()

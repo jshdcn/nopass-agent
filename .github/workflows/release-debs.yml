@@ -52,7 +52,7 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime, connector_sdk, connector_runtime, receive, im_host
+          import config, nopass_agent, orchestrator, dedup, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime, connector_sdk, connector_runtime, receive, im_host
           from cryptography.hazmat.primitives.ciphers import Cipher
           print("python", sys.version.split()[0])
           print("自有模块位置:", nopass_agent.__file__)

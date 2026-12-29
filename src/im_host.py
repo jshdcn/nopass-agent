@@ -16,9 +16,12 @@ from config import (
     profile_allows_shell,
     resolve_profile_config,
 )
-from connector_runtime import ConnectorManager, set_connector_manager
+from connector_runtime import (
+    ConnectorManager,
+    get_connector_manager,
+    set_connector_manager,
+)
 from dedup import make_seen
-from deliver import deliver, deliver_action
 from orchestrator import on_choice, purge_session, respond
 from profile_memory import clear_profile_memory
 from receive import filter_routes, make_server
@@ -85,7 +88,7 @@ def _dedup(connector, event):
     return _seen_for(connector).first_seen(str(key))
 
 
-def _context(connector, event, profile, pcfg):
+def _context(manager, connector, event, profile, pcfg):
     channel = event.get("channel") or CHANNEL_NAMES.get(connector, connector)
     channel_key = event.get("channel_key") or connector
     chat_id = str(event.get("chat_id") or "")
@@ -94,7 +97,7 @@ def _context(connector, event, profile, pcfg):
     allow_shell = bool(profile_allows_shell(pcfg)) and channel_key != "wechat-service"
 
     def notify(line):
-        return deliver(channel, chat_id, line)[0]
+        return manager.deliver(channel, chat_id, line)[0]
 
     return {
         "cfg": pcfg,
@@ -111,7 +114,7 @@ def _context(connector, event, profile, pcfg):
     }
 
 
-def _send_actions(connector, event, actions):
+def _send_actions(manager, connector, event, actions):
     channel = event.get("channel") or CHANNEL_NAMES.get(connector, connector)
     chat_id = str(event.get("chat_id") or "")
     sender = str(event.get("sender") or "")
@@ -120,7 +123,8 @@ def _send_actions(connector, event, actions):
             continue
         if action.get("type") == "text" and not action.get("text"):
             continue
-        ok, detail = deliver_action(channel, chat_id, action, sender=sender)
+        ok, detail = manager.deliver_action(
+            channel, chat_id, action, sender=sender)
         if not ok:
             log.warning("动作发送失败 connector=%s type=%s: %s",
                         connector, action.get("type"), detail)
@@ -129,6 +133,7 @@ def _send_actions(connector, event, actions):
 def handle_event(connector, event, manager=None):
     if not isinstance(event, dict):
         return
+    manager = manager if manager is not None else get_connector_manager()
     event = dict(event)
     event.setdefault("channel", CHANNEL_NAMES.get(connector, connector))
     event.setdefault("channel_key", connector)
@@ -164,13 +169,13 @@ def handle_event(connector, event, manager=None):
         profile, pcfg = resolve_profile_config(channel_key, bot_id, sender)
         if not profile:
             return
-        ctx = _context(connector, event, profile, pcfg)
+        ctx = _context(manager, connector, event, profile, pcfg)
         pid = event.get("pid")
         if not isinstance(pid, str) or not pid:
             return
         try:
             actions = on_choice(ctx, pid, bool(event.get("accept")))
-            _send_actions(connector, event, actions)
+            _send_actions(manager, connector, event, actions)
         except Exception as exc:
             log.exception("卡片回传处理异常 connector=%s: %s", connector, exc)
         return
@@ -186,10 +191,10 @@ def handle_event(connector, event, manager=None):
         log.info("未命中 profile connector=%s sender=%s", connector, sender)
         return
     pcfg = load_profile_config(profile)
-    ctx = _context(connector, event, profile, pcfg)
+    ctx = _context(manager, connector, event, profile, pcfg)
     try:
         actions = respond(text, ctx)
-        _send_actions(connector, event, actions)
+        _send_actions(manager, connector, event, actions)
     except Exception as exc:
         log.exception("消息处理异常 connector=%s: %s", connector, exc)
 

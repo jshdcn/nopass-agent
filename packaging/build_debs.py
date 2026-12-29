@@ -92,7 +92,7 @@ JOBS = [
         "deps": ("python3, python3-dotenv, python3-requests, "
                  "python3-cryptography"),
         "desc": "nopass-agent host (HTTP receive + orchestration + cron runner)",
-        "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
+        "files": ["nopass_agent.py", "config.py", "nopass_run.py",
                   "connector_sdk.py", "connector_runtime.py", "receive.py",
                   "im_host.py", "orchestrator.py", "dedup.py",
                   "agent_plugins.py", "tool_registry.py", "mcp_client.py",

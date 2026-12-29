@@ -101,6 +101,32 @@ send_resp = manager.send("feishu", {"kind": "text", "chat_id": ""})
 check("send 由插件执行并返回统一结果",
       send_resp["ok"] is False and "chat_id" in send_resp["detail"], send_resp)
 
+orig_send = manager.send
+sent_payloads = []
+manager.send = lambda key, payload: (
+    sent_payloads.append((key, payload)) or {"ok": True, "detail": ""})
+try:
+    ok_text, detail_text = manager.deliver("飞书", "oc_1", "你好")
+    ok_action, detail_action = manager.deliver_action(
+        "企业微信", "c1", {"type": "text", "text": "动作"}, sender="u1")
+finally:
+    manager.send = orig_send
+check("deliver 按别名组装文本 send payload",
+      ok_text is True and detail_text == "" and sent_payloads[0] == (
+          "feishu", {"kind": "text", "chat_id": "oc_1", "text": "你好"}),
+      sent_payloads)
+check("deliver_action 按别名组装动作 send payload",
+      ok_action is True and detail_action == "" and sent_payloads[1] == (
+          "wecom", {"kind": "action", "chat_id": "c1", "sender": "u1",
+                    "action": {"type": "text", "text": "动作"}}),
+      sent_payloads)
+check("deliver 参数校验",
+      manager.deliver("未知", "oc_1", "x") == (False, "未知渠道：未知")
+      and manager.deliver("飞书", "", "x") == (False, "缺少会话 ID")
+      and manager.deliver("飞书", "oc_1", "") == (False, "内容为空")
+      and manager.deliver_action("飞书", "oc_1", "bad")
+      == (False, "动作必须是对象"))
+
 print("== 宿主统一 HTTP 入站 ==")
 received = []
 
