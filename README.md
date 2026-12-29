@@ -147,7 +147,7 @@ Hooks排在后续版本。
   `webhook` 模式走 `/wecom`，配置 `WECOM_BOT_TOKEN` 与 `WECOM_BOT_ENCODING_AES_KEY`
   验签解密（`WECOM_BOT_ID` 可选，默认取 `WECHAT_BOT_ID`），内部监听
   `WECOM_WEBHOOK_HOST`:`WECOM_WEBHOOK_PORT`（默认 `127.0.0.1:9004`）。回调里的
-  `response_url` 由企微连接器进程按会话保存在内存，回复与主动推送都通过本机端点交给该进程，优先用 `response_url` 发 markdown，取不到时回退长连接 socket。
+  `response_url` 由企微连接器进程按会话保存在内存，回复与主动推送都通过本机端点交给该进程，优先用 `response_url` 发 markdown，取不到时回退长连接 socket。长连接与 HTTP 回调均支持确认卡片（`button_interaction`），点击事件按 `template_card_event` 解析后交给编排层 `on_choice` 执行并回显结果。
 - 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
   `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
   755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。
@@ -406,6 +406,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 python3 tests/test_orchestrator.py     # 134 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
+python3 tests/test_wecom_card.py      # 33 项，企微确认卡片构造、回传与双入口分派
 python3 tests/test_stream_echo.py     # 45 项，流式回显、背压、不丢内容与未送达留档
 python3 tests/test_profile.py         # 58 项，多 profile 映射、配置覆盖、会话与授权隔离
 python3 tests/test_agent_plugins.py   # 39 项，Agent Plugins 1.1 manifest、路径安全与组件隔离

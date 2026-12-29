@@ -394,14 +394,14 @@ check("主包含 receive.py 与 receive unit，且不含已删除的 response_ur
       "receive.py" in core["files"]
       and "wecom_response_urls.py" not in core["files"]
       and "nopass-agent-receive.service" in core["units"], core)
-check("钉钉包含 webhook 模块；企微仅新增 webhook 模块",
+check("钉钉包含 webhook 模块；企微包含 webhook 与卡片模块",
       "dingtalk_webhook.py" in next(
           j for j in bd.JOBS
           if j["name"] == "python3-nopass-agent-connector-dingtalk")["files"]
       and next(
           j for j in bd.JOBS
           if j["name"] == "python3-nopass-agent-connector-wecom")["files"]
-      == ["wecom_aibot_server.py", "wecom_webhook.py"])
+      == ["wecom_aibot_server.py", "wecom_card.py", "wecom_webhook.py"])
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
