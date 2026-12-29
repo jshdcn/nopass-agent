@@ -6,6 +6,7 @@
 """
 import base64
 import http.client
+import json
 import logging
 import os
 import sys
@@ -176,6 +177,10 @@ class ReceiveHandler(BaseHTTPRequestHandler):
             "body_b64": base64.b64encode(raw).decode("ascii"),
         }
         try:
+            print("[观测] receive_inbound " + json.dumps({
+                "connector": connector, "method": method, "path": path,
+                "body_bytes": len(raw),
+            }, ensure_ascii=False), flush=True)
             result = manager.verify_inbound(connector, request)
         except Exception as exc:
             log.error("连接器验签失败 connector=%s: %s", connector, exc)
@@ -198,6 +203,10 @@ class ReceiveHandler(BaseHTTPRequestHandler):
             pass
         for event in result.get("events") or []:
             try:
+                print("[观测] receive_dispatch " + json.dumps({
+                    "connector": connector, "kind": str((event or {}).get("kind") or ""),
+                    "status": result.get("status", 200),
+                }, ensure_ascii=False), flush=True)
                 self.server.dispatcher(connector, event)
             except Exception as exc:
                 log.error("事件入队失败 connector=%s: %s", connector, exc)

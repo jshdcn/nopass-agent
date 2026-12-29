@@ -117,6 +117,34 @@ def text_from_payload(payload):
     return ""
 
 
+
+def _url_fp(value):
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()[:8] if value else ""
+
+
+def _obs_inbound(payload, kind):
+    """结构化记录解密后的真实字段，供线上核对，不打印 response_url 原文。"""
+    from_ = payload.get("from") or {}
+    event = payload.get("event") or {}
+    url = str(payload.get("response_url") or "")
+    fields = {
+        "kind": kind,
+        "msgtype": str(payload.get("msgtype") or ""),
+        "chattype": str(payload.get("chattype") or ""),
+        "chatid_present": bool(payload.get("chatid")),
+        "chatid": str(payload.get("chatid") or ""),
+        "userid": str((from_ or {}).get("userid") or ""),
+        "corpid_present": bool(payload.get("corpid") or (from_ or {}).get("corpid")),
+        "aibotid": str(payload.get("aibotid") or ""),
+        "msgid": str(payload.get("msgid") or ""),
+        "eventtype": str((event or {}).get("eventtype") or ""),
+        "response_url_present": bool(url),
+        "response_url_fp": _url_fp(url),
+        "keys": sorted(payload.keys()),
+    }
+    print("[观测] wecom_inbound " + json.dumps(fields, ensure_ascii=False), flush=True)
+
+
 def verify_inbound(args):
     query = args.get("query") or {}
     method = args.get("method")
@@ -152,6 +180,7 @@ def verify_inbound(args):
         return {"status": 400, "body": "bad encrypt", "events": []}
     if not isinstance(payload, dict):
         return {"status": 400, "body": "bad payload", "events": []}
+    _obs_inbound(payload, "card_action" if str(payload.get("msgtype") or "") == "event" else "message")
     ok_body = json.dumps(crypt.encrypt_response("success"), ensure_ascii=False)
     msg_type = str(payload.get("msgtype") or "")
     if msg_type == "event":

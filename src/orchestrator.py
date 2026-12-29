@@ -387,6 +387,10 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
             messages.append(msg)
             if persist:
                 _append_message(key, msg)
+            print("[观测] assistant_final " + json.dumps({
+                "round": rnd, "content_len": len(content),
+                "content_preview": content[:500],
+            }, ensure_ascii=False), flush=True)
             return [text(content)]
         msg = {"role": "assistant", "content": raw.get("content")}
         if raw.get("tool_calls"):
@@ -396,7 +400,12 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
             _append_message(key, msg)
         calls = msg.get("tool_calls") or []
         if not calls:
-            return [text((msg.get("content") or "").strip())]
+            content = (msg.get("content") or "").strip()
+            print("[观测] assistant_final " + json.dumps({
+                "round": rnd, "content_len": len(content),
+                "content_preview": content[:500],
+            }, ensure_ascii=False), flush=True)
+            return [text(content)]
         # 本地兜底：只执行首个 call，其余补 tool 回执（兼容端点可能忽略 parallel_tool_calls:false）
         for idx, call in enumerate(calls):
             name, args, call_id = _tool_call_args(call)
@@ -464,6 +473,10 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     final = "工具调用轮次已达上限，请简化请求。"
     if persist:
         _append_message(key, {"role": "assistant", "content": final})
+    print("[观测] assistant_final " + json.dumps({
+        "round": MAX_TOOL_ROUNDS, "content_len": len(final),
+        "content_preview": final,
+    }, ensure_ascii=False), flush=True)
     return [text(final)]
 
 
@@ -973,7 +986,17 @@ def _exec_probe(command, ctx):
         return f"命令解析失败：{exc}"
     if not argv:
         return "（空命令）"
-    return _sandbox_shell(argv, ctx)
+    started = time.time()
+    print("[观测] probe_argv " + json.dumps({
+        "command": str(command or ""), "argv": argv,
+        "profile": str(ctx.get("profile") or ""),
+    }, ensure_ascii=False), flush=True)
+    out = _sandbox_shell(argv, ctx)
+    print("[观测] probe_done " + json.dumps({
+        "command": str(command or ""), "elapsed_ms": int((time.time() - started) * 1000),
+        "output_chars": len(out or ""),
+    }, ensure_ascii=False), flush=True)
+    return out
 
 
 def match_shell(text, ctx):

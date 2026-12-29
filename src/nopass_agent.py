@@ -480,6 +480,10 @@ def _targets(cfg):
     return chain
 
 
+def _llm_obs(event, **fields):
+    print("[观测] " + event + " " + json.dumps(fields, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
 def _call_llm(base, key, model, history, cfg, tools=None):
     """单次调用。返回 (ok, assistant 消息 dict 或错误文本, 是否限流)。"""
     payload = {
@@ -493,26 +497,35 @@ def _call_llm(base, key, model, history, cfg, tools=None):
         payload["parallel_tool_calls"] = False
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     timeout = int(cfg.get("AI_TIMEOUT", "25"))
+    started = time.time()
     resp = requests.post(
         base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
     )
     data = resp.json()
+    _llm_obs("llm_http", model=model, phase="primary", status=resp.status_code,
+             has_tools=tools is not None, elapsed_ms=int((time.time() - started) * 1000))
     # 兼容端点不认 parallel_tool_calls 时单独去掉该字段，保留工具能力
     if resp.status_code == 400 and "parallel_tool_calls" in str(data).lower():
         payload.pop("parallel_tool_calls", None)
+        retry_started = time.time()
         resp = requests.post(
             base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
         )
         data = resp.json()
+        _llm_obs("llm_http", model=model, phase="retry_parallel", status=resp.status_code,
+                 has_tools=tools is not None, elapsed_ms=int((time.time() - retry_started) * 1000))
     # 少量兼容端点不认 tools：显式降级为无工具，并打日志，不静默吞掉工具能力
     if resp.status_code == 400 and tools is not None and "tool" in str(data).lower():
         print(f"[执行层] {model} 不支持 Function calling，降级为无工具调用", flush=True)
         payload.pop("tools", None)
         payload.pop("parallel_tool_calls", None)
+        fallback_started = time.time()
         resp = requests.post(
             base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
         )
         data = resp.json()
+        _llm_obs("llm_http", model=model, phase="fallback_no_tools", status=resp.status_code,
+                 has_tools=False, elapsed_ms=int((time.time() - fallback_started) * 1000))
     # Gemini 等供应商报错时返回 JSON 数组 [{ "error": {...} }]，
     # 不是 OpenAI 的 { "choices": [...] }，必须先判形态，否则真原因会被解析错误盖掉。
     if isinstance(data, list):
@@ -548,12 +561,21 @@ def chat(history, cfg, mock, allow_tools=True):
     quota_msg = ""
     last_err = ""
     for idx, (base, model, key) in enumerate(chain):
+        attempt_started = time.time()
         try:
             ok, out, limited = _call_llm(base, key, model, history, cfg, tools=tools)
             # 限流：短退避重试一次
             if not ok and limited:
                 time.sleep(int(cfg.get("AI_RETRY_DELAY", "3")))
+                retry_started = time.time()
                 ok, out, limited = _call_llm(base, key, model, history, cfg, tools=tools)
+                _llm_obs("llm_attempt", model=model, attempt=idx, has_tools=tools is not None,
+                         ok=ok, limited=limited, elapsed_ms=int((time.time() - retry_started) * 1000),
+                         error=("" if ok else str(out)[:240]))
+            else:
+                _llm_obs("llm_attempt", model=model, attempt=idx, has_tools=tools is not None,
+                         ok=ok, limited=limited, elapsed_ms=int((time.time() - attempt_started) * 1000),
+                         error=("" if ok else str(out)[:240]))
             if ok:
                 return out
             if limited:
@@ -571,6 +593,9 @@ def chat(history, cfg, mock, allow_tools=True):
             if idx < len(chain) - 1:
                 continue
         except Exception as exc:
+            _llm_obs("llm_attempt", model=model, attempt=idx, has_tools=tools is not None,
+                     ok=False, limited=False, elapsed_ms=int((time.time() - attempt_started) * 1000),
+                     error=str(exc)[:240])
             last_err = f"{model}：{exc}"
             if idx < len(chain) - 1:
                 continue
