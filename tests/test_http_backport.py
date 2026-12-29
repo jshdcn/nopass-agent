@@ -338,14 +338,14 @@ WS._put_response_url("c1", resp["events"][0]["response_url"])
 orig_post = WS.requests.post
 WS.requests.post = _fake_post
 try:
-    ok_url, detail_url = WS._send_via_response_url("c1", "回复文本")
+    ok_url = WS.send_text("c1", "回复文本")
 finally:
     WS.requests.post = orig_post
-check("企微 adapter 优先用 response_url 发 markdown",
+check("企微 adapter 直接用 response_url 发 markdown，不经过 deliver",
       ok_url is True and captured.get("url") == "https://example.invalid/response"
       and captured.get("json") == {
           "msgtype": "markdown", "markdown": {"content": "回复文本"}},
-      (ok_url, detail_url, captured))
+      (ok_url, captured))
 
 # deliver 只走企微 adapter 本机端点，由 adapter 决定 response_url 还是长连接
 sock_path = os.path.join(tmp_dir, "wecom.sock")

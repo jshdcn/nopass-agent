@@ -53,10 +53,17 @@ PUSH_SOCK = "/var/lib/nopass-agent/wecom.sock"
 
 
 def send_text(chat_id, text):
-    """发送文本：递交给本机 adapter 端点，由本进程按 response_url 或长连接发送。"""
+    """发送文本：本进程有 response_url 时直接发，否则回退长连接端点。"""
+    via_url = _send_via_response_url(chat_id, text)
+    if via_url is not None and via_url[0]:
+        return True
     ok, detail = deliver(CHANNEL, chat_id, text)
     if not ok:
-        print(f"[企业微信] 发送失败: {detail}", flush=True)
+        if via_url is not None:
+            print(f"[企业微信] 发送失败: {via_url[1]}；长连接回退也失败: {detail}",
+                  flush=True)
+        else:
+            print(f"[企业微信] 发送失败: {detail}", flush=True)
     return ok
 
 
