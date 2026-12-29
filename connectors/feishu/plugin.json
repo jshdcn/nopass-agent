@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "feishu",
+  "displayName": "飞书连接器",
+  "version": "1.0.0",
+  "description": "飞书机器人 HTTP 回调验签、事件归一化与消息/卡片发送",
+  "extensions": {
+    "cn.nopass.plugin": {
+      "type": "connector"
+    }
+  }
+}

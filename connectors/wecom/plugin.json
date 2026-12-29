@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "wecom",
+  "displayName": "企业微信连接器",
+  "version": "1.0.0",
+  "description": "企业微信智能机器人 URL 回调验签解密与回复",
+  "extensions": {
+    "cn.nopass.plugin": {
+      "type": "connector"
+    }
+  }
+}

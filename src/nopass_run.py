@@ -43,7 +43,7 @@ def main(argv):
     from dotenv import load_dotenv
     load_dotenv(ENV_PATH)
     from config import load_profile_config
-    from deliver import deliver
+    from connector_runtime import get_connector_manager
     from orchestrator import push, texts
     from nopass_agent import _load_home
 
@@ -69,7 +69,7 @@ def main(argv):
         print(f"[{stamp}] {name}: 未设置主渠道（发 /sethome），结果仅落日志\n{out}")
         return 1
 
-    ok, detail = deliver(channel, chat_id, out)
+    ok, detail = get_connector_manager().deliver(channel, chat_id, out)
     if ok:
         print(f"[{stamp}] {name}: 已推送{home.get('name') or channel}")
         return 0

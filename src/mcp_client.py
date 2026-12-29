@@ -813,6 +813,42 @@ class MCPClient:
                 return send(self.tools[name])
             raise
 
+    def call_tool_raw(self, name, arguments=None, timeout=None):
+        """调用MCP工具并返回结构化结果；供宿主内部连接器直接使用。"""
+        if not self.connected:
+            self.connect()
+        if name not in self.tools:
+            if not self.tools:
+                self.list_tools(timeout=timeout)
+            if name not in self.tools:
+                raise MCPToolError(f"MCP工具不存在：{self.server_name}/{name}")
+        arguments = {} if arguments is None else arguments
+        if not isinstance(arguments, dict):
+            raise MCPToolError("MCP工具arguments必须是对象")
+        result = self._request(
+            "tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
+        if result.get("resultType", "complete") != "complete":
+            raise MCPTransportError(
+                f"无法识别的MCP resultType：{result.get('resultType')!r}")
+        if result.get("isError"):
+            text = ""
+            content = result.get("content")
+            if isinstance(content, list):
+                text = "\n".join(_format_content_item(item) for item in content)
+            raise MCPToolError(text or f"MCP工具执行失败：{name}")
+        if "structuredContent" in result:
+            return result["structuredContent"]
+        content = result.get("content")
+        if isinstance(content, list) and len(content) == 1:
+            item = content[0]
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = str(item.get("text") or "")
+                try:
+                    return json.loads(text)
+                except ValueError:
+                    return {"text": text}
+        return {"text": _format_tool_result(result)}
+
     def close(self):
         try:
             self.transport.close()

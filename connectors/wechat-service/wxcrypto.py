@@ -1,14 +1,13 @@
-"""微信消息签名与加解密（安全模式），仅依赖已安装的 cryptography。"""
+"""微信服务器消息签名与 AES 加解密。"""
 import base64
 import hashlib
 import os
-import socket
 import struct
 import time
 import xml.etree.ElementTree as ET
 
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 
 class WXBizMsgCrypt:
@@ -37,13 +36,6 @@ class WXBizMsgCrypt:
 
     @staticmethod
     def _unpad(raw):
-        """微信/PKCS#7 去填充。
-
-        微信官方加解密库用的是全块填充：当待填充字节数正好等于块长(16)
-        时会再补一整块，因此填充值可能到 32。cryptography 的
-        PKCS7(128).unpadder() 只接受 1~16，会误报 Invalid padding bytes。
-        这里按最后一个字节的值直接切掉并校验一致性，兼容 1~32。
-        """
         if not raw:
             raise ValueError("空密文")
         n = raw[-1]
@@ -68,7 +60,8 @@ class WXBizMsgCrypt:
 
     def encrypt(self, reply_xml):
         xml_bytes = reply_xml.encode("utf-8")
-        buf = os.urandom(16) + struct.pack("!I", len(xml_bytes)) + xml_bytes + self.app_id.encode("utf-8")
+        buf = (os.urandom(16) + struct.pack("!I", len(xml_bytes)) + xml_bytes
+               + self.app_id.encode("utf-8"))
         padder = padding.PKCS7(128).padder()
         padded = padder.update(buf) + padder.finalize()
         cipher = Cipher(algorithms.AES(self.aes_key), modes.CBC(self.aes_key[:16]))

@@ -15,6 +15,7 @@ from agent_plugins import (
     DEFAULT_PLUGIN_DATA_DIR,
     DEFAULT_PLUGIN_DIR,
     discover_plugins,
+    plugin_type,
 )
 from agent_skills import SkillIndex, build_skill_index
 from mcp_client import MCPBridge
@@ -33,6 +34,7 @@ class PluginRuntime:
         self.registry = registry or default_registry()
         self.timeout = timeout
         self.plugins = {}
+        self.connectors = {}
         self.failures = []
         self.issues = []
         self.skill_index = SkillIndex()
@@ -50,12 +52,15 @@ class PluginRuntime:
                 self.plugin_dir, data_root=self.data_root)
         except Exception as exc:
             plugins, failures = {}, [(self.plugin_dir, f"插件目录无法扫描：{exc}")]
-        self.plugins = plugins
         self.failures.extend(failures)
         for plugin in sorted(plugins.values(), key=lambda item: item.name):
             self.issues.extend(f"{plugin.name}: {msg}" for msg in plugin.issues)
             self._ensure_data_dir(plugin)
-        self.skill_index = build_skill_index(plugins)
+            if plugin_type(plugin) == "connector":
+                self.connectors[plugin.name] = plugin
+            else:
+                self.plugins[plugin.name] = plugin
+        self.skill_index = build_skill_index(self.plugins)
         self.issues.extend(self.skill_index.issues)
         if self.skill_index.skills:
             try:
@@ -66,7 +71,7 @@ class PluginRuntime:
                 self._skill_tool_registered = True
             except ToolRegistrationError as exc:
                 self.issues.append(f"use_skill注册失败：{exc}")
-        self.mcp_bridge.register_plugins(plugins)
+        self.mcp_bridge.register_plugins(self.plugins)
         self.issues.extend(self.mcp_bridge.issues)
         return self
 
@@ -134,7 +139,7 @@ class PluginRuntime:
 
     def describe_status(self, cfg=None):
         lines = []
-        if not self.plugins and not self.failures:
+        if not self.plugins and not self.connectors and not self.failures:
             return ["- 插件: 无"]
         for path, error in self.failures:
             lines.append(
@@ -151,6 +156,11 @@ class PluginRuntime:
             lines.append(
                 f"- 插件 {name} {version}: 技能{len(plugin.skills)}，"
                 f"MCP服务{len(plugin.mcp_servers)}，工具{mcp_tools}{suffix}")
+        for name in sorted(self.connectors):
+            plugin = self.connectors[name]
+            version = plugin.manifest.get("version") or "未标版本"
+            lines.append(
+                f"- 连接器插件 {name} {version}: 仅宿主调用，不暴露给模型")
         if self.issues:
             lines.append(f"- 插件问题: {len(self.issues)}条")
         return lines

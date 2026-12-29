@@ -9,14 +9,14 @@ on:
     paths:
       - "src/**"
       - "packaging/**"
-      - "third_party/**"
+      - "connectors/**"
       - "tests/**"
       - ".github/workflows/build-debs.yml"
   pull_request:
     paths:
       - "src/**"
       - "packaging/**"
-      - "third_party/**"
+      - "connectors/**"
       - "tests/**"
       - ".github/workflows/build-debs.yml"
   workflow_dispatch:
@@ -41,21 +41,18 @@ jobs:
           mkdir -p dist
           NOPASS_SRC="$GITHUB_WORKSPACE/src" \
           NOPASS_OUT="$GITHUB_WORKSPACE/dist" \
-          NOPASS_WHEELS="$RUNNER_TEMP/wheels" \
             python3 packaging/build_debs.py
 
       - name: 安装运行时依赖（apt）
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            python3 python3-dotenv python3-requests python3-aiohttp \
-            python3-websockets python3-pyee python3-cryptography python3-certifi \
-            python3-httpx python3-requests-toolbelt python3-pycryptodome
+            python3 python3-dotenv python3-requests python3-cryptography \
+            python3-certifi
 
-      - name: 实装 deb（dpkg -i，主体先于连接器与插件）
+      - name: 实装 deb（dpkg -i，主体先于插件）
         run: |
           sudo dpkg -i dist/python3-nopass-agent_*.deb
-          sudo dpkg -i dist/*connector-*.deb
           if ls dist/nopass-agent-plugin-*.deb >/dev/null 2>&1; then
             sudo dpkg -i dist/nopass-agent-plugin-*.deb
           fi
@@ -66,10 +63,8 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, feishu_webhook, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime, wxcrypto
-          import lark_oapi.ws.client
-          import dingtalk_stream
-          import aibot
+          import config, nopass_agent, orchestrator, dedup, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime, connector_sdk, connector_runtime, receive, im_host
+          from cryptography.hazmat.primitives.ciphers import Cipher
           print("python", sys.version.split()[0])
           print("自有模块位置:", nopass_agent.__file__)
           assert nopass_agent.__file__.startswith("/opt/nopass-agent/"), "自有模块未从安装布局加载"
@@ -89,7 +84,8 @@ jobs:
               installed.add(p.name)
               print("插件自检通过:", p.name, list(p.skills),
                     list(p.mcp_servers))
-          assert expected == installed, (expected, installed)
+          connectors = {"feishu", "dingtalk", "wecom", "wechat-service"}
+          assert expected | connectors == installed, (expected | connectors, installed)
           print("import 自检通过")
           PY
           command -v nopass-run
@@ -101,6 +97,8 @@ jobs:
           python3 tests/test_adapter_dedup.py
           python3 tests/test_feishu_card.py
           python3 tests/test_feishu_webhook.py
+          python3 tests/test_connector_plugins.py
+          python3 tests/test_receive.py
           python3 tests/test_profile.py
           python3 tests/test_agent_plugins.py
           python3 tests/test_tool_registry.py
@@ -112,17 +110,16 @@ jobs:
           python3 tests/test_wechat_auto_profile.py
           python3 tests/test_profile_memory.py
 
-      - name: 校验上游载荷已就位
+      - name: 校验连接器插件包已就位
         run: |
           set -e
-          feishu=$(dpkg-deb -c dist/python3-nopass-agent-connector-feishu_*.deb)
-          dingtalk=$(dpkg-deb -c dist/python3-nopass-agent-connector-dingtalk_*.deb)
-          wecom=$(dpkg-deb -c dist/python3-nopass-agent-connector-wecom_*.deb)
-          echo "$feishu"   | grep -q 'lark_oapi/ws/client.py' || { echo "飞书包缺 lark_oapi"; exit 1; }
-          echo "$feishu"   | grep -q 'Crypto -> Cryptodome'    || { echo "飞书包缺 Crypto 符号链接"; exit 1; }
-          echo "$dingtalk" | grep -q 'dingtalk_stream/stream.py' || { echo "钉钉包缺 dingtalk_stream"; exit 1; }
-          echo "$wecom"    | grep -q 'aibot/client.py'         || { echo "企微包缺 aibot"; exit 1; }
-          echo "上游载荷校验通过"
+          for c in feishu dingtalk wecom wechat-service; do
+            content=$(dpkg-deb -c dist/nopass-agent-plugin-${c}_*.deb)
+            echo "$content" | grep -q '/plugin.json' || { echo "${c} 缺 plugin.json"; exit 1; }
+            echo "$content" | grep -q '/mcp.json' || { echo "${c} 缺 mcp.json"; exit 1; }
+            echo "$content" | grep -q '/server.py' || { echo "${c} 缺 server.py"; exit 1; }
+          done
+          echo "连接器插件包校验通过"
 
       - name: 校验 systemd unit 已随包就位
         run: |
@@ -131,7 +128,7 @@ jobs:
           for f in dist/*.deb; do
             all="$all$(dpkg-deb -c "$f")"$'\n'
           done
-          for u in nopass-agent.service nopass-agent-dingtalk.service nopass-agent-feishu.service nopass-agent-wechat-service.service; do
+          for u in nopass-agent.service; do
             echo "$all" | grep -q "lib/systemd/system/$u" || { echo "缺少 unit: $u"; exit 1; }
             echo "ok: $u"
           done

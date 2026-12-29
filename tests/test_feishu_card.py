@@ -1,27 +1,12 @@
-"""飞书确认卡片的离线回归：纯函数，不连任何渠道、不依赖 SDK。"""
+"""飞书确认卡片构造与回传解析回归（连接器插件协议层）。"""
 import json
 import os
 import sys
-import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# 实装后自有代码在 /opt/nopass-agent；CI 先 dpkg -i 再跑测试，优先从安装布局导入，
-# 本地未安装时回退到仓库 src/。
-INSTALLED = "/opt/nopass-agent"
-if os.path.isfile(os.path.join(INSTALLED, "orchestrator.py")):
-    SRC = INSTALLED
-else:
-    SRC = os.path.join(os.path.dirname(HERE), "src")
-    if not os.path.isdir(SRC):
-        SRC = HERE
+SRC = os.path.join(os.path.dirname(HERE), "connectors", "feishu")
 sys.path.insert(0, SRC)
-
-if "config" not in sys.modules:
-    _stub = types.ModuleType("config")
-    _stub.load_config = lambda: {}
-    sys.modules["config"] = _stub
-
-import feishu_card as C
+import protocol as C  # noqa: E402
 
 ok = 0
 bad = []
@@ -58,32 +43,34 @@ check("no 按钮带 accept=no", actions[1]["value"] == {"pid": "abc123", "accept
 check("按钮 value 不含命令正文",
       all("echo" not in json.dumps(b["value"]) for b in actions), actions)
 
-print("== 回传解析：dict value ==")
-class Ev:
-    def __init__(self, value):
-        self.action = types.SimpleNamespace(value=value)
+print("== 回传解析 ==")
 
-def evt(value):
-    return types.SimpleNamespace(event=Ev(value))
 
-pid, accept = C.parse_card_action(evt({"pid": "abc123", "accept": "yes"}))
-check("yes 解析为 (pid, True)", pid == "abc123" and accept is True, (pid, accept))
-pid, accept = C.parse_card_action(evt({"pid": "abc123", "accept": "no"}))
-check("no 解析为 (pid, False)", pid == "abc123" and accept is False, (pid, accept))
+def payload(value):
+    return {
+        "event": {
+            "operator": {"open_id": "ou_1"},
+            "action": {"value": value},
+            "context": {"open_chat_id": "oc_1"},
+        }
+    }
 
-print("== 回传解析：JSON 字符串 value ==")
-pid, accept = C.parse_card_action(evt('{"pid": "xyz", "accept": "yes"}'))
-check("字符串 value 可解析", pid == "xyz" and accept is True, (pid, accept))
 
-print("== 回传解析：异常输入 ==")
+got = C.card_action(payload({"pid": "abc123", "accept": "yes"}))
+check("yes 解析", got and got["pid"] == "abc123" and got["accept"] is True, got)
+got = C.card_action(payload({"pid": "abc123", "accept": "no"}))
+check("no 解析", got and got["pid"] == "abc123" and got["accept"] is False, got)
+got = C.card_action(payload('{"pid": "xyz", "accept": "yes"}'))
+check("字符串 value 可解析", got and got["pid"] == "xyz" and got["accept"] is True, got)
+
 for name, val in [
     ("空 value", None),
     ("无 pid", {"accept": "yes"}),
     ("pid 非字符串", {"pid": 123, "accept": "yes"}),
     ("坏 JSON 字符串", "{bad"),
 ]:
-    got = C.parse_card_action(evt(val))
-    check(name + " 返回 (None, False)", got == (None, False), got)
+    got = C.card_action(payload(val))
+    check(name + " 返回 None", got is None, got)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")

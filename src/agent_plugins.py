@@ -73,6 +73,19 @@ class Plugin:
     warnings: list = field(default_factory=list)
 
 
+NOPASS_EXTENSION = "cn.nopass.plugin"
+
+
+def plugin_type(plugin):
+    """读取 plugin.json 的 NoPass 扩展类型；普通插件返回空串。"""
+    extensions = (plugin.manifest.get("extensions") or {}) \
+        if isinstance(plugin, Plugin) else (plugin or {})
+    item = extensions.get(NOPASS_EXTENSION)
+    if not isinstance(item, dict):
+        return ""
+    return str(item.get("type") or "").strip().lower()
+
+
 def _is_within(root, path):
     root_real = os.path.realpath(root)
     target_real = os.path.realpath(path)
