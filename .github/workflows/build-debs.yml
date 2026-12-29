@@ -98,6 +98,7 @@ jobs:
           python3 tests/test_feishu_card.py
           python3 tests/test_feishu_webhook.py
           python3 tests/test_connector_plugins.py
+          python3 tests/test_receive.py
           python3 tests/test_profile.py
           python3 tests/test_agent_plugins.py
           python3 tests/test_tool_registry.py

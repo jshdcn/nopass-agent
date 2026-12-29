@@ -135,6 +135,7 @@ Hooks排在后续版本。
   `/lark=feishu,/dingtalk=dingtalk,/wecom=wecom,/wechat=wechat-service`。
   反向代理把四个路径转到该端口即可。宿主收到请求后调用连接器插件的 `verify_inbound`，
   按插件返回的 status/headers/body 立即 ACK，再把 events 投入后台队列。
+  未安装的连接器不会注册对应路由，请求直接返回 404；安装或卸载连接器插件后重启宿主生效。
 - **飞书**：`/etc/nopass-agent/plugins/feishu/env` 配 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、
   `FEISHU_ENCRYPT_KEY`、`FEISHU_VERIFICATION_TOKEN`（可选）；无长连接模式。
 - **钉钉**：`/etc/nopass-agent/plugins/dingtalk/env` 配 `DINGTALK_CLIENT_ID`、

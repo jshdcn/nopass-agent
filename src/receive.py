@@ -14,6 +14,36 @@ MAX_BODY = 2 * 1024 * 1024
 log = logging.getLogger("nopass.receive")
 
 
+def normalize_path(path):
+    """路由路径统一成无尾部斜杠的形式；根路径保留 /。"""
+    value = "/" + str(path or "").strip().lstrip("/").rstrip("/")
+    return value or "/"
+
+
+def filter_routes(routes, manager):
+    """只保留已安装连接器对应的路由。
+
+    未安装连接器的路径不注册、请求返回 404，避免回调一直打到宿主再报 500
+    导致平台无限重试。连接器装卸后重启宿主生效。
+    """
+    check_installed = hasattr(manager, "names")
+    names = set()
+    if check_installed:
+        try:
+            names = set(manager.names())
+        except Exception:
+            check_installed = False
+    active = {}
+    for path, connector in (routes or {}).items():
+        normalized = normalize_path(path)
+        if check_installed and connector not in names:
+            log.warning("跳过未安装连接器的入站路由 path=%s connector=%s",
+                        normalized, connector)
+            continue
+        active[normalized] = connector
+    return active
+
+
 class ReceiveHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -22,7 +52,10 @@ class ReceiveHTTPServer(ThreadingHTTPServer):
         super().__init__(address, ReceiveHandler)
         self.manager = manager
         self.dispatcher = dispatcher
-        self.routes = dict(routes or {})
+        self.routes = {
+            normalize_path(path): connector
+            for path, connector in (routes or {}).items()
+        }
 
 
 class ReceiveHandler(BaseHTTPRequestHandler):
@@ -48,28 +81,41 @@ class ReceiveHandler(BaseHTTPRequestHandler):
                 self.send_header(str(key), str(value))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        if body:
+        if body and self.command.upper() != "HEAD":
             self.wfile.write(body)
 
     def _handle(self):
         parsed = urlparse(self.path)
-        path = parsed.path or "/"
+        path = normalize_path(parsed.path or "/")
+        method = self.command.upper()
         if path == "/health":
+            if method not in ("GET", "HEAD"):
+                self._write(405, "method not allowed")
+                return
             self._write(200, "ok")
             return
         connector = self.server.routes.get(path)
         if not connector:
             self._write(404, "not found")
             return
-        method = self.command.upper()
+        manager = self.server.manager
+        if hasattr(manager, "names"):
+            try:
+                if connector not in set(manager.names()):
+                    self._write(404, "not found")
+                    return
+            except Exception:
+                pass
         raw = b""
         if method == "POST":
             try:
                 length = int(self.headers.get("Content-Length", "0") or "0")
             except ValueError:
+                self.close_connection = True
                 self._write(400, "bad content-length")
                 return
             if length < 0 or length > MAX_BODY:
+                self.close_connection = True
                 self._write(413, "payload too large")
                 return
             raw = self.rfile.read(length) if length else b""
@@ -84,16 +130,21 @@ class ReceiveHandler(BaseHTTPRequestHandler):
             "body_b64": base64.b64encode(raw).decode("ascii"),
         }
         try:
-            result = self.server.manager.verify_inbound(connector, request)
+            result = manager.verify_inbound(connector, request)
         except Exception as exc:
             log.error("连接器验签失败 connector=%s: %s", connector, exc)
             self._write(500, "connector error")
             return
         headers = {str(k): v for k, v in (result.get("headers") or {}).items()}
-        if result.get("body_b64"):
-            body = base64.b64decode(result["body_b64"])
-        else:
-            body = result.get("body") or ""
+        try:
+            if result.get("body_b64"):
+                body = base64.b64decode(result["body_b64"])
+            else:
+                body = result.get("body") or ""
+        except Exception as exc:
+            log.error("连接器响应体非法 connector=%s: %s", connector, exc)
+            self._write(500, "connector error")
+            return
         try:
             self._write(result.get("status", 200), body, headers)
             self.wfile.flush()
@@ -108,7 +159,19 @@ class ReceiveHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._handle()
 
+    def do_HEAD(self):
+        self._handle()
+
     def do_POST(self):
+        self._handle()
+
+    def do_PUT(self):
+        self._handle()
+
+    def do_DELETE(self):
+        self._handle()
+
+    def do_PATCH(self):
         self._handle()
 
 

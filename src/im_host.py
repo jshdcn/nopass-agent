@@ -21,7 +21,7 @@ from dedup import make_seen
 from deliver import deliver, deliver_action
 from orchestrator import on_choice, purge_session, respond
 from profile_memory import clear_profile_memory
-from receive import make_server
+from receive import filter_routes, make_server
 
 log = logging.getLogger("nopass.im_host")
 
@@ -234,7 +234,7 @@ def main():
 
     host = os.environ.get("NOPASS_RECEIVE_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.environ.get("NOPASS_RECEIVE_PORT", "9000") or "9000")
-    routes = parse_routes()
+    routes = filter_routes(parse_routes(), manager)
     server = make_server((host, port), manager, enqueue, routes)
     log.info("统一入站启动 %s:%s routes=%s", host, port, routes)
     try:
