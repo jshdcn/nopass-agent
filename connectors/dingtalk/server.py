@@ -44,7 +44,7 @@ def _verify_sign(headers):
         return False
     digest = hmac.new(
         secret.encode("utf-8"),
-        f"{timestamp}\n".encode("utf-8"),
+        f"{timestamp}\n{secret}".encode("utf-8"),
         hashlib.sha256,
     ).digest()
     return hmac.compare_digest(base64.b64encode(digest).decode("ascii"), sign)

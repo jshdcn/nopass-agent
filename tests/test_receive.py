@@ -96,7 +96,7 @@ ding_body = json.dumps({
 }, ensure_ascii=False).encode("utf-8")
 ts = str(int(time.time() * 1000))
 ding_sign = base64.b64encode(hmac.new(
-    b"ding_sec", f"{ts}\n".encode("utf-8"), hashlib.sha256).digest()).decode()
+    b"ding_sec", f"{ts}\nding_sec".encode("utf-8"), hashlib.sha256).digest()).decode()
 resp = manager.verify_inbound("dingtalk", {
     "method": "POST", "path": "/dingtalk", "query": {},
     "headers": {"timestamp": ts, "sign": ding_sign},
@@ -113,6 +113,14 @@ resp = manager.verify_inbound("dingtalk", {
     "body_b64": base64.b64encode(ding_body).decode(),
 })
 check("钉钉错误签名被拒", resp["status"] == 403, resp)
+old_sign = base64.b64encode(hmac.new(
+    b"ding_sec", f"{ts}\n".encode("utf-8"), hashlib.sha256).digest()).decode()
+resp = manager.verify_inbound("dingtalk", {
+    "method": "POST", "path": "/dingtalk", "query": {},
+    "headers": {"timestamp": ts, "sign": old_sign},
+    "body_b64": base64.b64encode(ding_body).decode(),
+})
+check("钉钉少拼 appSecret 的旧签名被拒", resp["status"] == 403, resp)
 
 # 微信服务号
 wxcrypt = WXBizMsgCrypt("wxtok", AES_KEY, "wx_test")
