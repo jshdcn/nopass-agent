@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "dingtalk",
+  "displayName": "钉钉连接器",
+  "version": "1.0.0",
+  "description": "钉钉机器人 HTTP 回调验签、事件归一化与单聊消息发送",
+  "extensions": {
+    "cn.nopass.plugin": {
+      "type": "connector"
+    }
+  }
+}

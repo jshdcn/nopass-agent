@@ -195,6 +195,7 @@ check("外部存储未实现 clear 时返回 False",
       O.purge_session(pid_a, "微信服务号", "openid_A") is False)
 
 print("== 回调加解密 ==")
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "connectors", "wechat-service"))
 from wxcrypto import WXBizMsgCrypt
 
 aes_key = base64.b64encode(os.urandom(32)).decode()[:-1]
@@ -234,10 +235,10 @@ bd = importlib.util.module_from_spec(spec)
 try:
     spec.loader.exec_module(bd)
     names = [j["name"] for j in bd.JOBS]
-    check("BASE_VER 为 0.3.0", bd.BASE_VER == "0.3.0", bd.BASE_VER)
-    check("打包清单含 connector-wechat-service 及其 unit",
-          "python3-nopass-agent-connector-wechat-service" in names
-          and "nopass-agent-wechat-service.service" in
+    check("BASE_VER 为 1.0.0", bd.BASE_VER == "1.0.0", bd.BASE_VER)
+    check("打包清单只含宿主主体与统一入站unit",
+          names == ["python3-nopass-agent"]
+          and "nopass-agent.service" in
           [u for j in bd.JOBS for u in (j.get("units") or {})], names)
 except Exception as exc:
     check("打包清单可加载", False, repr(exc))

@@ -88,13 +88,9 @@ CLEAR_MEMORY_WORDS = ("清除记忆", "清除长期记忆", "清空记忆", "忘
 
 DEB_OUT = "/var/lib/nopass-agent/debs"
 CORE_PKG = "python3-nopass-agent"
-CONNECTOR_PKGS = (
-    "python3-nopass-agent-connector-wecom",
-    "python3-nopass-agent-connector-dingtalk",
-    "python3-nopass-agent-connector-feishu",
-    "python3-nopass-agent-connector-wechat-service",
-)
-DEB_PKGS = (CORE_PKG,) + CONNECTOR_PKGS
+# 1.0 起连接器也是标准插件包（nopass-agent-plugin-*），不再有独立连接器 deb。
+CONNECTOR_PKGS = ()
+DEB_PKGS = (CORE_PKG,)
 # /update 双通道，由公共 env 的 UPDATE_CHANNEL 指定（默认 release）：
 # - release：从 GitHub Release 拉已构建包，主体 + 已安装连接器的 <包名>_<版本>_all.deb
 #   与 SHA256SUMS 同在一份 Release 上，缺一个就不装，校验摘要后安装；
@@ -1016,11 +1012,9 @@ def cmd_sethome(ctx):
 
 def cmd_status(ctx=None):
     lines = ["【运行状态】"]
-    for cn, name in (("企微", "nopass-agent"), ("钉钉", "nopass-agent-dingtalk"),
-                     ("飞书", "nopass-agent-feishu"),
-                     ("微信服务号", "nopass-agent-wechat-service")):
-        r = subprocess.run(["systemctl", "is-active", name], capture_output=True, text=True)
-        lines.append(f"- {cn}服务: {r.stdout.strip()}")
+    r = subprocess.run(["systemctl", "is-active", "nopass-agent"],
+                       capture_output=True, text=True)
+    lines.append(f"- 宿主服务: {r.stdout.strip()}")
     r = subprocess.run(
         ["dpkg-query", "-W", "-f=${Version}", "python3-nopass-agent"],
         capture_output=True, text=True,
@@ -1177,8 +1171,8 @@ def _plugin_versions(installed):
 
 
 def _target_core_pkgs(installed):
-    """主体总是升级；连接器只升级本机已经安装的。"""
-    return [CORE_PKG] + [pkg for pkg in CONNECTOR_PKGS if pkg in installed]
+    """主体总是升级；连接器插件由 _plugin_versions 统一走插件升级路径。"""
+    return [CORE_PKG]
 
 
 def _pick_plugin_assets(release, installed, host_arch=""):
@@ -1256,8 +1250,7 @@ def _install_debs(paths, out, allow_downgrades=False):
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。
     _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu "
-             "nopass-agent-wechat-service) >/dev/null 2>&1 &")
+             "nopass-agent) >/dev/null 2>&1 &")
     out.append("服务将在 5 秒后重启（本条消息先送达）")
     return None
 

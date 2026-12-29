@@ -2,7 +2,7 @@
 # Copy to /etc/nopass-agent/profiles.map. One entry per line: channel bot_id uid profile
 #   channel  feishu / dingtalk / wecom / wechat-service
 #   bot_id   Channel credential: Feishu FEISHU_APP_ID, DingTalk DINGTALK_CLIENT_ID,
-#            WeCom WECHAT_BOT_ID, WeChat service account WECHAT_SERVICE_APP_ID
+#            WeCom 回调报文 aibotid 或 WECOM_BOT_ID, WeChat service account WECHAT_SERVICE_APP_ID
 #   uid      User ID: Feishu open_id, WeCom userid, WeChat service account openid;
 #            for DingTalk use <senderCorpId>:<senderStaffId>
 #            (staffId alone is not unique across organizations)
@@ -18,7 +18,7 @@ feishu cli_aaCHANGE_ME ou_CHANGE_ME hand
 dingtalk dinguaCHANGE_ME dingaCHANGE_ME:0138CHANGE_ME hand
 
 # WeCom
-wecom WECHAT_BOT_ID CHANGE_ME_USERID hand
+wecom WECOM_BOT_ID CHANGE_ME_USERID hand
 
 # WeChat service account: bot_id = WECHAT_SERVICE_APP_ID
 # wechat-service WECHAT_SERVICE_APP_ID CHANGE_ME_OPENID hand

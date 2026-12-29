@@ -839,24 +839,26 @@ check("SHA256SUMS 解析：跳过坏行、剥 * 前缀、只留文件名",
       set(parsed) == {"python3-nopass-agent_0.1.0-1_all.deb",
                       "python3-nopass-agent-connector-wecom_0.1.0-1_all.deb"}, parsed)
 
-# 包名互为前缀：连接器名必须归到各自包，不能被主体包吃掉；老固定名与无关文件不入选
+# 1.0 起连接器是插件包，核心资产挑选只认主体，不把连接器插件当核心包
 picked = O._pick_assets(_release(
-    _names() + ["python3-nopass-agent_all.deb", "README.md"]
+    _names() + [
+        f"nopass-agent-plugin-feishu_{_VER}_all.deb",
+        "python3-nopass-agent_all.deb", "README.md",
+    ]
 ))
-check("资产挑选：四个版本名各归各包，前缀不串、老固定名不认",
+check("资产挑选：只认主体包，连接器插件与老固定名不混入",
       set(picked) == set(O.DEB_PKGS) | {O.RELEASE_SUMS}
-      and picked["python3-nopass-agent"][0] == f"python3-nopass-agent_{_VER}_all.deb"
-      and picked["python3-nopass-agent-connector-wecom"][0]
-      == f"python3-nopass-agent-connector-wecom_{_VER}_all.deb", sorted(picked))
+      and picked["python3-nopass-agent"][0]
+      == f"python3-nopass-agent_{_VER}_all.deb", sorted(picked))
 
 calls = _patch(_release(_names()[:-1]))
 r = O.cmd_update()
 check("缺 SHA256SUMS 时中止且不调用 apt",
       "缺少资产" in r and not _apt_calls(calls), r)
 
-calls = _patch(_release([n for n in _names() if "wecom" not in n]))
+calls = _patch(_release([n for n in _names() if not n.startswith("python3-nopass-agent_")]))
 r = O.cmd_update()
-check("缺连接器包时中止且不调用 apt",
+check("缺主体包时中止且不调用 apt",
       "缺少资产" in r and not _apt_calls(calls), r)
 
 bad_sum = {f"python3-nopass-agent_{_VER}_all.deb": "f" * 64}
@@ -901,38 +903,42 @@ check("UPDATE_CHANNEL 非法时明确报错且不访问网络、不执行任何�
 
 print()
 print()
-print("== /update 只升级已安装连接器")
+print("== /update 只升级已安装连接器插件")
 _CORE = "python3-nopass-agent"
-_WECOM = "python3-nopass-agent-connector-wecom"
-_DINGTALK = "python3-nopass-agent-connector-dingtalk"
-_FEISHU = "python3-nopass-agent-connector-feishu"
-_INST_SUBSET = {_CORE: _VER, _FEISHU: _VER}
+_FEISHU = "nopass-agent-plugin-feishu"
+_WECOM = "nopass-agent-plugin-wecom"
+_DINGTALK = "nopass-agent-plugin-dingtalk"
+_OLD = "0.9.0"
 
-calls = _patch(_release(_names()), installed_pkgs=_INST_SUBSET)
+
+def _plug_names(*names, ver=_VER):
+    return [f"{n}_{ver}_all.deb" for n in names]
+
+
+_INST_SUBSET = {_CORE: _VER, _FEISHU: _OLD}
+
+calls = _patch(
+    _release(_names() + _plug_names(_FEISHU, _WECOM)),
+    installed_plugins=_INST_SUBSET,
+)
 r = O.cmd_update()
 apt = _apt_calls(calls)
-check("只安装主体和已安装连接器，未安装连接器不装",
+check("只升级已安装连接器插件，未安装的不装",
       len(apt) == 1
       and f"{_CORE}_{_VER}_all.deb" in apt[0]
       and f"{_FEISHU}_{_VER}_all.deb" in apt[0]
       and _WECOM not in apt[0] and _DINGTALK not in apt[0]
       and "已下载并校验 2 个包" in r, r)
 
-sub_names = [f"{_CORE}_{_VER}_all.deb", f"{_FEISHU}_{_VER}_all.deb",
-             O.RELEASE_SUMS]
-calls = _patch(_release(sub_names), installed_pkgs=_INST_SUBSET)
+calls = _patch(
+    _release(_names()),
+    installed_plugins=_INST_SUBSET,
+)
 r = O.cmd_update()
 apt = _apt_calls(calls)
-check("Release 不带未安装连接器资产也能正常更新",
-      len(apt) == 1 and f"{_FEISHU}_{_VER}_all.deb" in apt[0]
-      and "缺少资产" not in r, r)
-
-missing_installed = [f"{_CORE}_{_VER}_all.deb", f"{_WECOM}_{_VER}_all.deb",
-                     O.RELEASE_SUMS]
-calls = _patch(_release(missing_installed), installed_pkgs=_INST_SUBSET)
-r = O.cmd_update()
-check("已安装连接器缺资产时中止，不落盘不动系统",
-      "缺少资产" in r and _FEISHU in r and not _apt_calls(calls), r)
+check("已安装连接器插件缺资产时核心照常升级，插件保持不动",
+      len(apt) == 1 and f"{_CORE}_{_VER}_all.deb" in apt[0]
+      and _FEISHU not in apt[0] and "缺少资产" not in r, r)
 
 print()
 print("== /update 一并升级已安装插件，不安装未安装插件")
@@ -1090,10 +1096,13 @@ def _fake_develop_plugin_run(cmd, timeout=None):
         for pkg in O.DEB_PKGS:
             with open(os.path.join(dest, f"{pkg}_{_VER}_all.deb"), "w") as fh:
                 fh.write("fake")
-        for pkg in (_PLUG, _OTHER):
+        for pkg in (_FEISHU, _WECOM, _PLUG, _OTHER):
             with open(os.path.join(dest, f"{pkg}_1.2.0_all.deb"), "w") as fh:
                 fh.write("fake")
-        return _FakeRun(0, "四包 + 2 个插件包全部完成\n", "")
+        for pkg in O.DEB_PKGS:
+            with open(os.path.join(dest, f"{pkg}_{_VER}_all.deb"), "w") as fh:
+                fh.write("fake")
+        return _FakeRun(0, "主体 + 连接器 + 2 个插件包全部完成\n", "")
     if cmd.startswith("dpkg-query"):
         if "nopass-agent-plugin-*" in cmd:
             return _FakeRun(
@@ -1113,7 +1122,7 @@ dev_plugin_apt = [c for c in _dcalls["run"] if "apt-get install" in c]
 check("develop 通道只升级已安装连接器与插件，未安装的不装",
       len(dev_plugin_apt) == 1
       and f"{_CORE}_{_VER}_all.deb" in dev_plugin_apt[0]
-      and f"{_FEISHU}_{_VER}_all.deb" in dev_plugin_apt[0]
+      and f"{_FEISHU}_1.2.0_all.deb" in dev_plugin_apt[0]
       and _WECOM not in dev_plugin_apt[0] and _DINGTALK not in dev_plugin_apt[0]
       and f"{_PLUG}_1.2.0_all.deb" in dev_plugin_apt[0]
       and _OTHER not in dev_plugin_apt[0]

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "wechat-service",
+  "displayName": "微信服务号连接器",
+  "version": "1.0.0",
+  "description": "微信服务号 HTTP 回调验签解密、事件归一化与客服消息发送",
+  "extensions": {
+    "cn.nopass.plugin": {
+      "type": "connector"
+    }
+  }
+}

@@ -1,44 +1,32 @@
 #!/usr/bin/env python3
-"""nopass-agent 五包打包器：主体 1 + 连接器 4。
+"""nopass-agent 1.0 两层打包器：主体 1 + 连接器插件 4 + 上游插件。
 
 只打包，不安装，全程不调用 pip / apt install：
-  - 三个上游 SDK 以其官方发布物（wheel）原样取用：按 sha256 校验后解包，
-    直接铺进对应连接器的 /usr/lib/python3/dist-packages，包体自带、部署机
-    不需要联网也不需要 pip。
-  - Depends 只写 Ubuntu 仓库里真实存在的 python3-* 包名，不再出现自造包名。
-
-上游 SDK 的版本、来源 URL 与 sha256 记在 nopass-agent/third_party/README.md；
-换版本时同步改下面的 THIRD_PARTY 表，校验不通过会直接失败。
+  - 主体 python3-nopass-agent 只包含宿主代码，依赖 Ubuntu 仓库的 python3-* 包；
+  - connectors/ 下每个带 plugin.json 的连接器打成标准插件 deb
+    nopass-agent-plugin-<name>_<版本>_all.deb，内含 connector stdio MCP Server；
+  - packaging/plugins.json 列出的普通插件由 upstream_plugin.py 打成插件 deb。
 
 环境变量：
   NOPASS_SRC     源码目录，默认 /opt/nopass-agent；从仓库打包时指到 ./src
   NOPASS_OUT     产物目录，默认 /tmp
-  NOPASS_WHEELS  上游 wheel 缓存目录，默认 <本脚本>/../third_party
-  NOPASS_VER     显式指定正式版本号（如 0.1.0-2）；缺省走开发快照号
+  NOPASS_VER     显式指定正式版本号（如 1.0.0-1）；缺省走开发快照号
                  BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希，低于即将发布的 BASE_VER 且高于
                  上一个正式版，保证后打的快照号更大、可回溯提交
   NOPASS_PLUGIN_LIST 可选插件打包清单，默认 packaging/plugins.json；
                  每项记录插件名、上游Release仓库/tag/资产/sha256，
                  逐项校验摘要并产出 nopass-agent-plugin-*.deb
   NOPASS_PLUGIN_CACHE_DIR 可选上游插件zip缓存目录，存在与asset同名的文件时直接使用
-
-已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
-16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
-WebSocketClientProtocol 仍在、仅抛 DeprecationWarning；真实握手与重连未验证。
 """
 import datetime
-import glob
-import hashlib
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
-import zipfile
 
 # 当前上游基线版本；同一个上游重打（打包修复、上游未变）时只增修订号。
-BASE_VER = "0.3.0"
+BASE_VER = "1.0.0"
 
 
 def _git_shortsha():
@@ -69,12 +57,7 @@ VERSION = os.environ.get("NOPASS_VER", "").strip() or _snapshot_version()
 SRC = os.environ.get("NOPASS_SRC", "/opt/nopass-agent")
 OPT = "/opt/nopass-agent"
 SYS = "/usr/lib/systemd/system"
-DIST = "/usr/lib/python3/dist-packages"
 OUT = os.environ.get("NOPASS_OUT", "/tmp")
-WHEELS = os.path.abspath(os.environ.get(
-    "NOPASS_WHEELS",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "third_party"),
-))
 # 配置样例（env / profiles.map / profile.env 模板），随主体包铺到 doc/examples
 EXAMPLES = os.path.abspath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), os.pardir, "examples"
@@ -86,34 +69,6 @@ WORK = tempfile.mkdtemp(
     prefix="nopass-build-",
     dir=os.environ.get("NOPASS_WORK_DIR") or "/var/tmp",
 )
-
-# 上游 SDK：官方发布物原样取用，只校验、不改代码
-THIRD_PARTY = {
-    "lark_oapi": {
-        "wheel": "lark_oapi-1.7.1-py3-none-any.whl",
-        "sha256": "16945576a8c783a10e50911c00e421c1212fde3a76b2c2a6a4879b8606c1af8f",
-        "url": ("https://files.pythonhosted.org/packages/a5/32/"
-                "3650ba9230ade1245fa8d6021c9fe8febd27c9b5fdec78ffa465dbbc962e/"
-                "lark_oapi-1.7.1-py3-none-any.whl"),
-        "upstream": "lark-oapi 1.7.1 (飞书官方 larksuite/oapi-sdk-python, MIT)",
-    },
-    "dingtalk_stream": {
-        "wheel": "dingtalk_stream-0.24.3-py3-none-any.whl",
-        "sha256": "2160403656985962878bf60cdf5adf41619f21067348e06f07a7c7eebf5943ad",
-        "url": ("https://files.pythonhosted.org/packages/4c/44/"
-                "102dede3f371277598df6aa9725b82e3add068c729333c7a5dbc12764579/"
-                "dingtalk_stream-0.24.3-py3-none-any.whl"),
-        "upstream": "dingtalk-stream 0.24.3 (钉钉官方 open-dingtalk/dingtalk-stream-sdk-python, MIT)",
-    },
-    "wecom_aibot": {
-        "wheel": "wecom_aibot_python_sdk-1.0.2-py3-none-any.whl",
-        "sha256": "03df207c72021157506647cd9f4ee51b865a7f37d3b5df7f7af1b1c7e677db84",
-        "url": ("https://files.pythonhosted.org/packages/ee/39/"
-                "f2fab475f15d5bf596c4fa998ddd321b1400bcc6ae2e73d3e935db939379/"
-                "wecom_aibot_python_sdk-1.0.2-py3-none-any.whl"),
-        "upstream": "wecom-aibot-python-sdk 1.0.2 (企业微信智能机器人长连接 SDK, MIT)",
-    },
-}
 
 UNIT_TEMPLATE = """[Unit]
 Description=nopass-agent ({desc})
@@ -134,13 +89,17 @@ WantedBy=multi-user.target
 JOBS = [
     {
         "name": "python3-nopass-agent",
-        "deps": "python3, python3-dotenv, python3-requests",
-        "desc": "nopass-agent core (chat + /sys commands + cron runner)",
+        "deps": ("python3, python3-dotenv, python3-requests, "
+                 "python3-cryptography"),
+        "desc": "nopass-agent host (HTTP receive + orchestration + cron runner)",
         "files": ["nopass_agent.py", "config.py", "nopass_run.py", "deliver.py",
-                  "orchestrator.py", "dedup.py", "agent_plugins.py", "tool_registry.py",
-                  "mcp_client.py", "agent_skills.py", "plugin_runtime.py",
-                  "profile_memory.py"],
-        "units": {},
+                  "connector_sdk.py", "connector_runtime.py", "receive.py",
+                  "im_host.py", "orchestrator.py", "dedup.py",
+                  "agent_plugins.py", "tool_registry.py", "mcp_client.py",
+                  "agent_skills.py", "plugin_runtime.py", "profile_memory.py"],
+        "units": {"nopass-agent.service": UNIT_TEMPLATE.format(
+            desc="HTTP receive + orchestration host", opt=OPT,
+            script="im_host.py")},
         "examples": True,
         "bins": {"/usr/bin/nopass-run": (
             "#!/usr/bin/python3\n"
@@ -150,133 +109,7 @@ JOBS = [
             "sys.exit(main(sys.argv[1:]))\n"
         )},
     },
-    {
-        "name": "python3-nopass-agent-connector-wecom",
-        "deps": ("python3-nopass-agent (= {ver}), python3-aiohttp, "
-                 "python3-websockets, python3-pyee, python3-cryptography, "
-                 "python3-certifi, python3-dotenv"),
-        "desc": "WeCom AIBot long-connection adapter (vendored aibot)",
-        "files": ["wecom_aibot_server.py"],
-        "units": {"nopass-agent.service": UNIT_TEMPLATE.format(
-            desc="WeCom aibot long connection", opt=OPT, script="wecom_aibot_server.py")},
-        "vendor": ["wecom_aibot"],
-    },
-    {
-        "name": "python3-nopass-agent-connector-dingtalk",
-        "deps": ("python3-nopass-agent (= {ver}), python3-aiohttp, "
-                 "python3-websockets, python3-requests, python3-dotenv"),
-        "desc": "DingTalk Stream adapter (vendored dingtalk_stream)",
-        "files": ["dingtalk_stream_server.py"],
-        "units": {"nopass-agent-dingtalk.service": UNIT_TEMPLATE.format(
-            desc="DingTalk Stream bot", opt=OPT, script="dingtalk_stream_server.py")},
-        "vendor": ["dingtalk_stream"],
-    },
-    {
-        "name": "python3-nopass-agent-connector-feishu",
-        "deps": ("python3-nopass-agent (= {ver}), python3-httpx, "
-                 "python3-requests, python3-requests-toolbelt, "
-                 "python3-pycryptodome, python3-cryptography, "
-                 "python3-websockets, python3-dotenv"),
-        "desc": "Feishu connector (WebSocket / Webhook, vendored lark_oapi)",
-        "files": ["feishu_ws_server.py", "feishu_card.py", "feishu_webhook.py"],
-        "units": {"nopass-agent-feishu.service": UNIT_TEMPLATE.format(
-            desc="Feishu long connection", opt=OPT, script="feishu_ws_server.py")},
-        "vendor": ["lark_oapi"],
-        # lark_oapi/core/utils/decryptor.py 硬写 from Crypto.Cipher import AES，
-        # 而 Debian/Ubuntu 的 python3-pycryptodome 只提供 Cryptodome 命名空间。
-        # 一个相对符号链接即可，不改上游一行代码。
-        "symlinks": {f"{DIST}/Crypto": "Cryptodome"},
-    },
-    {
-        "name": "python3-nopass-agent-connector-wechat-service",
-        "deps": ("python3-nopass-agent (= {ver}), python3-requests, "
-                 "python3-cryptography, python3-dotenv"),
-        "desc": "WeChat service account adapter (callback webhook)",
-        "files": ["wechat_service_server.py", "wxcrypto.py"],
-        "units": {"nopass-agent-wechat-service.service": UNIT_TEMPLATE.format(
-            desc="WeChat service account webhook", opt=OPT,
-            script="wechat_service_server.py")},
-    },
 ]
-
-_UNPACKED = {}
-
-
-def fetch_wheel(key):
-    """取上游 wheel：本地缓存优先，缺失则下载并校验 sha256。不调用 pip。"""
-    spec = THIRD_PARTY[key]
-    os.makedirs(WHEELS, exist_ok=True)
-    path = os.path.join(WHEELS, spec["wheel"])
-
-    def digest(p):
-        h = hashlib.sha256()
-        with open(p, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
-    if not os.path.exists(path):
-        print(f"fetch: {spec['wheel']}")
-        part = path + ".part"
-        urllib.request.urlretrieve(spec["url"], part)
-        got = digest(part)
-        if got != spec["sha256"]:
-            os.remove(part)
-            raise SystemExit(f"{spec['wheel']}: sha256 不符，期望 {spec['sha256']}，实际 {got}")
-        os.replace(part, path)
-
-    got = digest(path)
-    if got != spec["sha256"]:
-        raise SystemExit(f"{spec['wheel']}: 缓存文件 sha256 不符，实际 {got}；删掉重下")
-    return path
-
-
-def vendor_dir(key):
-    if key in _UNPACKED:
-        return _UNPACKED[key]
-    dest = os.path.join(WORK, "wheels", THIRD_PARTY[key]["wheel"][:-4])
-    with zipfile.ZipFile(fetch_wheel(key)) as zf:
-        zf.extractall(dest)
-    _UNPACKED[key] = dest
-    return dest
-
-
-def find_license(root):
-    for pattern in ("LICENSE*", "COPYING*", "*/LICENSE*", "*/*/LICENSE*"):
-        for hit in sorted(glob.glob(os.path.join(root, pattern))):
-            if os.path.isfile(hit):
-                return hit
-    return None
-
-
-def copyright_text(job):
-    lines = [
-        f"{job['name']} {job['ver']}",
-        "Maintained-by: nopass-agent <root@localhost>",
-        "",
-        "本包内含以下上游开源组件，原样打包，未修改源码：",
-        "",
-    ]
-    for key in job.get("vendor", []):
-        spec = THIRD_PARTY[key]
-        lines += [
-            f"  {spec['upstream']}",
-            f"    wheel:   {spec['wheel']}",
-            f"    sha256:  {spec['sha256']}",
-            f"    source:  {spec['url']}",
-            "    license: MIT",
-            "",
-        ]
-    body = []
-    for key in job.get("vendor", []):
-        lic = find_license(vendor_dir(key))
-        if lic:
-            with open(lic, encoding="utf-8", errors="replace") as fh:
-                body.append(f"----- {os.path.basename(lic)} ({THIRD_PARTY[key]['wheel']}) -----")
-                body.append(fh.read().strip())
-                body.append("")
-    return "\n".join(lines) + "\n" + "\n".join(body)
-
 
 def build(job):
     job = dict(job)
@@ -312,7 +145,12 @@ def build(job):
         ex_dst = os.path.join(root, "usr/share/doc", job["name"], "examples")
         os.makedirs(ex_dst, exist_ok=True)
         for name in sorted(os.listdir(EXAMPLES)):
-            shutil.copy2(os.path.join(EXAMPLES, name), os.path.join(ex_dst, name))
+            src = os.path.join(EXAMPLES, name)
+            dst = os.path.join(ex_dst, name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
 
     # maintainer script：随包 unit 在 postinst 里 enable + start，prerm 里 disable。
     # 这是 systemd 打包的标准做法（debhelper 的 dh_installsystemd 生成同样逻辑），
@@ -350,32 +188,6 @@ def build(job):
                 fh.write(content)
             os.chmod(path, 0o755)
 
-    # 上游 SDK 载荷：整个 wheel 解包后铺进 dist-packages（含 .dist-info，保留版本元数据）
-    for key in job.get("vendor", []):
-        src_dir = vendor_dir(key)
-        dst_dir = os.path.join(root + DIST)
-        os.makedirs(dst_dir, exist_ok=True)
-        for entry in sorted(os.listdir(src_dir)):
-            if entry.endswith(".data"):
-                continue
-            s = os.path.join(src_dir, entry)
-            d = os.path.join(dst_dir, entry)
-            if os.path.isdir(s):
-                shutil.copytree(s, d, dirs_exist_ok=True)
-            else:
-                shutil.copy2(s, d)
-
-    for link, target in job.get("symlinks", {}).items():
-        full = root + link
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        os.symlink(target, full)
-
-    if job.get("vendor"):
-        doc = os.path.join(root, "usr/share/doc", job["name"])
-        os.makedirs(doc, exist_ok=True)
-        with open(os.path.join(doc, "copyright"), "w") as fh:
-            fh.write(copyright_text(job))
-
     for dirpath, dirs, _ in os.walk(root):
         for d in list(dirs):
             if d == "__pycache__":
@@ -396,6 +208,26 @@ def build(job):
     deb = os.path.join(OUT, f"{job['name']}_{job['ver']}_all.deb")
     subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", root, deb], check=True)
     print(f"built: {deb} ({os.path.getsize(deb)} bytes)")
+
+
+def build_connectors():
+    """把仓库 connectors/ 下的连接器插件目录打成独立deb。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    connectors_dir = os.environ.get(
+        "NOPASS_CONNECTORS_DIR", os.path.join(os.path.dirname(here), "connectors")
+    )
+    if not os.path.isdir(connectors_dir):
+        return []
+    from build_plugin_deb import build_plugin_deb
+    built = []
+    for name in sorted(os.listdir(connectors_dir)):
+        plugin_dir = os.path.join(connectors_dir, name)
+        if not os.path.isfile(os.path.join(plugin_dir, "plugin.json")):
+            continue
+        deb = build_plugin_deb(plugin_dir, out_dir=OUT, version=VERSION)
+        print(f"built: {deb}")
+        built.append(deb)
+    return built
 
 
 def build_plugins():
@@ -420,12 +252,13 @@ if __name__ == "__main__":
     try:
         for item in JOBS:
             build(item)
+        connectors = build_connectors()
         plugins = build_plugins()
     finally:
-        # 无论成功失败都清掉临时目录，避免每次打包在磁盘上遗留约 100M
         shutil.rmtree(WORK, ignore_errors=True)
-    if plugins:
-        print(f"五包 + {len(plugins)} 个插件包全部完成")
+    total = len(connectors) + len(plugins)
+    if total:
+        print(f"主体 + {total} 个插件包全部完成")
     else:
-        print("五包全部完成")
+        print("主体包完成")
     sys.exit(0)
