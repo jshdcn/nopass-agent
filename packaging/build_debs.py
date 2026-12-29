@@ -158,7 +158,7 @@ JOBS = [
                  "python3-websockets, python3-pyee, python3-cryptography, "
                  "python3-certifi, python3-dotenv"),
         "desc": "WeCom AIBot long-connection / HTTP callback adapter (vendored aibot)",
-        "files": ["wecom_aibot_server.py", "wecom_webhook.py", "wecom_crypto.py"],
+        "files": ["wecom_aibot_server.py", "wecom_webhook.py"],
         "units": {"nopass-agent.service": UNIT_TEMPLATE.format(
             desc="WeCom aibot long connection", opt=OPT, script="wecom_aibot_server.py")},
         "vendor": ["wecom_aibot"],

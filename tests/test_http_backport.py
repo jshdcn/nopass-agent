@@ -27,7 +27,7 @@ import dingtalk_webhook as DW  # noqa: E402
 import receive as R  # noqa: E402
 import wecom_response_urls as WU  # noqa: E402
 import wecom_webhook as WW  # noqa: E402
-from wecom_crypto import WeComCrypto  # noqa: E402
+from wecom_webhook import WeComCrypto  # noqa: E402
 
 ok = 0
 bad = []
@@ -323,16 +323,14 @@ core = next(j for j in bd.JOBS if j["name"] == "python3-nopass-agent")
 check("主包含 receive.py 与 receive unit",
       "receive.py" in core["files"]
       and "nopass-agent-receive.service" in core["units"], core)
-check("钉钉包含 webhook 模块；企微包含 webhook/crypto 模块",
+check("钉钉包含 webhook 模块；企微仅新增 webhook 模块",
       "dingtalk_webhook.py" in next(
           j for j in bd.JOBS
           if j["name"] == "python3-nopass-agent-connector-dingtalk")["files"]
-      and "wecom_webhook.py" in next(
+      and next(
           j for j in bd.JOBS
           if j["name"] == "python3-nopass-agent-connector-wecom")["files"]
-      and "wecom_crypto.py" in next(
-          j for j in bd.JOBS
-          if j["name"] == "python3-nopass-agent-connector-wecom")["files"])
+      == ["wecom_aibot_server.py", "wecom_webhook.py"])
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
