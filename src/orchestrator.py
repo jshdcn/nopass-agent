@@ -1256,8 +1256,9 @@ def _install_debs(paths, out, allow_downgrades=False):
     # 关键：restart 会杀掉正在处理本命令的服务进程，必须延迟异步执行，
     # 让本条回复先送达，5 秒后服务再重启。
     _run_cmd("(sleep 5 && sudo systemctl daemon-reload && sudo systemctl restart "
-             "nopass-agent nopass-agent-dingtalk nopass-agent-feishu "
-             "nopass-agent-wechat-service) >/dev/null 2>&1 &")
+             "nopass-agent-receive nopass-agent nopass-agent-dingtalk "
+             "nopass-agent-feishu nopass-agent-wechat-service) "
+             ">/dev/null 2>&1 &")
     out.append("服务将在 5 秒后重启（本条消息先送达）")
     return None
 

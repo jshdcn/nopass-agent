@@ -120,6 +120,66 @@ check("卡片回传 pid/accept 解析", pid == "pid-9" and accept is True, (pid,
 check("卡片回传会话 ID 保留", card_data.event.context.open_chat_id == "oc_chat")
 check("卡片回传操作人保留", card_data.event.operator.open_id == "ou_click")
 
+print("== HTTP 回调接入 ==")
+os.environ["FEISHU_ENCRYPT_KEY"] = key
+os.environ["FEISHU_VERIFICATION_TOKEN"] = "tok-url"
+url_body = json.dumps({
+    "type": "url_verification", "challenge": "ch-123", "token": "tok-url",
+}).encode()
+resp = W.verify_inbound({
+    "method": "POST", "path": "/lark", "query": {}, "headers": {},
+    "body_b64": base64.b64encode(url_body).decode(),
+})
+check("URL 验证返回 challenge",
+      resp["status"] == 200
+      and json.loads(resp["body"]) == {"challenge": "ch-123"}, resp)
+
+signed_msg = json.loads(json.dumps(msg_payload))
+signed_msg["header"]["token"] = "tok-url"
+msg_raw = json.dumps(signed_msg, ensure_ascii=False).encode()
+msg_ts, msg_nonce = "1798400001", "nonce-msg"
+msg_sig = W.compute_signature(msg_ts, msg_nonce, key, msg_raw)
+resp = W.verify_inbound({
+    "method": "POST", "path": "/lark", "query": {},
+    "headers": {"x-lark-request-timestamp": msg_ts,
+                "x-lark-request-nonce": msg_nonce,
+                "x-lark-signature": msg_sig},
+    "body_b64": base64.b64encode(msg_raw).decode(),
+})
+check("消息事件验签后返回待处理事件",
+      resp["status"] == 200 and len(resp["events"]) == 1
+      and resp["events"][0]["kind"] == "message"
+      and resp["events"][0]["payload"]["header"]["event_type"]
+      == "im.message.receive_v1", resp)
+
+resp = W.verify_inbound({
+    "method": "POST", "path": "/lark", "query": {},
+    "headers": {"x-lark-request-timestamp": msg_ts,
+                "x-lark-request-nonce": msg_nonce,
+                "x-lark-signature": "bad"},
+    "body_b64": base64.b64encode(msg_raw).decode(),
+})
+check("事件验签失败返回 403", resp["status"] == 403, resp)
+
+signed_card = json.loads(json.dumps(card_payload))
+signed_card["header"]["token"] = "tok-url"
+card_raw = json.dumps(signed_card, ensure_ascii=False).encode()
+card_ts, card_nonce = "1798400002", "nonce-card"
+card_sig = W.compute_signature(card_ts, card_nonce, key, card_raw)
+resp = W.verify_inbound({
+    "method": "POST", "path": "/lark", "query": {},
+    "headers": {"x-lark-request-timestamp": card_ts,
+                "x-lark-request-nonce": card_nonce,
+                "x-lark-signature": card_sig},
+    "body_b64": base64.b64encode(card_raw).decode(),
+})
+check("卡片回传返回待处理事件与 toast",
+      resp["status"] == 200
+      and json.loads(resp["body"]) == {
+          "toast": {"type": "info", "content": "已收到"}}
+      and resp["events"][0]["kind"] == "card_action", resp)
+os.environ.pop("FEISHU_VERIFICATION_TOKEN", None)
+
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
 if bad:
