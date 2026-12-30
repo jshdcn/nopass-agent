@@ -69,9 +69,6 @@ def send_text(chat_id, text):
     if via_url is not None and via_url[0]:
         return True
     ok, detail = deliver(CHANNEL, chat_id, text)
-    _obs("wecom_send_fallback", chat_id=chat_id, via_url=via_url is not None,
-         via_url_error=(via_url[1] if via_url is not None else ""),
-         fallback_ok=ok, fallback_detail=str(detail)[:240])
     if not ok:
         if via_url is not None:
             print(f"[企业微信] 发送失败: {via_url[1]}；长连接回退也失败: {detail}",
@@ -114,11 +111,7 @@ def _post_via_response_url(chat_id, body):
     """用缓存里的 response_url 发消息体；没有 URL 返回 None。"""
     url = _get_response_url(chat_id)
     if not url:
-        _obs("wecom_response_url_send", chat_id=chat_id,
-             body_type=str((body or {}).get("msgtype") or ""), url_present=False,
-             ok=False, errcode=None, elapsed_ms=0)
         return None
-    started = time.time()
     result = None
     try:
         r = requests.post(url, json=body, timeout=12)
@@ -137,10 +130,7 @@ def _post_via_response_url(chat_id, body):
         result = (False, f"企业微信 response_url 发送异常：{exc}", None)
     ok, detail, errcode = result
     _obs("wecom_response_url_send", chat_id=chat_id,
-         body_type=str((body or {}).get("msgtype") or ""), url_present=True,
-         url_fp=_url_fp(url), ok=ok, errcode=errcode,
-         detail=str(detail)[:240],
-         elapsed_ms=int((time.time() - started) * 1000))
+         url_fp=_url_fp(url), ok=ok, errcode=errcode)
     return ok, detail
 
 def _send_via_response_url(chat_id, text):
@@ -157,9 +147,6 @@ def _send_card(chat_id, card_body):
 def _dispatch_http_actions(chat_id, actions):
     """把编排层动作发回 HTTP 会话：文本走 markdown，确认走模板卡片。"""
     out = texts(actions)
-    _obs("wecom_http_actions", chat_id=chat_id, action_count=len(actions),
-         action_types=[str((a or {}).get("type") or "") for a in actions],
-         text_len=len(out), text_preview=out[:500])
     if out:
         send_text(chat_id, out)
     for action in actions:
@@ -199,12 +186,9 @@ def _process_http_event(event):
         kind = event.get("kind") or "message"
         sender = (event.get("sender") or "").strip()
         chat_id = (event.get("chat_id") or "").strip()
-        _obs("wecom_http_event", kind=kind, sender=sender, chat_id=chat_id,
-             response_url_present=bool(event.get("response_url")),
+        _obs("wecom_http_event", chat_id=chat_id,
              response_url_fp=_url_fp(event.get("response_url")),
-             dedup_key=str(event.get("dedup_key") or ""),
-             text_len=len(str(event.get("text") or "")),
-             pid=str(event.get("pid") or ""))
+             dedup_key=str(event.get("dedup_key") or ""))
         _put_response_url(chat_id, event.get("response_url") or "")
         if not (sender and chat_id):
             return
@@ -340,9 +324,6 @@ def _ws_notify(ws_client, chat_id, loop):
 async def _send_ws_actions(ws_client, frame, chat_id, actions):
     """把编排层动作发回长连接会话：文本走流式回复，确认走模板卡片。"""
     out = texts(actions)
-    _obs("wecom_ws_send", chat_id=chat_id, has_frame=frame is not None,
-         action_types=[str((a or {}).get("type") or "") for a in actions],
-         text_len=len(out), text_preview=out[:500])
     cards = []
     for action in actions:
         kind = action.get("type")
@@ -407,14 +388,6 @@ def _run_ws_client(bot_id, secret, agent_name):
         body = frame.get("body", {})
         content = (body.get("text", {}) or {}).get("content", "") or ""
         content = content.strip()
-        _obs("wecom_ws_inbound", kind="message",
-             chattype=str(body.get("chattype") or ""),
-             chatid_present=bool(body.get("chatid")),
-             userid=str(((body.get("from") or {}).get("userid")) or ""),
-             msgid=str(body.get("msgid") or ""),
-             response_url_present=bool(body.get("response_url")),
-             response_url_fp=_url_fp(body.get("response_url")),
-             text_len=len(content))
         if not content:
             return
         # body.msgid 是本次回调唯一排重标志；重复投递直接回，不进编排层
@@ -454,14 +427,6 @@ def _run_ws_client(bot_id, secret, agent_name):
     async def on_card_event(frame):
         body = frame.get("body", {}) or {}
         event = body.get("event") or {}
-        _obs("wecom_ws_inbound", kind="card_action",
-             chattype=str(body.get("chattype") or ""),
-             chatid_present=bool(body.get("chatid")),
-             userid=str(((body.get("from") or {}).get("userid")) or ""),
-             msgid=str(body.get("msgid") or ""),
-             response_url_present=bool(body.get("response_url")),
-             response_url_fp=_url_fp(body.get("response_url")),
-             eventtype=str((event or {}).get("eventtype") or ""))
         pid, accept = parse_confirm_choice(event)
         if not pid:
             return

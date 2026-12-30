@@ -360,6 +360,12 @@ def _allowed_tools(ctx):
     return {t["function"]["name"] for t in configured_tools(ctx.get("cfg") or {})}
 
 
+def _obs_final(rnd, content):
+    print("[观测] assistant_final " + json.dumps({
+        "round": rnd, "content_len": len(content),
+    }, ensure_ascii=False), flush=True)
+
+
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
@@ -387,10 +393,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
             messages.append(msg)
             if persist:
                 _append_message(key, msg)
-            print("[观测] assistant_final " + json.dumps({
-                "round": rnd, "content_len": len(content),
-                "content_preview": content[:500],
-            }, ensure_ascii=False), flush=True)
+            _obs_final(rnd, content)
             return [text(content)]
         msg = {"role": "assistant", "content": raw.get("content")}
         if raw.get("tool_calls"):
@@ -401,10 +404,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
         calls = msg.get("tool_calls") or []
         if not calls:
             content = (msg.get("content") or "").strip()
-            print("[观测] assistant_final " + json.dumps({
-                "round": rnd, "content_len": len(content),
-                "content_preview": content[:500],
-            }, ensure_ascii=False), flush=True)
+            _obs_final(rnd, content)
             return [text(content)]
         # 本地兜底：只执行首个 call，其余补 tool 回执（兼容端点可能忽略 parallel_tool_calls:false）
         for idx, call in enumerate(calls):
@@ -473,10 +473,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     final = "工具调用轮次已达上限，请简化请求。"
     if persist:
         _append_message(key, {"role": "assistant", "content": final})
-    print("[观测] assistant_final " + json.dumps({
-        "round": MAX_TOOL_ROUNDS, "content_len": len(final),
-        "content_preview": final,
-    }, ensure_ascii=False), flush=True)
+    _obs_final(MAX_TOOL_ROUNDS, final)
     return [text(final)]
 
 
@@ -986,17 +983,10 @@ def _exec_probe(command, ctx):
         return f"命令解析失败：{exc}"
     if not argv:
         return "（空命令）"
-    started = time.time()
     print("[观测] probe_argv " + json.dumps({
-        "command": str(command or ""), "argv": argv,
-        "profile": str(ctx.get("profile") or ""),
+        "argv": argv, "profile": str(ctx.get("profile") or ""),
     }, ensure_ascii=False), flush=True)
-    out = _sandbox_shell(argv, ctx)
-    print("[观测] probe_done " + json.dumps({
-        "command": str(command or ""), "elapsed_ms": int((time.time() - started) * 1000),
-        "output_chars": len(out or ""),
-    }, ensure_ascii=False), flush=True)
-    return out
+    return _sandbox_shell(argv, ctx)
 
 
 def match_shell(text, ctx):

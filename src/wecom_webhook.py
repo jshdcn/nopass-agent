@@ -122,27 +122,16 @@ def _url_fp(value):
     return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()[:8] if value else ""
 
 
-def _obs_inbound(payload, kind):
-    """结构化记录解密后的真实字段，供线上核对，不打印 response_url 原文。"""
-    from_ = payload.get("from") or {}
-    event = payload.get("event") or {}
+def _obs_inbound(payload):
+    """只记字段存在性与 response_url 指纹，用于核对单聊 payload 缺字段。"""
     url = str(payload.get("response_url") or "")
-    fields = {
-        "kind": kind,
-        "msgtype": str(payload.get("msgtype") or ""),
-        "chattype": str(payload.get("chattype") or ""),
+    print("[观测] wecom_inbound " + json.dumps({
         "chatid_present": bool(payload.get("chatid")),
-        "chatid": str(payload.get("chatid") or ""),
-        "userid": str((from_ or {}).get("userid") or ""),
-        "corpid_present": bool(payload.get("corpid") or (from_ or {}).get("corpid")),
-        "aibotid": str(payload.get("aibotid") or ""),
-        "msgid": str(payload.get("msgid") or ""),
-        "eventtype": str((event or {}).get("eventtype") or ""),
+        "corpid_present": bool(payload.get("corpid") or (payload.get("from") or {}).get("corpid")),
         "response_url_present": bool(url),
         "response_url_fp": _url_fp(url),
         "keys": sorted(payload.keys()),
-    }
-    print("[观测] wecom_inbound " + json.dumps(fields, ensure_ascii=False), flush=True)
+    }, ensure_ascii=False), flush=True)
 
 
 def verify_inbound(args):
@@ -180,7 +169,7 @@ def verify_inbound(args):
         return {"status": 400, "body": "bad encrypt", "events": []}
     if not isinstance(payload, dict):
         return {"status": 400, "body": "bad payload", "events": []}
-    _obs_inbound(payload, "card_action" if str(payload.get("msgtype") or "") == "event" else "message")
+    _obs_inbound(payload)
     ok_body = json.dumps(crypt.encrypt_response("success"), ensure_ascii=False)
     msg_type = str(payload.get("msgtype") or "")
     if msg_type == "event":
