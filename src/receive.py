@@ -144,6 +144,7 @@ class ReceiveHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = normalize_path(parsed.path or "/")
         method = self.command.upper()
+        incoming_trace = logx.trace_id_from_headers(self.headers)
         if path == "/health":
             if method not in ("GET", "HEAD"):
                 self._write(405, "method not allowed")
@@ -178,6 +179,11 @@ class ReceiveHandler(BaseHTTPRequestHandler):
         elif method not in ("GET", "POST"):
             self._write(405, "method not allowed")
             return
+        if method == "POST" and not incoming_trace:
+            logx.log_event(
+                "inbound_received", channel=connector, method=method,
+                path=path, body_bytes=len(raw),
+            )
         request = {
             "method": method,
             "path": path,
@@ -188,6 +194,10 @@ class ReceiveHandler(BaseHTTPRequestHandler):
         try:
             result = manager.verify_inbound(connector, request)
         except Exception as exc:
+            logx.log_event(
+                "error", channel=connector, stage="verify_inbound",
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
             logx.log_event(
                 "receive_verify_failed", level="error",
                 message=f"连接器验签失败 connector={connector}: {exc}")
@@ -201,6 +211,10 @@ class ReceiveHandler(BaseHTTPRequestHandler):
                 body = result.get("body") or ""
         except Exception as exc:
             logx.log_event(
+                "error", channel=connector, stage="response_body",
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
+            logx.log_event(
                 "receive_response_invalid", level="error",
                 message=f"连接器响应体非法 connector={connector}: {exc}")
             self._write(500, "connector error")
@@ -211,9 +225,25 @@ class ReceiveHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
         for event in result.get("events") or []:
+            event_kind = ""
+            chat_id_fp = ""
+            bot_id_fp = ""
+            if isinstance(event, dict):
+                event_kind = str(event.get("kind") or "")
+                chat_id_fp = logx.fp(event.get("chat_id") or "")
+                bot_id_fp = logx.fp(event.get("bot_id") or "")
             try:
                 self.server.dispatcher(connector, event)
             except Exception as exc:
+                logx.log_event(
+                    "error", channel=connector, stage="dispatch",
+                    error_type=logx.error_type(exc), error=logx.safe_error(exc),
+                )
+                logx.log_event(
+                    "dispatch_result", channel=connector, event_kind=event_kind,
+                    result="invalid_event", reason="dispatch_error",
+                    chat_id_fp=chat_id_fp, bot_id_fp=bot_id_fp,
+                )
                 logx.log_event(
                     "receive_dispatch_failed", level="error",
                     message=f"事件入队失败 connector={connector}: {exc}")

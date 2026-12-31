@@ -66,7 +66,18 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
     async def process(self, callback):
         token = logx.bind_trace(logx.new_trace_id())
         try:
-            return await self._process(callback)
+            logx.log_event(
+                "inbound_received", channel=CHANNEL_KEY,
+                method="stream", path="message", body_bytes=0,
+            )
+            try:
+                return await self._process(callback)
+            except Exception as exc:
+                logx.log_event(
+                    "error", channel=CHANNEL_KEY, stage="dingtalk_stream",
+                    error_type=logx.error_type(exc), error=logx.safe_error(exc),
+                )
+                raise
         finally:
             logx.reset_trace(token)
 
@@ -75,18 +86,26 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         # 机器人身份只从平台报文里的 robotCode 取；client_id 属于端点域。
         data = callback.data if isinstance(callback.data, dict) else {}
         bot_id = str(data.get("robotCode") or data.get("robot_code") or "").strip()
+        bot_fp = logx.fp(bot_id)
         if not bot_id:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_identity", reason="missing_bot_id",
+            )
             return AckMessage.STATUS_OK, "OK"
 
         text = ""
         if getattr(incoming, "text", None) is not None:
             text = (incoming.text.content or "").strip()
+        msg_id = getattr(incoming, "message_id", "") or ""
+        msg_fp = logx.fp(msg_id)
         if not text:
             # 非文本消息（图片/文件等）暂不处理，直接确认，避免钉钉重推
-            return AckMessage.STATUS_OK, "OK"
-
-        msg_id = getattr(incoming, "message_id", "") or ""
-        if not _seen.first_seen(f"{bot_id}:{msg_id}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_text", reason="empty_text",
+                platform_msg_id_fp=msg_fp, bot_id_fp=bot_fp,
+            )
             return AckMessage.STATUS_OK, "OK"
 
         # senderStaffId 只在一个企业内唯一：同一个机器人可被多个企业安装，
@@ -95,14 +114,46 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         # 也不拿来兜底。拿不到企业或员工身份（含平台测试/探活流量）不进任何 profile。
         corp_id = (getattr(incoming, "sender_corp_id", "") or "").strip()
         staff_id = (getattr(incoming, "sender_staff_id", "") or "").strip()
-        if not (corp_id and staff_id):
+        sender = f"{corp_id}:{staff_id}" if (corp_id and staff_id) else ""
+        conv_id = incoming.conversation_id or sender
+        logx.log_event(
+            "inbound_normalized", channel=CHANNEL_KEY, event_kind="message",
+            platform_msg_id_fp=msg_fp, chat_id_fp=logx.fp(conv_id),
+            sender_fp=logx.fp(sender), bot_id_fp=bot_fp,
+            response_url_present=False,
+        )
+        if not _seen.first_seen(f"{bot_id}:{msg_id}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="duplicate", reason="dedup",
+                platform_msg_id_fp=msg_fp, chat_id_fp=logx.fp(conv_id),
+                bot_id_fp=bot_fp,
+            )
             return AckMessage.STATUS_OK, "OK"
-        sender = f"{corp_id}:{staff_id}"
+        if not sender:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_identity", reason="missing_sender",
+                platform_msg_id_fp=msg_fp, chat_id_fp=logx.fp(conv_id),
+                bot_id_fp=bot_fp,
+            )
+            return AckMessage.STATUS_OK, "OK"
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="profile_missing", reason="profile_not_mapped",
+                platform_msg_id_fp=msg_fp, chat_id_fp=logx.fp(conv_id),
+                sender_fp=logx.fp(sender), bot_id_fp=bot_fp,
+            )
             return AckMessage.STATUS_OK, "OK"
 
-        conv_id = incoming.conversation_id or sender
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+            result="accepted", reason="",
+            platform_msg_id_fp=msg_fp, chat_id_fp=logx.fp(conv_id),
+            sender_fp=logx.fp(sender), bot_id_fp=bot_fp,
+        )
 
         # 引用原文：本期钉钉不支持。真机报文只带被引用消息的 originalMsgId，
         # 不带正文；机器人开放平台也没有按消息 ID 拉正文的接口，本地消息 ID
@@ -129,7 +180,25 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
             logx.log_event("dingtalk_unsupported_action_skipped", level="info", message="[钉钉] 有未支持的动作，已跳过")
         if out:
             # 走 session_webhook 直接回复，无需 access_token，最省事
-            self.reply_text(out, incoming)
+            started = time.time()
+            try:
+                self.reply_text(out, incoming)
+            except Exception as exc:
+                logx.log_event(
+                    "outbound_result", channel=CHANNEL_KEY,
+                    chat_id_fp=logx.fp(conv_id), bot_id_fp=bot_fp,
+                    transport="websocket", ok=False, fallback=False,
+                    elapsed_ms=int((time.time() - started) * 1000),
+                    error_type=logx.error_type(exc), error=logx.safe_error(exc),
+                )
+                raise
+            logx.log_event(
+                "outbound_result", channel=CHANNEL_KEY,
+                chat_id_fp=logx.fp(conv_id), bot_id_fp=bot_fp,
+                transport="websocket", ok=True, fallback=False,
+                elapsed_ms=int((time.time() - started) * 1000),
+                error_type="", error="",
+            )
         return AckMessage.STATUS_OK, "OK"
 
 
@@ -139,15 +208,46 @@ def _process_http_event_impl(event):
         text = (event.get("text") or "").strip()
         sender = (event.get("sender") or "").strip()
         chat_id = (event.get("chat_id") or "").strip()
-        if not (text and sender and chat_id):
-            return
         bot_id = (event.get("bot_id") or "").strip()
         msg_id = event.get("dedup_key") or ""
+        chat_fp = logx.fp(chat_id)
+        bot_fp = logx.fp(bot_id)
+        msg_fp = logx.fp(msg_id)
+        logx.log_event(
+            "inbound_normalized", channel=CHANNEL_KEY, event_kind="message",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=logx.fp(sender), bot_id_fp=bot_fp,
+            response_url_present=False,
+        )
+        if not (text and sender and chat_id):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_identity", reason="missing_fields",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
+            return
         if not _seen.first_seen(f"{bot_id}:{msg_id}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="duplicate", reason="dedup",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="profile_missing", reason="profile_not_mapped",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=logx.fp(sender), bot_id_fp=bot_fp,
+            )
             return
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+            result="accepted", reason="",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=logx.fp(sender), bot_id_fp=bot_fp,
+        )
         actions = respond(text, {
             "cfg": pcfg, "profile": profile, "bot_id": bot_id,
             "mock": False, "channel": CHANNEL, "chat_id": chat_id,
@@ -167,6 +267,10 @@ def _process_http_event_impl(event):
         if out:
             send_text(chat_id, out, bot_id)
     except Exception as exc:
+        logx.log_event(
+            "error", channel=CHANNEL_KEY, stage="dingtalk_http",
+            error_type=logx.error_type(exc), error=logx.safe_error(exc),
+        )
         logx.log_event("dingtalk_http_exception", level="warning", message=f"[钉钉 HTTP] 处理异常: {exc}")
 
 

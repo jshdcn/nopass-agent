@@ -70,28 +70,68 @@ def _default_bot_id():
             or os.getenv("WECOM_BOT_ID", "").strip())
 
 
-def _post_response_url(url, body):
+def _log_outbound(transport, chat_id="", bot_id="", profile="", ok=False,
+                  elapsed_ms=0, fallback=False, http_status=0, errcode="",
+                  response_url="", error_type="", error=""):
+    logx.log_event(
+        "outbound_result", channel=CHANNEL_KEY,
+        chat_id_fp=logx.fp(chat_id), bot_id_fp=logx.fp(bot_id),
+        profile=profile, transport=transport, ok=bool(ok),
+        fallback=bool(fallback), http_status=http_status,
+        errcode=str(errcode) if errcode not in ("", None) else "",
+        elapsed_ms=elapsed_ms,
+        response_url_fp=logx.fp(response_url) if response_url else "",
+        error_type=error_type,
+        error=logx.safe_text(error) if error else "",
+    )
+
+
+def _post_response_url(url, body, chat_id="", bot_id="", profile=""):
     """只使用本条入站事件携带的 response_url，不读缓存、不换模式回退。"""
-    if not url:
-        return False, "缺少本条消息的 response_url"
+    started = time.time()
+    http_status = 0
+    errcode = ""
+    et = ""
+    detail = ""
+    ok = False
     try:
-        r = requests.post(url, json=body, headers=logx.header(), timeout=12)
-    except Exception as exc:
-        return False, f"企业微信 response_url 发送异常：{exc}"
-    try:
-        data = r.json() or {}
-    except ValueError:
-        data = {}
-    if r.status_code != 200:
-        return False, (
-            f"企业微信 response_url HTTP {r.status_code} {str(data)[:200]}")
-    errcode = data.get("errcode", 0)
-    if errcode not in (0, None):
-        return False, f"企业微信 response_url 发送失败 errcode={errcode}"
-    return True, ""
+        if not url:
+            et = "MissingResponseUrl"
+            detail = "缺少本条消息的 response_url"
+            return False, detail
+        try:
+            r = requests.post(url, json=body, headers=logx.header(), timeout=12)
+        except Exception as exc:
+            et = logx.error_type(exc)
+            detail = f"企业微信 response_url 发送异常：{exc}"
+            return False, detail
+        http_status = r.status_code
+        try:
+            data = r.json() or {}
+        except ValueError:
+            data = {}
+        if r.status_code != 200:
+            et = "HTTPError"
+            detail = (
+                f"企业微信 response_url HTTP {r.status_code} {str(data)[:200]}")
+            return False, detail
+        errcode = data.get("errcode", 0)
+        if errcode not in (0, None):
+            et = "WecomErrcode"
+            detail = f"企业微信 response_url 发送失败 errcode={errcode}"
+            return False, detail
+        ok = True
+        return True, ""
+    finally:
+        _log_outbound(
+            "response_url", chat_id=chat_id, bot_id=bot_id, profile=profile,
+            ok=ok, elapsed_ms=int((time.time() - started) * 1000),
+            fallback=False, http_status=http_status, errcode=errcode,
+            response_url=url or "", error_type=et, error=detail,
+        )
 
 
-def send_text(chat_id, text, bot_id=None, response_url=None):
+def send_text(chat_id, text, bot_id=None, response_url=None, profile=""):
     """发文本。
 
     入站 HTTP 回调必须显式传本条 response_url，只走 URL，失败不回退长连接。
@@ -101,6 +141,7 @@ def send_text(chat_id, text, bot_id=None, response_url=None):
         return _post_response_url(
             response_url,
             {"msgtype": "markdown", "markdown": {"content": text}},
+            chat_id=chat_id, bot_id=bot_id or _default_bot_id(), profile=profile,
         )[0]
     bid = bot_id or _default_bot_id()
     ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid or None)
@@ -109,20 +150,24 @@ def send_text(chat_id, text, bot_id=None, response_url=None):
     return ok
 
 
-def _send_card(chat_id, card_body, bot_id="", response_url=None):
+def _send_card(chat_id, card_body, bot_id="", response_url=None, profile=""):
     """用本条 response_url 发模板卡片；没有 URL 返回 None，保持旧调用语义。"""
     if not response_url:
         return None
-    return _post_response_url(response_url, card_body)
+    return _post_response_url(
+        response_url, card_body, chat_id=chat_id, bot_id=bot_id, profile=profile,
+    )
 
 
 def _dispatch_http_actions(chat_id, actions, bot_id="", response_url="", ctx=None):
     """把编排层动作发回 HTTP 会话：文本走 markdown，确认走模板卡片。"""
+    profile = (ctx or {}).get("profile", "") if ctx is not None else ""
     out = texts(actions)
     if out:
         sent = _post_response_url(
             response_url,
             {"msgtype": "markdown", "markdown": {"content": out}},
+            chat_id=chat_id, bot_id=bot_id, profile=profile,
         )
         if not sent[0]:
             logx.log_event("wecom_text_reply_undelivered", level="warning", message=f"[企业微信] 文本回复未送达({bot_id}): {sent[1]}")
@@ -136,9 +181,16 @@ def _dispatch_http_actions(chat_id, actions, bot_id="", response_url="", ctx=Non
             try:
                 body = build_confirm_card(action)
             except Exception as exc:
+                logx.log_event(
+                    "error", channel=CHANNEL_KEY, profile=profile,
+                    stage="wecom_card_build", error_type=logx.error_type(exc),
+                    error=logx.safe_error(exc),
+                )
                 logx.log_event("wecom_confirm_card_build_failed", level="warning", message=f"[企业微信] 构造确认卡片失败: {exc}")
                 continue
-            sent = _send_card(chat_id, body, bot_id, response_url=response_url)
+            sent = _send_card(
+                chat_id, body, bot_id, response_url=response_url, profile=profile,
+            )
             if sent is None:
                 logx.log_event("wecom_response_url_missing", level="warning", message=f"[企业微信] 缺少 response_url({bot_id})，无法发送确认卡片")
             elif not sent[0]:
@@ -163,35 +215,91 @@ def _http_ctx(event, profile, pcfg, bot_id, sender, chat_id):
 
 def _process_http_event_impl(event):
     """处理一条已验签的 HTTP 回调消息或卡片事件；在独立线程里跑。"""
+    profile = ""
     try:
         kind = event.get("kind") or "message"
         sender = (event.get("sender") or "").strip()
-        if not sender:
-            return
         bot_id = (event.get("bot_id") or "").strip()
         chat_id = (event.get("chat_id") or "").strip()
         # 单聊 raw payload 没有 chatid：保留空值，sender 另存；回复只认本条 response_url。
         response_url = event.get("response_url") or ""
         msgid = event.get("dedup_key") or ""
+        chat_fp = logx.fp(chat_id)
+        sender_fp = logx.fp(sender)
+        bot_fp = logx.fp(bot_id)
+        msg_fp = logx.fp(msgid)
+        logx.log_event(
+            "inbound_normalized", channel=CHANNEL_KEY, event_kind=kind,
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=sender_fp, bot_id_fp=bot_fp,
+            response_url_present=bool(response_url),
+        )
+        if not sender:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind=kind,
+                result="missing_identity", reason="missing_sender",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
+            return
         if not _seen.first_seen(f"{bot_id}:{msgid}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind=kind,
+                result="duplicate", reason="dedup",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             return
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind=kind,
+                result="profile_missing", reason="profile_not_mapped",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             return
         ctx = _http_ctx(event, profile, pcfg, bot_id, sender, chat_id)
         if kind == "card_action":
             pid = str(event.get("pid") or "").strip()
             if not pid:
+                logx.log_event(
+                    "dispatch_result", channel=CHANNEL_KEY, event_kind=kind,
+                    result="invalid_event", reason="missing_pid",
+                    platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                    sender_fp=sender_fp, bot_id_fp=bot_fp,
+                )
                 return
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind=kind,
+                result="accepted", reason="",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             actions = on_choice(ctx, pid, bool(event.get("accept")))
         else:
             text = (event.get("text") or "").strip()
             if not text:
+                logx.log_event(
+                    "dispatch_result", channel=CHANNEL_KEY, event_kind=kind,
+                    result="missing_text", reason="empty_text",
+                    platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                    sender_fp=sender_fp, bot_id_fp=bot_fp,
+                )
                 return
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind=kind,
+                result="accepted", reason="",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             actions = respond(text, ctx)
         _dispatch_http_actions(chat_id, actions, bot_id,
                                response_url=response_url, ctx=ctx)
     except Exception as exc:
+        logx.log_event(
+            "error", channel=CHANNEL_KEY, profile=profile, stage="wecom_http",
+            error_type=logx.error_type(exc), error=logx.safe_error(exc),
+        )
         logx.log_event("wecom_http_handle_exception", level="warning", message=f"[企业微信 HTTP] 处理异常: {exc}")
 
 
@@ -231,6 +339,10 @@ async def _handle_push(reader, writer):
     主动推送只走本进程实例级长连接；HTTP 入站的回复仍只走该条事件的 response_url。
     """
     token = None
+    chatid = ""
+    text = ""
+    bot_id = ""
+    outbound_logged = False
     try:
         line = await asyncio.wait_for(reader.readline(), timeout=15)
         data = json.loads(line.decode() or "{}")
@@ -255,13 +367,37 @@ async def _handle_push(reader, writer):
                 ),
                 loop,
             )
-            await asyncio.to_thread(fut.result, 30)
+            started = time.time()
+            try:
+                await asyncio.to_thread(fut.result, 30)
+            except Exception as exc:
+                _log_outbound(
+                    "websocket", chat_id=chatid, bot_id=bot_id,
+                    ok=False, elapsed_ms=int((time.time() - started) * 1000),
+                    error_type=logx.error_type(exc), error=logx.safe_error(exc),
+                )
+                outbound_logged = True
+                raise
+            _log_outbound(
+                "websocket", chat_id=chatid, bot_id=bot_id,
+                ok=True, elapsed_ms=int((time.time() - started) * 1000),
+            )
+            outbound_logged = True
             reply = {"ok": True}
         elif _WS_CLIENTS:
             raise RuntimeError(f"机器人 {bot_id} 没有长连接")
         else:
             raise RuntimeError("当前实例没有长连接，无法主动推送")
     except Exception as exc:
+        if chatid and text and not outbound_logged:
+            _log_outbound(
+                "websocket", chat_id=chatid, bot_id=bot_id, ok=False,
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
+        logx.log_event(
+            "error", channel=CHANNEL_KEY, stage="wecom_socket",
+            error_type=logx.error_type(exc), error=logx.safe_error(exc),
+        )
         reply = {"ok": False, "error": str(exc)}
     try:
         writer.write(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
@@ -323,9 +459,10 @@ def _ws_ctx(profile, pcfg, bot_id, sender, chat_id, notify, reply_text=""):
     }
 
 
-def _ws_notify(ws_client, chat_id, loop):
+def _ws_notify(ws_client, chat_id, loop, bot_id="", profile=""):
     """把进度消息丢回事件循环发送，并等待结果。"""
     def notify(line):
+        started = time.time()
         try:
             fut = asyncio.run_coroutine_threadsafe(
                 ws_client.send_message(
@@ -334,14 +471,24 @@ def _ws_notify(ws_client, chat_id, loop):
                 loop,
             )
             fut.result(timeout=30)
+            _log_outbound(
+                "websocket", chat_id=chat_id, bot_id=bot_id, profile=profile,
+                ok=True, elapsed_ms=int((time.time() - started) * 1000),
+            )
             return True
         except Exception as exc:
+            _log_outbound(
+                "websocket", chat_id=chat_id, bot_id=bot_id, profile=profile,
+                ok=False, elapsed_ms=int((time.time() - started) * 1000),
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
             logx.log_event("wecom_send_failed", level="warning", message=f"[企业微信] 发送失败: {exc}")
             return False
     return notify
 
 
-async def _send_ws_actions(ws_client, frame, chat_id, actions):
+async def _send_ws_actions(ws_client, frame, chat_id, actions, bot_id="",
+                           profile=""):
     """把编排层动作发回长连接会话：文本走流式回复，确认走模板卡片。"""
     out = texts(actions)
     cards = []
@@ -353,21 +500,52 @@ async def _send_ws_actions(ws_client, frame, chat_id, actions):
             try:
                 cards.append(build_confirm_card(action))
             except Exception as exc:
+                logx.log_event(
+                    "error", channel=CHANNEL_KEY, profile=profile,
+                    stage="wecom_card_build", error_type=logx.error_type(exc),
+                    error=logx.safe_error(exc),
+                )
                 logx.log_event("wecom_confirm_card_build_failed", level="warning", message=f"[企业微信] 构造确认卡片失败: {exc}")
             continue
         logx.log_event("wecom_unsupported_action_skipped", level="info", message="[企业微信] 有未支持的动作，已跳过")
     if out:
-        if frame is not None:
-            await ws_client.reply_stream(
-                frame, generate_req_id("stream"), out, True)
-        else:
-            await ws_client.send_message(
-                chat_id, {"msgtype": "markdown", "markdown": {"content": out}})
+        started = time.time()
+        try:
+            if frame is not None:
+                await ws_client.reply_stream(
+                    frame, generate_req_id("stream"), out, True)
+            else:
+                await ws_client.send_message(
+                    chat_id, {"msgtype": "markdown", "markdown": {"content": out}})
+        except Exception as exc:
+            _log_outbound(
+                "websocket", chat_id=chat_id, bot_id=bot_id, profile=profile,
+                ok=False, elapsed_ms=int((time.time() - started) * 1000),
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
+            raise
+        _log_outbound(
+            "websocket", chat_id=chat_id, bot_id=bot_id, profile=profile,
+            ok=True, elapsed_ms=int((time.time() - started) * 1000),
+        )
     for idx, body in enumerate(cards):
-        if frame is not None and not out and idx == 0:
-            await ws_client.reply_template_card(frame, body["template_card"])
-        else:
-            await ws_client.send_message(chat_id, body)
+        started = time.time()
+        try:
+            if frame is not None and not out and idx == 0:
+                await ws_client.reply_template_card(frame, body["template_card"])
+            else:
+                await ws_client.send_message(chat_id, body)
+        except Exception as exc:
+            _log_outbound(
+                "websocket", chat_id=chat_id, bot_id=bot_id, profile=profile,
+                ok=False, elapsed_ms=int((time.time() - started) * 1000),
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
+            raise
+        _log_outbound(
+            "websocket", chat_id=chat_id, bot_id=bot_id, profile=profile,
+            ok=True, elapsed_ms=int((time.time() - started) * 1000),
+        )
 
 
 def _trace_async(fn):
@@ -376,6 +554,12 @@ def _trace_async(fn):
         token = logx.bind_trace(logx.new_trace_id())
         try:
             return await fn(*args, **kwargs)
+        except Exception as exc:
+            logx.log_event(
+                "error", channel=CHANNEL_KEY, stage=fn.__name__,
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
+            raise
         finally:
             logx.reset_trace(token)
     return wrapped
@@ -418,25 +602,66 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
     @ws_client.on("message.text")
     @_trace_async
     async def on_text(frame):
-        body = frame.get("body", {})
+        body = frame.get("body", {}) or {}
+        logx.log_event(
+            "inbound_received", channel=CHANNEL_KEY,
+            method="websocket", path="message.text", body_bytes=0,
+        )
         content = (body.get("text", {}) or {}).get("content", "") or ""
         content = content.strip()
+        msgid = str(body.get("msgid") or "")
+        sender = ((body.get("from", {}) or {}).get("userid", "") or "").strip()
+        # 只做单聊：会话 ID 就是对方 userid，与 deliver 的推送口径一致
+        chat_id = sender
+        msg_fp = logx.fp(msgid)
+        chat_fp = logx.fp(chat_id)
+        sender_fp = logx.fp(sender)
+        bot_fp = logx.fp(bot_id)
+        logx.log_event(
+            "inbound_normalized", channel=CHANNEL_KEY, event_kind="message",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=sender_fp, bot_id_fp=bot_fp,
+            response_url_present=False,
+        )
         if not content:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_text", reason="empty_text",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         # body.msgid 是本次回调唯一排重标志；重复投递直接回，不进编排层
-        msgid = str(body.get("msgid") or "")
         if not _seen.first_seen(f"{bot_id}:{msgid}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="duplicate", reason="dedup",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
-        # 只做单聊：会话 ID 就是对方 userid，与 deliver 的推送口径一致
-        sender = ((body.get("from", {}) or {}).get("userid", "") or "").strip()
         # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议直接结束
         if not sender:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_identity", reason="missing_sender",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="profile_missing", reason="profile_not_mapped",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             return
-        chat_id = sender
 
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+            result="accepted", reason="",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=sender_fp, bot_id_fp=bot_fp,
+        )
         # 引用消息：quote 内嵌被引用正文（文本优先）；无正文时不猜内容，不传 ID
         quote = body.get("quote", {}) or {}
         reply_text = ""
@@ -448,41 +673,86 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
         loop_now = asyncio.get_running_loop()
         ctx = _ws_ctx(
             profile, pcfg, bot_id, sender, chat_id,
-            _ws_notify(ws_client, chat_id, loop_now),
+            _ws_notify(ws_client, chat_id, loop_now, bot_id=bot_id, profile=profile),
             reply_text=reply_text,
         )
 
         # respond() 内部同步调模型，丢线程避免卡住事件循环
         actions = await asyncio.to_thread(respond, content, ctx)
-        await _send_ws_actions(ws_client, frame, chat_id, actions)
+        await _send_ws_actions(
+            ws_client, frame, chat_id, actions, bot_id=bot_id, profile=profile,
+        )
 
     @ws_client.on("event.template_card_event")
     @_trace_async
     async def on_card_event(frame):
         body = frame.get("body", {}) or {}
+        logx.log_event(
+            "inbound_received", channel=CHANNEL_KEY,
+            method="websocket", path="template_card_event", body_bytes=0,
+        )
         event = body.get("event") or {}
         pid, accept = parse_confirm_choice(event)
+        msgid = str(body.get("msgid") or "")
+        sender = ((body.get("from", {}) or {}).get("userid", "") or "").strip()
+        # 与 on_text 一致：长连接只做单聊，会话 ID 就是对方 userid
+        chat_id = sender
+        msg_fp = logx.fp(msgid)
+        chat_fp = logx.fp(chat_id)
+        sender_fp = logx.fp(sender)
+        bot_fp = logx.fp(bot_id)
+        logx.log_event(
+            "inbound_normalized", channel=CHANNEL_KEY, event_kind="card_action",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=sender_fp, bot_id_fp=bot_fp,
+            response_url_present=False,
+        )
         if not pid:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+                result="invalid_event", reason="missing_pid",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         # 事件帧同样按 msgid 排重；空 msgid 由 RecentSeen 直接放行
-        msgid = str(body.get("msgid") or "")
         if not _seen.first_seen(f"{bot_id}:{msgid}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+                result="duplicate", reason="dedup",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
-        sender = ((body.get("from", {}) or {}).get("userid", "") or "").strip()
         if not sender:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+                result="missing_identity", reason="missing_sender",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+                result="profile_missing", reason="profile_not_mapped",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             return
-        # 与 on_text 一致：长连接只做单聊，会话 ID 就是对方 userid
-        chat_id = sender
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+            result="accepted", reason="",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=sender_fp, bot_id_fp=bot_fp,
+        )
         loop_now = asyncio.get_running_loop()
         ctx = _ws_ctx(
             profile, pcfg, bot_id, sender, chat_id,
-            _ws_notify(ws_client, chat_id, loop_now),
+            _ws_notify(ws_client, chat_id, loop_now, bot_id=bot_id, profile=profile),
         )
         actions = await asyncio.to_thread(on_choice, ctx, pid, accept)
-        await _send_ws_actions(ws_client, None, chat_id, actions)
+        await _send_ws_actions(
+            ws_client, None, chat_id, actions, bot_id=bot_id, profile=profile,
+        )
 
     # 自己管事件循环：SDK 的 run() 不方便在同一条 loop 上再挂一个本地服务
     loop = asyncio.new_event_loop()

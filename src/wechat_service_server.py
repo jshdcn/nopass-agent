@@ -128,13 +128,34 @@ def access_token(force=False, bot_id=None):
         return token
 
 
-def send_text(openid, content, bot_id=None):
+def _log_outbound(openid, bot_id, profile, ok, started, http_status=0,
+                  errcode="", error_type="", error=""):
+    logx.log_event(
+        "outbound_result", channel=CHANNEL_KEY,
+        chat_id_fp=logx.fp(openid), bot_id_fp=logx.fp(bot_id),
+        profile=profile, transport="wechat_service", ok=bool(ok),
+        fallback=False, http_status=http_status,
+        errcode=str(errcode) if errcode not in ("", None) else "",
+        elapsed_ms=int((time.time() - started) * 1000),
+        error_type=error_type,
+        error=logx.safe_text(error) if error else "",
+    )
+
+
+def send_text(openid, content, bot_id=None, profile=""):
     """客服消息推送文本。返回是否送达。"""
     for attempt in range(2):
+        started = time.time()
+        bid = bot_id or _default_bot_id()
         token = access_token(force=(attempt == 1), bot_id=bot_id)
         if not token:
+            _log_outbound(
+                openid, bid, profile, False, started,
+                error_type="AccessTokenMissing", error="access_token 获取失败",
+            )
             return False
         payload = {"touser": openid, "msgtype": "text", "text": {"content": content}}
+        http_status = 0
         try:
             resp = requests.post(
                 f"{API_BASE}/message/custom/send",
@@ -144,13 +165,25 @@ def send_text(openid, content, bot_id=None):
                          **logx.header()},
                 timeout=8,
             )
+            http_status = resp.status_code
             data = resp.json()
         except Exception as exc:
             logx.log_event("wechat_customer_message_send_failed", level="error", message=f"客服消息推送异常: {exc}")
+            _log_outbound(
+                openid, bid, profile, False, started, http_status=http_status,
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
             return False
         errcode = data.get("errcode", -1)
         if errcode == 0:
+            _log_outbound(openid, bid, profile, True, started,
+                          http_status=http_status, errcode=0)
             return True
+        _log_outbound(
+            openid, bid, profile, False, started, http_status=http_status,
+            errcode=errcode, error_type="WechatApiError",
+            error=f"客服消息推送失败 errcode={errcode}",
+        )
         if errcode in (40001, 40014, 42001) and attempt == 0:
             continue        # 令牌失效，强制刷新后重试一次
         logx.log_event("wechat_customer_message_rejected", level="warning", message=f"客服消息推送失败 errcode={errcode}")
@@ -166,7 +199,8 @@ def _ctx_for(profile, pcfg, openid, bot_id=None):
         # 服务号渠道整体不给 shell：不看 profile 配置，手工映射到既有 profile 也一样
         "allow_shell": False,
         "trace_id": logx.current_trace_id(),
-        "notify": lambda line, b=bid: send_text(openid, line, b),
+        "notify": lambda line, b=bid, p=profile: send_text(
+            openid, line, b, profile=p),
         # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
         "confirm_supported": False,
     }
@@ -185,7 +219,7 @@ def _process_message(openid, text, bot_id=None):
         kind = action.get("type")
         if kind == "text":
             if action.get("text"):
-                send_text(openid, action["text"], bid)
+                send_text(openid, action["text"], bid, profile=profile)
         else:
             logx.log_event("wechat_unsupported_action_ignored", message=f"暂不支持的动作 type={kind} profile={profile}")
 
@@ -219,6 +253,10 @@ def _worker_loop():
         try:
             _process_task(task)
         except Exception as exc:
+            logx.log_event(
+                "error", channel=CHANNEL_KEY, stage="wechat_worker",
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
             logx.log_event(
                 "wechat_task_failed", level="error",
                 message=f"处理任务异常 kind={task.get('kind')}: {exc}")
@@ -256,25 +294,72 @@ def _dispatch(root, bot_id=None):
     msg_id = _text_of(root, "MsgId")
     event = _text_of(root, "Event")
     create_time = _text_of(root, "CreateTime")
+    event_kind = event or msg_type
+    msg_fp = logx.fp(msg_id)
+    chat_fp = logx.fp(openid)
+    sender_fp = logx.fp(openid)
+    bot_fp = logx.fp(bid)
+    logx.log_event(
+        "inbound_normalized", channel=CHANNEL_KEY, event_kind=event_kind,
+        platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+        sender_fp=sender_fp, bot_id_fp=bot_fp,
+        response_url_present=False,
+    )
     if not openid:
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind=event_kind,
+            result="missing_identity", reason="missing_openid",
+            bot_id_fp=bot_fp,
+        )
         return
     if msg_type == "event" and event in ("subscribe", "unsubscribe"):
         # 事件没有 MsgId，按微信推荐的 FromUserName + CreateTime 排重
         if not _seen.first_seen(f"{bid}:evt:{openid}:{create_time}:{event}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind=event_kind,
+                result="duplicate", reason="dedup",
+                chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         logx.enqueue(TASK_QUEUE, {"kind": event, "openid": openid, "bot_id": bid})
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind=event_kind,
+            result="accepted", reason="",
+            chat_id_fp=chat_fp, sender_fp=sender_fp, bot_id_fp=bot_fp,
+        )
         logx.log_event("wechat_event_enqueued", message=f"事件已入队 event={event} queue={TASK_QUEUE.qsize()}")
         return
     if msg_type == "event":
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind=event_kind,
+            result="invalid_event", reason="unsupported_event",
+            chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+        )
         return          # 其他事件（菜单点击等）暂不处理
     text = _message_text(root, msg_type)
     if not text:
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind=event_kind,
+            result="missing_text", reason="unsupported_or_empty",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+        )
         return
     msg_key = f"msgid:{msg_id}" if msg_id else f"evt:{openid}:{create_time}:{msg_type}"
     if not _seen.first_seen(f"{bid}:{msg_key}"):
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind=event_kind,
+            result="duplicate", reason="dedup",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+        )
         return
     logx.enqueue(TASK_QUEUE, {"kind": "message", "openid": openid, "text": text,
                              "bot_id": bid})
+    logx.log_event(
+        "dispatch_result", channel=CHANNEL_KEY, event_kind=event_kind,
+        result="accepted", reason="",
+        platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+        sender_fp=sender_fp, bot_id_fp=bot_fp,
+    )
     logx.log_event("wechat_message_enqueued", message=f"消息已入队 type={msg_type} len={len(text)} queue={TASK_QUEUE.qsize()}")
 
 
@@ -325,6 +410,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 code, body = self._handle_post()
             except Exception as exc:
+                logx.log_event(
+                    "error", channel=CHANNEL_KEY, stage="wechat_post",
+                    error_type=logx.error_type(exc), error=logx.safe_error(exc),
+                )
                 logx.log_event("wechat_post_exception", level="error",
                                message=f"POST 处理异常: {exc}")
                 code, body = 200, "success"
@@ -340,6 +429,11 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0 or length > 1024 * 1024:
             return 400, ""
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        if not logx.trace_id_from_headers(self.headers):
+            logx.log_event(
+                "inbound_received", channel=CHANNEL_KEY, method="POST",
+                path=CALLBACK_PATH, body_bytes=len(raw.encode("utf-8")),
+            )
         qs = parse_qs(urlparse(self.path).query)
         msg_signature = qs.get("msg_signature", [""])[0]
         timestamp = qs.get("timestamp", [""])[0]

@@ -29,6 +29,7 @@
 
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
 """
+import functools
 import glob
 import hashlib
 import json
@@ -394,6 +395,90 @@ def _allowed_tools(ctx):
     return {t["function"]["name"] for t in configured_tools(ctx.get("cfg") or {})}
 
 
+def _log_tool_call(ctx, name, started, ok, error_type="", error="", **extra):
+    logx.log_event(
+        "tool_call",
+        channel=(ctx or {}).get("channel", ""),
+        profile=(ctx or {}).get("profile", ""),
+        tool=name,
+        ok=bool(ok),
+        elapsed_ms=int((time.time() - started) * 1000),
+        error_type=error_type,
+        error=logx.safe_text(error) if error else "",
+        **extra,
+    )
+
+
+def _probe_extra(command):
+    """probe 命令只记形状与指纹，不落原始 argv。"""
+    raw = str(command or "")
+    try:
+        argv = shlex.split(raw, posix=True)
+    except ValueError:
+        argv = raw.split()
+    return {
+        "argv0": os.path.basename(argv[0]) if argv else "",
+        "argc": len(argv),
+        "argv_fp": logx.fp(" ".join(argv)) if argv else "",
+        "has_pipe": "|" in raw,
+    }
+
+
+def _observed_turn(kind, ctx_index):
+    """编排层公共边界：统一 trace_scope，并成对记录 turn_start / turn_end。"""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            ctx = kwargs.get("ctx")
+            if ctx is None and len(args) > ctx_index:
+                ctx = args[ctx_index]
+            if not isinstance(ctx, dict):
+                ctx = {}
+            tid = str(ctx.get("trace_id") or "").strip() or logx.ensure_trace_id()
+            ctx["trace_id"] = tid
+            ctx["_obs_rounds"] = 0
+            started = time.time()
+            result = "ok"
+            et = ""
+            actions = None
+            with logx.trace_scope(tid):
+                logx.log_event(
+                    "turn_start",
+                    channel=ctx.get("channel", ""),
+                    profile=ctx.get("profile", ""),
+                    event_kind=kind,
+                    confirm_supported=bool(ctx.get("confirm_supported")),
+                )
+                try:
+                    actions = fn(*args, **kwargs)
+                    return actions
+                except Exception as exc:
+                    result = "error"
+                    et = logx.error_type(exc)
+                    logx.log_event(
+                        "error",
+                        channel=ctx.get("channel", ""),
+                        profile=ctx.get("profile", ""),
+                        stage=kind,
+                        error_type=et,
+                        error=logx.safe_error(exc),
+                    )
+                    raise
+                finally:
+                    logx.log_event(
+                        "turn_end",
+                        channel=ctx.get("channel", ""),
+                        profile=ctx.get("profile", ""),
+                        result=result,
+                        rounds=int(ctx.get("_obs_rounds") or 0),
+                        action_count=len(actions) if isinstance(actions, list) else 0,
+                        elapsed_ms=int((time.time() - started) * 1000),
+                        error_type=et,
+                    )
+        return wrapper
+    return deco
+
+
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
@@ -408,6 +493,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     allowed_tools = _allowed_tools(ctx)
     tools_ok = bool(allowed_tools)
     for rnd in range(MAX_TOOL_ROUNDS):
+        ctx["_obs_rounds"] = rnd + 1
         allow_tools = tools_ok and rnd < MAX_TOOL_ROUNDS - 1
         raw = _as_message(chat_message(
             messages, ctx["cfg"], ctx.get("mock", False), allow_tools=allow_tools))
@@ -434,6 +520,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
         # 本地兜底：只执行首个 call，其余补 tool 回执（兼容端点可能忽略 parallel_tool_calls:false）
         for idx, call in enumerate(calls):
             name, args, call_id = _tool_call_args(call)
+            tool_started = time.time()
             if idx > 0:
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": "本轮不支持并行调用"}
@@ -445,6 +532,10 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
             if tool is None or name not in allowed_tools:
                 receipt = (f"未知工具：{name}" if tool is None
                            else f"工具 {name} 未在当前 profile 开放")
+                _log_tool_call(
+                    ctx, name, tool_started, False,
+                    "UnknownTool" if tool is None else "ToolNotAllowed", receipt,
+                )
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": receipt}
                 messages.append(tool_msg)
@@ -453,7 +544,16 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                 continue
             if name == "probe":
                 # 结果只回喂模型并落 history；不推 IM，不进 undelivered.jsonl
-                result = _exec_probe(args.get("command") or "", ctx)
+                extra = _probe_extra(args.get("command") or "")
+                try:
+                    result = _exec_probe(args.get("command") or "", ctx)
+                except Exception as exc:
+                    _log_tool_call(
+                        ctx, name, tool_started, False,
+                        logx.error_type(exc), logx.safe_error(exc), **extra,
+                    )
+                    raise
+                _log_tool_call(ctx, name, tool_started, True, **extra)
                 tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result}
                 messages.append(tool_msg)
                 if persist:
@@ -462,6 +562,8 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                 cmd = _normalize_propose(args.get("command") or "")
                 if not cmd:
                     receipt = "空命令，未渲染确认卡片"
+                    _log_tool_call(ctx, name, tool_started, False,
+                                   "EmptyCommand", receipt)
                     tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
                     messages.append(tool_msg)
                     if persist:
@@ -469,11 +571,14 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                     continue
                 if not allow_confirm:
                     receipt = "当前渠道不支持确认卡片，未执行运维提议"
+                    _log_tool_call(ctx, name, tool_started, False,
+                                   "ConfirmUnsupported", receipt)
                     tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
                     messages.append(tool_msg)
                     if persist:
                         _append_message(key, tool_msg)
                     continue
+                _log_tool_call(ctx, name, tool_started, True)
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": "已渲染确认卡片，等待用户确认"}
                 messages.append(tool_msg)
@@ -489,7 +594,18 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                         _append_message(key, tail)
                 return [confirm(_pend(cmd, ctx), cmd)]
             else:
-                _, receipt = default_registry().call(name, args, ctx)
+                try:
+                    ok, receipt = default_registry().call(name, args, ctx)
+                except Exception as exc:
+                    _log_tool_call(
+                        ctx, name, tool_started, False,
+                        logx.error_type(exc), logx.safe_error(exc),
+                    )
+                    raise
+                _log_tool_call(
+                    ctx, name, tool_started, ok,
+                    "" if ok else "ToolExecutionError", "" if ok else receipt,
+                )
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": receipt}
                 messages.append(tool_msg)
@@ -501,6 +617,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     return [text(final)]
 
 
+@_observed_turn("message", 1)
 def respond(content, ctx):
     """被动回复。返回动作列表；空列表表示本层决定什么都不发。"""
     content = (content or "").strip()
@@ -545,25 +662,53 @@ def respond(content, ctx):
     return _run_tool_loop(messages, ctx, allow_confirm=_confirm_supported(ctx), persist=True)
 
 
-def push(prompt, cfg, agent_name=""):
+def push(prompt, cfg, agent_name="", profile=""):
     """主动推送：复用工具回环但不读写历史、不渲染卡片。"""
     home = _load_home() or {}
     channel = home.get("name") or "定时任务"
     chat_id = home.get("chat_id") or ""
+    tid = logx.current_trace_id() or logx.new_trace_id()
     ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id,
-           "allow_shell": profile_allows_shell(cfg),
-           "trace_id": logx.current_trace_id()}
-    runtime = _ensure_plugin_runtime()
-    messages = [
-        {"role": "system", "content": build_system_prompt(
-            agent_name=agent_name, channel=channel,
-            has_tools=bool(configured_tools(cfg)),
-            has_shell=profile_allows_shell(cfg),
-            max_tool_rounds=MAX_TOOL_ROUNDS,
-            skills_prompt=runtime.skill_prompt(cfg) if runtime is not None else None)},
-        {"role": "user", "content": prompt},
-    ]
-    return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
+           "profile": profile, "allow_shell": profile_allows_shell(cfg),
+           "trace_id": tid, "_obs_rounds": 0}
+    started = time.time()
+    result = "ok"
+    et = ""
+    actions = None
+    with logx.trace_scope(tid):
+        logx.log_event(
+            "turn_start", channel=channel, profile=profile,
+            event_kind="push", confirm_supported=False,
+        )
+        try:
+            runtime = _ensure_plugin_runtime()
+            messages = [
+                {"role": "system", "content": build_system_prompt(
+                    agent_name=agent_name, channel=channel,
+                    has_tools=bool(configured_tools(cfg)),
+                    has_shell=profile_allows_shell(cfg),
+                    max_tool_rounds=MAX_TOOL_ROUNDS,
+                    skills_prompt=runtime.skill_prompt(cfg) if runtime is not None else None)},
+                {"role": "user", "content": prompt},
+            ]
+            actions = _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
+            return actions
+        except Exception as exc:
+            result = "error"
+            et = logx.error_type(exc)
+            logx.log_event(
+                "error", channel=channel, profile=profile, stage="push",
+                error_type=et, error=logx.safe_error(exc),
+            )
+            raise
+        finally:
+            logx.log_event(
+                "turn_end", channel=channel, profile=profile,
+                result=result, rounds=int(ctx.get("_obs_rounds") or 0),
+                action_count=len(actions) if isinstance(actions, list) else 0,
+                elapsed_ms=int((time.time() - started) * 1000),
+                error_type=et,
+            )
 
 
 # ---------------------------------------------------------------- 确认
@@ -650,6 +795,7 @@ def purge_session(profile, channel, chat_id, bot_id="", corp_id="", user_id=""):
     return cleared
 
 
+@_observed_turn("card_action", 0)
 def on_choice(ctx, choice_id, accept=True):
     """按钮回传。只执行本会话登记过的那条动作，不接受任何渠道回传的命令正文。"""
     with _PENDING_LOCK:

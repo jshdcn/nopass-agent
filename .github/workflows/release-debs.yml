@@ -87,6 +87,7 @@ jobs:
         run: |
           python3 tests/test_orchestrator.py
           python3 tests/test_logx.py
+          python3 tests/test_observability.py
           python3 tests/test_stream_echo.py
           python3 tests/test_adapter_dedup.py
           python3 tests/test_feishu_card.py

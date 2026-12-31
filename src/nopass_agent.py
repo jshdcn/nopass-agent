@@ -488,7 +488,7 @@ def _targets(cfg):
     return chain
 
 
-def _call_llm(base, key, model, history, cfg, tools=None):
+def _call_llm_impl(base, key, model, history, cfg, tools=None):
     """单次调用。返回 (ok, assistant 消息 dict 或错误文本, 是否限流)。"""
     payload = {
         "model": model,
@@ -537,6 +537,39 @@ def _call_llm(base, key, model, history, cfg, tools=None):
     if not message.get("content") and not message.get("tool_calls"):
         return False, "返回空内容", False
     return True, message, False
+
+
+def _call_llm(base, key, model, history, cfg, tools=None):
+    """模型 HTTP 调用入口：保留原有返回值，统一记录 llm_http。"""
+    started = time.time()
+    try:
+        result = _call_llm_impl(base, key, model, history, cfg, tools=tools)
+    except Exception as exc:
+        logx.log_event(
+            "llm_http", model=model, phase="request", status="error",
+            has_tools=bool(tools),
+            elapsed_ms=int((time.time() - started) * 1000),
+            error_type=logx.error_type(exc), error=logx.safe_error(exc),
+        )
+        raise
+    ok, out, limited = result
+    if ok:
+        logx.log_event(
+            "llm_http", model=model, phase="request", status="ok",
+            has_tools=bool(tools),
+            elapsed_ms=int((time.time() - started) * 1000),
+            error_type="", error="",
+        )
+    else:
+        logx.log_event(
+            "llm_http", model=model, phase="request",
+            status="rate_limited" if limited else "error",
+            has_tools=bool(tools),
+            elapsed_ms=int((time.time() - started) * 1000),
+            error_type="RateLimited" if limited else "LLMError",
+            error=logx.safe_text(out),
+        )
+    return result
 
 
 def chat(history, cfg, mock, allow_tools=True):

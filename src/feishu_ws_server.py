@@ -103,31 +103,52 @@ def send_text(chat_id, text, bot_id=None):
 def _send_card(chat_id, card_json, bot_id=None):
     """用指定机器人身份发一条交互卡片。失败只记日志。"""
     bid = bot_id or _default_bot_id()
-    client = _client_for(bid)
-    if client is None:
-        logx.log_event("feishu_card_client_uninitialized", level="warning", message=f"[飞书] 发卡片失败：客户端未初始化({bid})")
-        return
+    started = time.time()
+    ok = False
+    et = ""
+    detail = ""
     try:
-        body = (
-            CreateMessageRequestBody.builder()
-            .receive_id(chat_id)
-            .msg_type("interactive")
-            .content(card_json)
-            .build()
+        client = _client_for(bid)
+        if client is None:
+            et = "ClientUnavailable"
+            detail = "客户端未初始化"
+            logx.log_event("feishu_card_client_uninitialized", level="warning", message=f"[飞书] 发卡片失败：客户端未初始化({bid})")
+            return
+        try:
+            body = (
+                CreateMessageRequestBody.builder()
+                .receive_id(chat_id)
+                .msg_type("interactive")
+                .content(card_json)
+                .build()
+            )
+            req = (
+                CreateMessageRequest.builder()
+                .receive_id_type("chat_id")
+                .request_body(body)
+                .build()
+            )
+            resp = client.im.v1.message.create(req)
+            if not resp.success():
+                et = "FeishuCardError"
+                detail = f"code={resp.code} msg={resp.msg}"
+                logx.log_event(
+                    "feishu_card_send_failed", level="warning",
+                    message=f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}")
+            else:
+                ok = True
+        except Exception as exc:
+            et = logx.error_type(exc)
+            detail = logx.safe_error(exc)
+            logx.log_event("feishu_card_send_exception", level="warning", message=f"[飞书] 发卡片异常({bid}): {exc}")
+    finally:
+        logx.log_event(
+            "outbound_result", channel=CHANNEL_KEY,
+            chat_id_fp=logx.fp(chat_id), bot_id_fp=logx.fp(bid),
+            transport="http", ok=bool(ok), fallback=False,
+            elapsed_ms=int((time.time() - started) * 1000),
+            error_type=et, error=logx.safe_text(detail) if detail else "",
         )
-        req = (
-            CreateMessageRequest.builder()
-            .receive_id_type("chat_id")
-            .request_body(body)
-            .build()
-        )
-        resp = client.im.v1.message.create(req)
-        if not resp.success():
-            logx.log_event(
-                "feishu_card_send_failed", level="warning",
-                message=f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}")
-    except Exception as exc:
-        logx.log_event("feishu_card_send_exception", level="warning", message=f"[飞书] 发卡片异常({bid}): {exc}")
 
 
 def run_actions(chat_id, actions, sender="", bot_id=None):
@@ -203,17 +224,47 @@ def _fetch_message_text(message_id, bot_id=None):
 def _handle_message_impl(data, bot_id=None):
     """解报文 -> 交给编排层 -> 执行动作。（在独立线程里跑）"""
     bid = bot_id or _default_bot_id()
+    profile = ""
     try:
         event = getattr(data, "event", None)
         message = getattr(event, "message", None)
         if message is None:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="invalid_event", reason="missing_message",
+                bot_id_fp=logx.fp(bid),
+            )
             return
+        msg_id = getattr(message, "message_id", "") or ""
+        chat_id = getattr(message, "chat_id", "") or ""
+        sender_obj = getattr(event, "sender", None)
+        sender = ""
+        sender_type = ""
+        if sender_obj is not None:
+            sender_type = getattr(sender_obj, "sender_type", "") or ""
+        sender_id = getattr(sender_obj, "sender_id", None)
+        if sender_id is not None:
+            sender = getattr(sender_id, "open_id", "") or ""
+        msg_fp = logx.fp(msg_id)
+        chat_fp = logx.fp(chat_id)
+        sender_fp = logx.fp(sender)
+        bot_fp = logx.fp(bid)
         if getattr(message, "message_type", "text") != "text":
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_text", reason="unsupported_type",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
 
         try:
             content = json.loads(getattr(message, "content", "") or "{}")
         except Exception:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_text", reason="invalid_content",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         text = (content.get("text") or "").strip()
 
@@ -224,10 +275,25 @@ def _handle_message_impl(data, bot_id=None):
                 text = text.replace(key, "")
         text = text.strip()
         if not text:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_text", reason="empty_text",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
 
-        msg_id = getattr(message, "message_id", "") or ""
+        logx.log_event(
+            "inbound_normalized", channel=CHANNEL_KEY, event_kind="message",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=sender_fp, bot_id_fp=bot_fp,
+            response_url_present=False,
+        )
         if not _seen.first_seen(f"{bid}:{msg_id}"):
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="duplicate", reason="dedup",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
 
         # 引用回复：原文不在本条正文里，反查后注入给编排层（编排层只收到拼好的文本）
@@ -235,28 +301,45 @@ def _handle_message_impl(data, bot_id=None):
         if quoted:
             text = f"[Replying to: {quoted}]\n{text}"
 
-        chat_id = getattr(message, "chat_id", "") or ""
         if not chat_id:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_identity", reason="missing_chat_id",
+                platform_msg_id_fp=msg_fp, bot_id_fp=bot_fp,
+            )
             return
-
-        sender = ""
-        sender_type = ""
-        sender_obj = getattr(event, "sender", None)
-        sender_id = getattr(sender_obj, "sender_id", None)
-        if sender_id is not None:
-            sender = getattr(sender_id, "open_id", "") or ""
-        if sender_obj is not None:
-            sender_type = getattr(sender_obj, "sender_type", "") or ""
         # 机器人/应用自己发的消息按协议忽略
         if sender_type and sender_type != "user":
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="invalid_event", reason="non_user_sender",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议直接结束
         if not sender:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="missing_identity", reason="missing_sender",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bid, sender)
         if not profile:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+                result="profile_missing", reason="profile_not_mapped",
+                platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+                sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             return
 
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind="message",
+            result="accepted", reason="",
+            platform_msg_id_fp=msg_fp, chat_id_fp=chat_fp,
+            sender_fp=sender_fp, bot_id_fp=bot_fp,
+        )
         actions = respond(text, {
             "cfg": pcfg, "profile": profile, "bot_id": bid,
             "mock": False, "channel": CHANNEL,
@@ -269,6 +352,10 @@ def _handle_message_impl(data, bot_id=None):
             "confirm_supported": True,        })
         run_actions(chat_id, actions, sender, bid)
     except Exception as exc:
+        logx.log_event(
+            "error", channel=CHANNEL_KEY, profile=profile, stage="feishu_message",
+            error_type=logx.error_type(exc), error=logx.safe_error(exc),
+        )
         logx.log_event("feishu_message_handle_exception", level="warning", message=f"[飞书] 处理异常({bid}): {exc}")
 
 
@@ -283,7 +370,13 @@ def handle_message(data, bot_id=None, trace_id=None):
 
 def on_message(data, bot_id=None, trace_id=None):
     """事件回调：必须立刻返回，重活丢线程，否则阻塞 ws 心跳。"""
-    tid = str(trace_id or "").strip() or logx.current_trace_id() or logx.new_trace_id()
+    current = str(trace_id or "").strip() or logx.current_trace_id()
+    tid = current or logx.new_trace_id()
+    if not current:
+        logx.log_event(
+            "inbound_received", trace_id=tid, channel=CHANNEL_KEY,
+            method="websocket", path="message", body_bytes=0,
+        )
     logx.spawn(handle_message, data, bot_id, tid, name="feishu-message").start()
 
 
@@ -314,18 +407,57 @@ def _card_ctx(data, bot_id=None):
 def _handle_card_action_impl(data, bot_id=None):
     """按钮回传的执行体：解析 pid -> on_choice 按需执行 -> 结果发文本。（独立线程）"""
     bid = bot_id or _default_bot_id()
+    profile = ""
     try:
         pid, accept = parse_card_action(data)
+        event = getattr(data, "event", None)
+        context = getattr(event, "context", None) if event is not None else None
+        operator = getattr(event, "operator", None) if event is not None else None
+        chat_id = (getattr(context, "open_chat_id", "") or "") if context is not None else ""
+        sender = (getattr(operator, "open_id", "") or "") if operator is not None else ""
+        card_msg_id = (getattr(context, "open_message_id", "") or "") if context is not None else ""
+        chat_fp = logx.fp(chat_id)
+        sender_fp = logx.fp(sender)
+        bot_fp = logx.fp(bid)
         if not pid:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+                result="invalid_event", reason="missing_pid",
+                platform_msg_id_fp=logx.fp(card_msg_id),
+                chat_id_fp=chat_fp, bot_id_fp=bot_fp,
+            )
             return
         ctx = _card_ctx(data, bid)
         if not ctx:
+            logx.log_event(
+                "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+                result="profile_missing", reason="profile_not_mapped",
+                platform_msg_id_fp=logx.fp(card_msg_id),
+                chat_id_fp=chat_fp, sender_fp=sender_fp, bot_id_fp=bot_fp,
+            )
             return
+        profile = ctx.get("profile", "")
+        logx.log_event(
+            "inbound_normalized", channel=CHANNEL_KEY, event_kind="card_action",
+            platform_msg_id_fp=logx.fp(card_msg_id),
+            chat_id_fp=chat_fp, sender_fp=sender_fp, bot_id_fp=bot_fp,
+            response_url_present=False,
+        )
+        logx.log_event(
+            "dispatch_result", channel=CHANNEL_KEY, event_kind="card_action",
+            result="accepted", reason="",
+            platform_msg_id_fp=logx.fp(card_msg_id),
+            chat_id_fp=chat_fp, sender_fp=sender_fp, bot_id_fp=bot_fp,
+        )
         actions = on_choice(ctx, pid, accept)
         chat_id = ctx.get("chat_id", "")
         if chat_id:
             run_actions(chat_id, actions, ctx.get("sender", ""), bid)
     except Exception as exc:
+        logx.log_event(
+            "error", channel=CHANNEL_KEY, profile=profile, stage="feishu_card_action",
+            error_type=logx.error_type(exc), error=logx.safe_error(exc),
+        )
         logx.log_event("feishu_card_action_exception", level="warning", message=f"[飞书] 卡片回传处理异常({bid}): {exc}")
 
 
@@ -340,7 +472,14 @@ def _handle_card_action(data, bot_id=None, trace_id=None):
 
 def on_card_action(data, bot_id=None):
     """card.action.trigger 回调：立刻回 toast，重活丢线程。"""
-    logx.spawn(_handle_card_action, data, bot_id, logx.new_trace_id(),
+    current = logx.current_trace_id()
+    tid = current or logx.new_trace_id()
+    if not current:
+        logx.log_event(
+            "inbound_received", trace_id=tid, channel=CHANNEL_KEY,
+            method="websocket", path="card_action", body_bytes=0,
+        )
+    logx.spawn(_handle_card_action, data, bot_id, tid,
                name="feishu-card").start()
     return P2CardActionTriggerResponse(
         {"toast": {"type": "info", "content": "已收到"}}
@@ -368,6 +507,10 @@ def _process_http_event_impl(event):
                        logx.current_trace_id() or logx.new_trace_id(),
                        name="feishu-card").start()
     except Exception as exc:
+        logx.log_event(
+            "error", channel=CHANNEL_KEY, stage="feishu_webhook",
+            error_type=logx.error_type(exc), error=logx.safe_error(exc),
+        )
         logx.log_event("feishu_http_event_exception", level="warning", message=f"[飞书 webhook] 处理异常: {exc}")
 
 

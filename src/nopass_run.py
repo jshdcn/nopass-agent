@@ -70,7 +70,7 @@ def main(argv):
     except Exception as exc:
         logx.log_event("plugin_init_failed", level="error",
                        message=f"[插件] 初始化失败：{exc}")
-    actions = push(prompt, cfg, (cfg.get("AI_NAME") or "").strip())
+    actions = push(prompt, cfg, (cfg.get("AI_NAME") or "").strip(), profile=profile)
     out = texts(actions)
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
