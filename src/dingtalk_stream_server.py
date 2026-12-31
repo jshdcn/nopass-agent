@@ -30,8 +30,6 @@ from dotenv import load_dotenv
 import dingtalk_stream
 from dingtalk_stream import AckMessage
 
-import endpoints
-from bot_identity import extract_bot_id, channel_key
 from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
@@ -65,8 +63,9 @@ def send_text(chat_id, text, bot_id=None):
 class BotHandler(dingtalk_stream.ChatbotHandler):
     async def process(self, callback):
         incoming = dingtalk_stream.ChatbotMessage.from_dict(callback.data)
-        # 机器人身份只从平台报文里的 robotCode 取；client_id 属于连接域。
-        bot_id = extract_bot_id(channel_key(CHANNEL_KEY), callback.data or {})
+        # 机器人身份只从平台报文里的 robotCode 取；client_id 属于端点域。
+        data = callback.data if isinstance(callback.data, dict) else {}
+        bot_id = str(data.get("robotCode") or data.get("robot_code") or "").strip()
         if not bot_id:
             return AckMessage.STATUS_OK, "OK"
 
@@ -193,18 +192,17 @@ def _resolve_mode(raw):
 
 
 def _load_runtime():
-    """连接域：实例级模式和 Stream 应用凭据；不读 bot 身份文件。"""
-    env = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
-    mode = _resolve_mode(env.get("DINGTALK_MODE", "stream"))
+    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
+    mode = _resolve_mode(os.getenv("DINGTALK_MODE", "stream"))
     if not mode:
         raise RuntimeError("DINGTALK_MODE 只支持 stream / webhook / both")
-    client_id = str(env.get("DINGTALK_CLIENT_ID") or "").strip()
-    client_secret = str(env.get("DINGTALK_CLIENT_SECRET") or "").strip()
+    client_id = os.getenv("DINGTALK_CLIENT_ID", "").strip()
+    client_secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
     if mode in ("stream", "both") and not (client_id and client_secret):
         raise RuntimeError(
             "钉钉开启 Stream 但缺少 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET")
     if mode in ("webhook", "both"):
-        if not (str(env.get("DINGTALK_SIGN_SECRET") or "").strip() or client_secret):
+        if not (os.getenv("DINGTALK_SIGN_SECRET", "").strip() or client_secret):
             raise RuntimeError(
                 "钉钉开启 Webhook 但缺少 DINGTALK_SIGN_SECRET / "
                 "DINGTALK_CLIENT_SECRET")
@@ -246,8 +244,7 @@ def main():
             log.warning(f"[钉钉] 长连接线程异常({client_id}): {exc}")
 
     if need_stream:
-        endpoint_cfg = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
-        secret = str(endpoint_cfg.get("DINGTALK_CLIENT_SECRET") or "").strip()
+        secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
         threading.Thread(
             target=_run_stream, args=(stream_client_id, secret),
             name=f"dingtalk-stream-{stream_client_id}", daemon=True,
@@ -261,10 +258,9 @@ def main():
             pass
         return 0
 
-    endpoint_cfg = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
-    host = str(endpoint_cfg.get("DINGTALK_WEBHOOK_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    host = os.getenv("DINGTALK_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
     try:
-        port = int(endpoint_cfg.get("DINGTALK_WEBHOOK_PORT") or "9003")
+        port = int(os.getenv("DINGTALK_WEBHOOK_PORT", "9003") or "9003")
     except ValueError:
         log.warning("DINGTALK_WEBHOOK_PORT 不是合法端口。")
         return 1

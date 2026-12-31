@@ -1,63 +1,30 @@
-"""连接域：端点、传输模式、监听地址、验签/解密密钥、平台应用凭据。
+"""端点域：只保存平台应用凭据（换 token、调平台 API 用）。
 
-本模块只回答“这条连接/这个应用怎么连、怎么验签、用哪份应用凭据换 token”。
-它不保存 bot_id，不查 profile，不决定某条消息由谁处理，也不看 home。
+端点/传输配置（MODE、监听地址、验签/解密密钥）仍由实例 env 管理，本模块不碰。
+机器人身份不放在这里；bot_id 由各渠道从入站报文提取。
 
-目录约定：
-  /etc/nopass-agent/endpoints/<channel>/endpoint.env
-      可选，端点/传输配置；没有时退回旧的 /etc/nopass-agent/env。
-  /etc/nopass-agent/endpoints/<channel>/apps/<name>.env
-      可选，一个文件一份平台应用凭据（同一端点下可以为多个 bot 换 token）。
-      没有 apps 目录时，把端点 env 里的单套应用凭据当默认应用。
-
-字段归属：
-  endpoint.env（连接域）
-      *_MODE, *_WEBHOOK_HOST/PORT, *_LISTEN_HOST/PORT,
-      FEISHU_ENCRYPT_KEY/VERIFICATION_TOKEN,
-      DINGTALK_SIGN_SECRET,
-      WECOM_BOT_TOKEN/ENCODING_AES_KEY,
-      WECHAT_SERVICE_TOKEN/ENCODING_AES_KEY
-  apps/*.env（连接域内的应用凭据，不是 bot 身份文件）
-      feishu          FEISHU_APP_ID / FEISHU_APP_SECRET
-      dingtalk        DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET
-      wechat-service  WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET
+多应用凭据目录：/etc/nopass-agent/endpoints/<channel>/apps/<name>.env
+没有该目录时退回 /etc/nopass-agent/env 里的旧单应用凭据。
 """
 import glob
 import os
 
-from bot_identity import channel_key
-
 ENDPOINTS_ROOT = "/etc/nopass-agent/endpoints"
 ENV_PATH = "/etc/nopass-agent/env"
+
+CHANNEL_ALIASES = {
+    "feishu": "feishu", "飞书": "feishu",
+    "dingtalk": "dingtalk", "钉钉": "dingtalk",
+    "wecom": "wecom", "企业微信": "wecom",
+    "wechat-service": "wechat-service", "wechat": "wechat-service",
+    "微信服务号": "wechat-service", "服务号": "wechat-service",
+}
 
 _APP_KEYS = {
     "feishu": {"FEISHU_APP_ID", "FEISHU_APP_SECRET"},
     "dingtalk": {"DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET"},
     "wecom": set(),
     "wechat-service": {
-        "WECHAT_SERVICE_APP_ID", "WECHAT_SERVICE_APP_SECRET",
-    },
-}
-
-# 端点/连接域键，仅用于文档化与过滤 endpoint.env。
-_TRANSPORT_KEYS = {
-    "feishu": {
-        "FEISHU_MODE", "FEISHU_WEBHOOK_HOST", "FEISHU_WEBHOOK_PORT",
-        "FEISHU_ENCRYPT_KEY", "FEISHU_VERIFICATION_TOKEN",
-        "FEISHU_APP_ID", "FEISHU_APP_SECRET",
-    },
-    "dingtalk": {
-        "DINGTALK_MODE", "DINGTALK_WEBHOOK_HOST", "DINGTALK_WEBHOOK_PORT",
-        "DINGTALK_SIGN_SECRET", "DINGTALK_CLIENT_ID", "DINGTALK_CLIENT_SECRET",
-    },
-    "wecom": {
-        "WECOM_MODE", "WECOM_WEBHOOK_HOST", "WECOM_WEBHOOK_PORT",
-        "WECOM_BOT_TOKEN", "WECOM_BOT_ENCODING_AES_KEY",
-        "WECHAT_BOT_ID", "WECHAT_BOT_SECRET", "WECOM_BOT_ID",
-    },
-    "wechat-service": {
-        "WECHAT_SERVICE_LISTEN_HOST", "WECHAT_SERVICE_LISTEN_PORT",
-        "WECHAT_SERVICE_TOKEN", "WECHAT_SERVICE_ENCODING_AES_KEY",
         "WECHAT_SERVICE_APP_ID", "WECHAT_SERVICE_APP_SECRET",
     },
 }
@@ -88,29 +55,9 @@ def _base_env(env_path=None):
     return data
 
 
-def endpoint_env(channel, env_path=None, endpoints_dir=None):
-    """返回连接域配置。
-
-    有 endpoints/<channel>/endpoint.env 时只让其中的端点域键覆盖旧 env；
-    没有时完全退回旧 env，保证单 bot 部署兼容。
-    """
-    key = channel_key(channel)
-    data = _base_env(env_path)
-    root = endpoints_dir or os.environ.get("NOPASS_ENDPOINTS_DIR") or ENDPOINTS_ROOT
-    path = os.path.join(root, key, "endpoint.env")
-    override = _read_env_file(path)
-    allowed = _TRANSPORT_KEYS.get(key, set())
-    if override:
-        for name, value in override.items():
-            if name in allowed:
-                data[name] = value
-    return data
-
-
-def endpoint_value(channel, name, default="", env_path=None, endpoints_dir=None):
-    value = str(endpoint_env(channel, env_path=env_path,
-                             endpoints_dir=endpoints_dir).get(name) or "").strip()
-    return value or default
+def channel_key(channel):
+    raw = str(channel or "").strip()
+    return CHANNEL_ALIASES.get(raw.lower(), CHANNEL_ALIASES.get(raw, raw))
 
 
 def load_app_credentials(channel, env_path=None, endpoints_dir=None):
@@ -133,7 +80,7 @@ def load_app_credentials(channel, env_path=None, endpoints_dir=None):
         return apps
 
     # 旧部署：应用凭据和端点配置都在实例 env 里。
-    base = endpoint_env(key, env_path=env_path, endpoints_dir=endpoints_dir)
+    base = _base_env(env_path)
     cfg = {name: str(base.get(name) or "").strip()
            for name in allowed if str(base.get(name) or "").strip()}
     if len(cfg) == len(allowed):
@@ -144,7 +91,7 @@ def load_app_credentials(channel, env_path=None, endpoints_dir=None):
 
 
 def app_id_of(channel, cfg):
-    """应用凭据自己的标识；只在端点域内用来选 token 凭据，不当作 bot_id。"""
+    """应用凭据自己的标识，只在端点域内部用于选择 token 凭据。"""
     key = channel_key(channel)
     cfg = cfg or {}
     if key == "feishu":

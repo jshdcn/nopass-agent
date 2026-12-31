@@ -150,12 +150,12 @@ Hooks排在后续版本。
   每条 HTTP 回调的 `response_url` 只用于本条消息的回复，不按会话缓存、不跨消息复用，
   发送失败只记录，不回退长连接。长连接与 HTTP 回调均支持确认卡片（`button_interaction`），
   点击事件按 `template_card_event` 解析后交给编排层 `on_choice` 执行并回显结果。
-- **连接域与机器人域分开**：端点模式、监听地址、验签/解密密钥、长连接应用凭据在
-  `/etc/nopass-agent/endpoints/<channel>/endpoint.env`，多应用的平台 API 凭据在
-  `/etc/nopass-agent/endpoints/<channel>/apps/*.env`；字段清单见 `docs/field-domains.md`。
-  机器人域不保存传输配置或密钥，`bot_id` 只从入站报文取（飞书 `header.app_id`、钉钉
-  `robotCode`、企微 `aibotid`、服务号 `receive_id`）。本地不维护 bot 与传输方式的绑定表；
-  跨企业多租户按独立实例部署。
+- **端点域与机器人域分开**：平台应用凭据在
+  `/etc/nopass-agent/endpoints/<channel>/apps/*.env`（没有该目录时退回 `/etc/nopass-agent/env`）；
+  端点 MODE、监听地址、验签/解密密钥仍按原方式读 `/etc/nopass-agent/env`。机器人域不保存
+  平台密钥，`bot_id` 只从入站报文取（飞书 `header.app_id`、钉钉 `robotCode`、企微 `aibotid`、
+  服务号 `receive_id`），本地不维护 bot 与传输方式的绑定表；跨企业多租户按独立实例部署。
+  分层说明见 `docs/field-domains.md`。
 - 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
   `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
   755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。

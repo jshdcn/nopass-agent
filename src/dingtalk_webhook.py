@@ -7,23 +7,19 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import time
-
-import endpoints
-from bot_identity import channel_key, extract_bot_id
 
 CHANNEL = "钉钉"
 CHANNEL_KEY = "dingtalk"
 
 
-def _endpoint_env():
-    return endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+def _env(key, default=""):
+    return (os.environ.get(key) or default).strip()
 
 
 def _sign_secret():
-    env = _endpoint_env()
-    return (str(env.get("DINGTALK_SIGN_SECRET") or "").strip()
-            or str(env.get("DINGTALK_CLIENT_SECRET") or "").strip())
+    return _env("DINGTALK_SIGN_SECRET") or _env("DINGTALK_CLIENT_SECRET")
 
 
 def sign(timestamp, secret):
@@ -83,7 +79,7 @@ def verify_inbound(args, secret=None):
         return {"status": 400, "body": "encrypted callback not supported",
                 "events": []}
 
-    bot_id = extract_bot_id(CHANNEL_KEY, data)
+    bot_id = str(data.get("robotCode") or "").strip()
     msg_type = str(data.get("msgtype") or data.get("msgType") or "")
     if msg_type != "text":
         return {"status": 200, "body": json.dumps({"success": True}),

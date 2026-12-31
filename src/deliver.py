@@ -14,7 +14,7 @@
         同时只允许一条连接。所以只能由 adapter 进程代发，本模块通过
         /var/lib/nopass-agent/wecom.sock 把请求递进去。
 
-平台应用凭据来自连接域 /etc/nopass-agent/endpoints/<channel>/apps/*.env
+平台应用凭据来自端点域 /etc/nopass-agent/endpoints/<channel>/apps/*.env
 （没有该目录时退回 /etc/nopass-agent/env）：
   FEISHU_APP_ID / FEISHU_APP_SECRET
   DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET（robotCode 由 bot_id 传入）
@@ -77,7 +77,7 @@ def _cached(key, fetch):
 # ---------------- 飞书 ----------------
 
 def _resolve_app(channel, bot_id=None):
-    """从连接域取平台应用凭据；bot_id 只用来匹配该应用的标识。"""
+    """从端点域取平台应用凭据；bot_id 只用于匹配平台应用标识。"""
     return endpoints.find_app_credentials(channel, bot_id)
 
 

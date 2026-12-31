@@ -57,7 +57,6 @@ _card_trigger.P2CardActionTriggerResponse = lambda *a, **k: {}
 sys.modules["lark_oapi.event.callback.model.p2_card_action_trigger"] = _card_trigger
 
 import endpoints as EP
-import bot_identity as BI
 import feishu_webhook as FW
 import dingtalk_webhook as DW
 import deliver as D
@@ -144,7 +143,7 @@ write(env_path,
       "FEISHU_MODE=both\nFEISHU_APP_ID=app_ws\nFEISHU_APP_SECRET=sec_ws\n"
       "FEISHU_ENCRYPT_KEY=endpoint_key\nFEISHU_VERIFICATION_TOKEN=endpoint_tok\n")
 endpoints_root = os.path.join(tmp, "endpoints")
-# 连接域 apps 文件只放平台应用凭据；MODE / EncryptKey 不属于这里。
+# 端点域 apps 文件只放平台应用凭据；MODE / EncryptKey 不属于这里。
 write(os.path.join(endpoints_root, "feishu", "apps", "a.env"),
       "FEISHU_APP_ID=cli_A\nFEISHU_APP_SECRET=sec_A\n"
       "FEISHU_MODE=webhook\nFEISHU_ENCRYPT_KEY=ignored_A\n")
@@ -152,7 +151,7 @@ write(os.path.join(endpoints_root, "feishu", "apps", "b.env"),
       "FEISHU_APP_ID=cli_B\nFEISHU_APP_SECRET=sec_B\n"
       "FEISHU_MODE=ws\nFEISHU_ENCRYPT_KEY=ignored_B\n")
 
-print("== 连接域只存端点与应用凭据 ==")
+print("== 端点域只存应用凭据 ==")
 os.environ["NOPASS_ENV_PATH"] = env_path
 os.environ["NOPASS_ENDPOINTS_DIR"] = endpoints_root
 os.environ["FEISHU_MODE"] = "both"
@@ -173,8 +172,6 @@ legacy = EP.load_app_credentials(
 check("无 apps 目录时退回旧单 bot env",
       len(legacy) == 1 and legacy[0].get("_legacy")
       and legacy[0].get("FEISHU_APP_ID") == "app_ws")
-check("bot_id 只从报文取，不查配置",
-      BI.extract_bot_id("feishu", msg_payload("cli_B")) == "cli_B")
 
 print("== 飞书端点单密钥 + 报文取 app_id ==")
 resp_a = FW.verify_inbound(feishu_args(
