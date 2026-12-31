@@ -268,6 +268,8 @@ check("HTTP 上下文字段完整",
       http_ctx.get("confirm_supported") is True
       and http_ctx.get("reply_text") == "原消息"
       and http_ctx.get("chat_id") == "c1", http_ctx)
+check("HTTP 回调不提供流式 notify，只回最终结果",
+      "notify" not in http_ctx, http_ctx)
 
 print("== HTTP 出站调用 ==")
 

@@ -12,7 +12,8 @@ HTTP 回调由统一 receive 入口按 /wecom 收口，本进程只监听本机�
   cron 起的进程既拿不到这条连接、也不能自己再连一条（会把这台服务的连接踢掉）。
   所以本进程在 /var/lib/nopass-agent/wecom.sock 上开一个极小的本地端点，
   由 deliver() 把「会话 ID + 文本」递进来，这里转成长连接上的帧发出去。
-  HTTP 回调模式没有长连接，回复由本进程按回调里的 response_url 发送。
+  HTTP 回调模式没有长连接，回复由本进程按回调里的 response_url 发送；
+  同一条 response_url 可能只允许成功一次，所以 HTTP 入站不推流式中间态，只回最终结果。
 
 凭据（.env）：
   WECHAT_BOT_ID / WECHAT_BOT_SECRET   长连接专用（Secret 与回调版 Token/AESKey 不同）
@@ -151,8 +152,8 @@ def _http_ctx(event, profile, pcfg, bot_id, sender, chat_id):
         "mock": False, "channel": CHANNEL, "chat_id": chat_id,
         "sender": sender, "allow_shell": profile_allows_shell(pcfg),
         "reply_text": event.get("reply_text") or "",
-        "notify": lambda line, b=bot_id: send_text(
-            chat_id, line, b, response_url=response_url),
+        # 同一条 response_url 可能只允许成功回复一次：不传 notify，
+        # 让 /sys 等路径走一次性结果，最后由 _dispatch_http_actions 发一次最终回复。
         "confirm_supported": True,
     }
 
