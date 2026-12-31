@@ -143,6 +143,12 @@ def verify_inbound(args, encrypt_key=None, verification_token=None):
     只使用端点唯一的 Encrypt Key / Verification Token，不遍历机器人配置。
     解密后从 header.app_id 取 bot_id；未知 bot_id 原样交给业务层。
     """
+    trace_id = str(args.get("trace_id") or "").strip()
+    if not trace_id:
+        for _k, _v in (args.get("headers") or {}).items():
+            if str(_k).lower() == "x-trace-id":
+                trace_id = str(_v or "").strip()
+                break
     if args.get("method") != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     try:
@@ -201,24 +207,28 @@ def verify_inbound(args, encrypt_key=None, verification_token=None):
     if event_type == "im.message.receive_v1":
         if not bot_id:
             return {"status": 403, "body": "missing app_id", "events": []}
+        event = {"kind": "message", "payload": payload, "bot_id": bot_id}
+        if trace_id:
+            event["trace_id"] = trace_id
         return {
             "status": 200,
             "headers": {"Content-Type": "application/json; charset=utf-8"},
             "body": json.dumps({"code": 0}),
-            "events": [{"kind": "message", "payload": payload,
-                        "bot_id": bot_id}],
+            "events": [event],
         }
     if event_type == "card.action.trigger":
         if not bot_id:
             return {"status": 403, "body": "missing app_id", "events": []}
+        event = {"kind": "card_action", "payload": payload, "bot_id": bot_id}
+        if trace_id:
+            event["trace_id"] = trace_id
         return {
             "status": 200,
             "headers": {"Content-Type": "application/json; charset=utf-8"},
             "body": json.dumps(
                 {"toast": {"type": "info", "content": "已收到"}},
                 ensure_ascii=False),
-            "events": [{"kind": "card_action", "payload": payload,
-                        "bot_id": bot_id}],
+            "events": [event],
         }
     return {
         "status": 200,

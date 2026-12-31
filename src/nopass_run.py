@@ -23,10 +23,17 @@ sys.path.insert(0, "/opt/nopass-agent")
 ENV_PATH = "/etc/nopass-agent/env"
 JOBS_DIR = "/var/lib/nopass-agent/jobs"
 
+import logx
+
 
 def main(argv):
+    logx.setup()
+    if not logx.current_trace_id():
+        logx.bind_trace(logx.new_trace_id())
     if not argv or argv[0] in ("-h", "--help"):
-        print("用法: NOPASS_PROFILE=<名> nopass-run <任务名>   （读 jobs/<任务名>.txt 作为提示词）")
+        logx.log_event(
+            "nopass_run_usage", level="error",
+            message="用法: NOPASS_PROFILE=<名> nopass-run <任务名>   （读 jobs/<任务名>.txt 作为提示词）")
         return 2
     name = argv[0].strip()
     job_file = os.path.join(JOBS_DIR, f"{name}.txt")
@@ -34,10 +41,12 @@ def main(argv):
         with open(job_file, encoding="utf-8") as fh:
             prompt = fh.read().strip()
     except OSError as exc:
-        print(f"读不到任务文件 {job_file}：{exc}")
+        logx.log_event("nopass_run_job_read_failed", level="error",
+                       message=f"读不到任务文件 {job_file}：{exc}")
         return 2
     if not prompt:
-        print(f"任务文件为空：{job_file}")
+        logx.log_event("nopass_run_job_empty", level="error",
+                       message=f"任务文件为空：{job_file}")
         return 2
 
     from dotenv import load_dotenv
@@ -49,15 +58,18 @@ def main(argv):
 
     profile = (os.getenv("NOPASS_PROFILE") or "").strip()
     if not profile:
-        print("缺少 NOPASS_PROFILE：请显式指定本次任务使用哪个 profile，"
-              "例如 NOPASS_PROFILE=<名> nopass-run <任务名>")
+        logx.log_event(
+            "nopass_run_profile_missing", level="error",
+            message="缺少 NOPASS_PROFILE：请显式指定本次任务使用哪个 profile，"
+                    "例如 NOPASS_PROFILE=<名> nopass-run <任务名>")
         return 2
     cfg = load_profile_config(profile)
     try:
         from plugin_runtime import start_plugin_runtime
         start_plugin_runtime()
     except Exception as exc:
-        print(f"[插件] 初始化失败：{exc}", flush=True)
+        logx.log_event("plugin_init_failed", level="error",
+                       message=f"[插件] 初始化失败：{exc}")
     actions = push(prompt, cfg, (cfg.get("AI_NAME") or "").strip())
     out = texts(actions)
 
@@ -66,14 +78,20 @@ def main(argv):
     channel = home.get("channel") or ""
     chat_id = home.get("target_id") or home.get("chat_id") or ""
     if not (channel and chat_id):
-        print(f"[{stamp}] {name}: 未设置主渠道（发 /sethome），结果仅落日志\n{out}")
+        logx.log_event(
+            "nopass_run_home_missing", level="warning",
+            message=f"[{stamp}] {name}: 未设置主渠道（发 /sethome），结果仅落日志\n{out}")
         return 1
 
     ok, detail = deliver(channel, chat_id, out, bot_id=home.get("bot_id"))
     if ok:
-        print(f"[{stamp}] {name}: 已推送{home.get('name') or channel}")
+        logx.log_event(
+            "nopass_run_push_succeeded",
+            message=f"[{stamp}] {name}: 已推送{home.get('name') or channel}")
         return 0
-    print(f"[{stamp}] {name}: 推送{home.get('name') or channel}失败：{detail}\n{out}")
+    logx.log_event(
+        "nopass_run_push_failed", level="error",
+        message=f"[{stamp}] {name}: 推送{home.get('name') or channel}失败：{detail}\n{out}")
     return 1
 
 

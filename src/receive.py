@@ -12,6 +12,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import logx
+
 MAX_BODY = 2 * 1024 * 1024
 ENV_PATH = "/etc/nopass-agent/env"
 log = logging.getLogger("nopass.receive")
@@ -83,8 +85,9 @@ def filter_routes(routes, manager):
     for path, connector in (routes or {}).items():
         normalized = normalize_path(path)
         if check_installed and connector not in names:
-            log.warning("跳过未安装连接器的入站路由 path=%s connector=%s",
-                        normalized, connector)
+            logx.log_event(
+                "receive_route_skipped", level="warning",
+                message=f"跳过未安装连接器的入站路由 path={normalized} connector={connector}")
             continue
         active[normalized] = connector
     return active
@@ -131,6 +134,13 @@ class ReceiveHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _handle(self):
+        token = logx.bind_headers(self.headers)
+        try:
+            self._handle_impl()
+        finally:
+            logx.reset_trace(token)
+
+    def _handle_impl(self):
         parsed = urlparse(self.path)
         path = normalize_path(parsed.path or "/")
         method = self.command.upper()
@@ -178,7 +188,9 @@ class ReceiveHandler(BaseHTTPRequestHandler):
         try:
             result = manager.verify_inbound(connector, request)
         except Exception as exc:
-            log.error("连接器验签失败 connector=%s: %s", connector, exc)
+            logx.log_event(
+                "receive_verify_failed", level="error",
+                message=f"连接器验签失败 connector={connector}: {exc}")
             self._write(500, "connector error")
             return
         headers = {str(k): v for k, v in (result.get("headers") or {}).items()}
@@ -188,7 +200,9 @@ class ReceiveHandler(BaseHTTPRequestHandler):
             else:
                 body = result.get("body") or ""
         except Exception as exc:
-            log.error("连接器响应体非法 connector=%s: %s", connector, exc)
+            logx.log_event(
+                "receive_response_invalid", level="error",
+                message=f"连接器响应体非法 connector={connector}: {exc}")
             self._write(500, "connector error")
             return
         try:
@@ -200,7 +214,9 @@ class ReceiveHandler(BaseHTTPRequestHandler):
             try:
                 self.server.dispatcher(connector, event)
             except Exception as exc:
-                log.error("事件入队失败 connector=%s: %s", connector, exc)
+                logx.log_event(
+                    "receive_dispatch_failed", level="error",
+                    message=f"事件入队失败 connector={connector}: {exc}")
 
     def do_GET(self):
         self._handle()
@@ -330,10 +346,14 @@ class LocalConnectorManager:
             lower = str(key).lower()
             if lower in {"host", "connection", "proxy-connection",
                          "transfer-encoding", "content-length", "upgrade",
-                         "keep-alive", "te", "trailer"}:
+                         "keep-alive", "te", "trailer",
+                         logx.TRACE_HEADER.lower()}:
                 continue
             headers[str(key)] = str(value)
         headers["Host"] = f"{host}:{port}"
+        trace_id = str(request.get("trace_id") or logx.current_trace_id() or "").strip()
+        if trace_id:
+            headers[logx.TRACE_HEADER] = trace_id
         if method == "POST":
             headers["Content-Length"] = str(len(body))
         conn = http.client.HTTPConnection(host, port, timeout=60)
@@ -365,10 +385,7 @@ def main():
         load_dotenv(ENV_PATH)
     except Exception:
         pass
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
-    )
+    logx.setup()
     host = (os.getenv("NOPASS_RECEIVE_HOST", "127.0.0.1").strip()
             or "127.0.0.1")
     try:
@@ -376,17 +393,20 @@ def main():
         if not 1 <= port <= 65535:
             raise ValueError
     except ValueError:
-        print("NOPASS_RECEIVE_PORT 不是合法端口。")
+        logx.log_event("receive_port_invalid", level="error",
+                       message="NOPASS_RECEIVE_PORT 不是合法端口。")
         return 1
     try:
         upstreams = build_upstreams()
     except ValueError as exc:
-        print(str(exc))
+        logx.log_event("receive_upstream_config_invalid", level="error",
+                       message=str(exc))
         return 1
     manager = LocalConnectorManager(upstreams)
     routes = filter_routes(parse_routes(), manager)
     server = make_server((host, port), manager, lambda *_: None, routes)
-    log.info("统一 HTTP 入站启动 %s:%s routes=%s", host, port, routes)
+    logx.log_event("receive_http_started",
+                   message=f"统一 HTTP 入站启动 {host}:{port} routes={routes}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 from contextlib import contextmanager
+import logx
 
 DEFAULTS = {
     "FEISHU_APP_ID": "",
@@ -257,10 +258,14 @@ def ensure_profile(channel, bot_id, uid, map_path=None, profiles_dir=None,
         with open(template, "r", encoding="utf-8") as fh:
             body = fh.read()
     except OSError:
-        print(f"[配置] 自动创建 profile 跳过：模板不可读 {template}", flush=True)
+        logx.log_event("config_profile_auto_create_template_unreadable",
+                       level="warning",
+                       message=f"[配置] 自动创建 profile 跳过：模板不可读 {template}")
         return ""
     if not body.strip():
-        print(f"[配置] 自动创建 profile 跳过：模板为空 {template}", flush=True)
+        logx.log_event("config_profile_auto_create_template_empty",
+                       level="warning",
+                       message=f"[配置] 自动创建 profile 跳过：模板为空 {template}")
         return ""
     pid = auto_profile_id(channel, bot_id, uid)
     env_body = _auto_profile_env(body)
@@ -284,10 +289,11 @@ def ensure_profile(channel, bot_id, uid, map_path=None, profiles_dir=None,
                 fh.flush()
                 os.fsync(fh.fileno())
     except OSError as exc:
-        print(f"[配置] 自动创建 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}",
-              flush=True)
+        logx.log_event("config_profile_auto_create_failed", level="error",
+                       message=f"[配置] 自动创建 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}")
         return ""
-    print(f"[配置] 已自动创建 profile={pid} channel={channel}", flush=True)
+    logx.log_event("config_profile_auto_created",
+                   message=f"[配置] 已自动创建 profile={pid} channel={channel}")
     return pid
 
 
@@ -343,13 +349,14 @@ def delete_profile(channel, bot_id, uid, map_path=None, profiles_dir=None):
                         fh.flush()
                         os.fsync(fh.fileno())
     except OSError as exc:
-        print(f"[配置] 删除 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}",
-              flush=True)
+        logx.log_event("config_profile_delete_failed", level="error",
+                       message=f"[配置] 删除 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}")
         return []
     env_path = os.path.join(profiles_dir, f"{auto_profile_id(channel, bot_id, uid)}.env")
     if os.path.exists(env_path):
         try:
             os.remove(env_path)
         except OSError as exc:
-            print(f"[配置] 删除 profile 文件失败: {exc}", flush=True)
+            logx.log_event("config_profile_file_delete_failed", level="error",
+                           message=f"[配置] 删除 profile 文件失败: {exc}")
     return removed

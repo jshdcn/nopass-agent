@@ -30,6 +30,7 @@ import time
 
 import requests
 
+import logx
 from config import load_profile_config, profile_allows_shell
 from tool_registry import BUILTIN_TOOLS as TOOLS, default_registry
 
@@ -132,6 +133,7 @@ def _sys_shell(cmd, ctx):
     channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
     env["NOPASS_CHANNEL"] = channel_key
     env["NOPASS_CHAT_ID"] = ctx.get("chat_id", "")
+    env[logx.TRACE_ENV] = logx.ensure_trace_id(ctx.get("trace_id"))
     try:
         r = subprocess.run(
             cmd,
@@ -222,6 +224,7 @@ def _sys_shell_stream(cmd, ctx, sink):
     channel_key = CHANNEL_KEYS.get(ctx.get("channel", ""), "feishu")
     env["NOPASS_CHANNEL"] = channel_key
     env["NOPASS_CHAT_ID"] = ctx.get("chat_id", "")
+    env[logx.TRACE_ENV] = logx.ensure_trace_id(ctx.get("trace_id"))
 
     try:
         proc = subprocess.Popen(
@@ -257,7 +260,8 @@ def _sys_shell_stream(cmd, ctx, sink):
                 if text:
                     sink(text)
         except Exception as exc:
-            print(f"[执行层] 读取输出异常：{exc}", flush=True)
+            logx.log_event("exec_layer_stream_read_failed", level="error",
+                           message=f"[执行层] 读取输出异常：{exc}")
         finally:
             tail = assembler.flush()
             if tail.strip():
@@ -267,7 +271,7 @@ def _sys_shell_stream(cmd, ctx, sink):
             except Exception:
                 pass
 
-    worker = threading.Thread(target=reader, daemon=True)
+    worker = logx.spawn(reader, name="nopass-stream-reader")
     worker.start()
 
     timed_out = False
@@ -339,6 +343,7 @@ def _sandbox_shell(argv, ctx):
         "PATH=/usr/bin:/bin",
         f"NOPASS_CHANNEL={channel_key}",
         f"NOPASS_CHAT_ID={ctx.get('chat_id', '')}",
+        f"{logx.TRACE_ENV}={logx.ensure_trace_id(ctx.get('trace_id'))}",
     ]
 
     properties = [
@@ -391,14 +396,15 @@ def _sandbox_shell(argv, ctx):
                     break
                 buf.extend(chunk)
         except Exception as exc:
-            print(f"[执行层] 读取探测输出异常：{exc}", flush=True)
+            logx.log_event("exec_layer_probe_read_failed", level="error",
+                           message=f"[执行层] 读取探测输出异常：{exc}")
         finally:
             try:
                 proc.stdout.close()
             except Exception:
                 pass
 
-    worker = threading.Thread(target=reader, daemon=True)
+    worker = logx.spawn(reader, name="nopass-probe-reader")
     worker.start()
     try:
         # 仅作 sudo/systemd-run 异常卡死的兜底，业务上限由 RuntimeMaxSec 控制
@@ -441,10 +447,12 @@ def _fallback_entries(cfg):
     try:
         items = json.loads(raw)
     except (TypeError, ValueError):
-        print("[模型] AI_FALLBACKS 不是合法 JSON，已忽略备选模型", flush=True)
+        logx.log_event("model_fallbacks_invalid_json", level="warning",
+                       message="[模型] AI_FALLBACKS 不是合法 JSON，已忽略备选模型")
         return []
     if not isinstance(items, list):
-        print("[模型] AI_FALLBACKS 应为 JSON 数组，已忽略备选模型", flush=True)
+        logx.log_event("model_fallbacks_not_array", level="warning",
+                       message="[模型] AI_FALLBACKS 应为 JSON 数组，已忽略备选模型")
         return []
     return items[:AI_FALLBACKS_MAX]
 
@@ -461,7 +469,8 @@ def _targets(cfg):
     chain = [(base, model, key)]
     for item in _fallback_entries(cfg):
         if not isinstance(item, dict):
-            print("[模型] AI_FALLBACKS 存在非对象项，已跳过", flush=True)
+            logx.log_event("model_fallbacks_item_not_object", level="warning",
+                           message="[模型] AI_FALLBACKS 存在非对象项，已跳过")
             continue
         bmodel = str(item.get("model") or "").strip()
         if not bmodel:
@@ -470,10 +479,9 @@ def _targets(cfg):
         bkey = str(item.get("api_key") or "").strip()
         if not bkey:
             if bbase != base:
-                print(
-                    "[模型] AI_FALLBACKS 某项 base_url 与主模型不同但缺少 api_key，已跳过",
-                    flush=True,
-                )
+                logx.log_event(
+                    "model_fallbacks_item_missing_api_key", level="warning",
+                    message="[模型] AI_FALLBACKS 某项 base_url 与主模型不同但缺少 api_key，已跳过")
                 continue
             bkey = key
         chain.append((bbase, bmodel, bkey))
@@ -491,7 +499,7 @@ def _call_llm(base, key, model, history, cfg, tools=None):
     if tools is not None:
         payload["tools"] = tools
         payload["parallel_tool_calls"] = False
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", **logx.header()}
     timeout = int(cfg.get("AI_TIMEOUT", "25"))
     resp = requests.post(
         base + "/chat/completions", headers=headers, json=payload, timeout=timeout,
@@ -506,7 +514,8 @@ def _call_llm(base, key, model, history, cfg, tools=None):
         data = resp.json()
     # 少量兼容端点不认 tools：显式降级为无工具，并打日志，不静默吞掉工具能力
     if resp.status_code == 400 and tools is not None and "tool" in str(data).lower():
-        print(f"[执行层] {model} 不支持 Function calling，降级为无工具调用", flush=True)
+        logx.log_event("model_function_calling_unsupported", level="warning",
+                       message=f"[执行层] {model} 不支持 Function calling，降级为无工具调用")
         payload.pop("tools", None)
         payload.pop("parallel_tool_calls", None)
         resp = requests.post(
@@ -594,6 +603,9 @@ def main():
     # 延迟导入：编排层依赖本模块的执行原语，顶层互导会成环。
     from orchestrator import respond, texts
 
+    logx.setup()
+    if not logx.current_trace_id():
+        logx.bind_trace(logx.new_trace_id())
     mock = "--mock" in sys.argv
     profile = _local_profile(sys.argv)
     if not profile:
@@ -608,6 +620,7 @@ def main():
     # 权限只按当前 profile 的 AGENT_ALLOW_SHELL，本机 REPL 不额外提权
     ctx = {
         "cfg": cfg, "mock": mock, "allow_shell": profile_allows_shell(cfg),
+        "trace_id": logx.current_trace_id(),
         # 长命令进度直接印在终端，与 IM 渠道走同一个上报口径
         "notify": lambda line: print("bot> " + line, flush=True),
     }
@@ -629,6 +642,9 @@ def main():
             print("已退出。")
             break
 
+        trace_id = logx.new_trace_id()
+        logx.bind_trace(trace_id)
+        ctx["trace_id"] = trace_id
         print("bot> " + texts(respond(text, ctx)))
 
 

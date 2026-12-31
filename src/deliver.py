@@ -32,6 +32,7 @@ import time
 import requests
 
 import endpoints
+import logx
 
 ENV_PATH = "/etc/nopass-agent/env"
 WECOM_SOCK = "/var/lib/nopass-agent/wecom.sock"
@@ -105,7 +106,7 @@ def _send_feishu(chat_id, text, bot_id=None):
     r = requests.post(
         f"{FEISHU_BASE}/im/v1/messages",
         params={"receive_id_type": "chat_id"},
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {token}", **logx.header()},
         json={
             "receive_id": chat_id,
             "msg_type": "text",
@@ -157,6 +158,7 @@ def _send_dingtalk(chat_id, text, bot_id=None):
         headers={
             "x-acs-dingtalk-access-token": token,
             "Content-Type": "application/json",
+            **logx.header(),
         },
         json={
             "robotCode": robot_code,
@@ -184,6 +186,9 @@ def _send_wecom(chat_id, text, bot_id=None):
         payload = {"chatid": chat_id, "text": text}
         if bot_id:
             payload["bot_id"] = bot_id
+        trace_id = logx.current_trace_id()
+        if trace_id:
+            payload["trace_id"] = trace_id
         sock.sendall(
             json.dumps(payload, ensure_ascii=False).encode() + b"\n"
         )
@@ -231,10 +236,15 @@ def deliver(channel, chat_id, text, bot_id=None):
 
 
 if __name__ == "__main__":
+    logx.setup()
+    if not logx.current_trace_id():
+        logx.bind_trace(logx.new_trace_id())
     if len(sys.argv) < 4:
-        print("用法: deliver.py <渠道> <会话ID> <文本>")
+        logx.log_event("deliver_usage", level="error",
+                       message="用法: deliver.py <渠道> <会话ID> <文本>")
         raise SystemExit(2)
     bot_id = sys.argv[4] if len(sys.argv) > 4 else None
     ok, detail = deliver(sys.argv[1], sys.argv[2], sys.argv[3], bot_id)
-    print("成功" if ok else f"失败：{detail}")
+    logx.log_event("deliver_result", level="info" if ok else "error",
+                   message=("成功" if ok else f"失败：{detail}"))
     raise SystemExit(0 if ok else 1)

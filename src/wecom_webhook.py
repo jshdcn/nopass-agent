@@ -121,6 +121,12 @@ def _bot_id_from_payload(payload):
 
 
 def verify_inbound(args):
+    trace_id = str(args.get("trace_id") or "").strip()
+    if not trace_id:
+        for _k, _v in (args.get("headers") or {}).items():
+            if str(_k).lower() == "x-trace-id":
+                trace_id = str(_v or "").strip()
+                break
     query = args.get("query") or {}
     method = args.get("method")
     try:
@@ -179,6 +185,8 @@ def verify_inbound(args):
                 "response_url": str(payload.get("response_url") or ""),
                 "confirm_supported": True,
             }
+            if trace_id:
+                event["trace_id"] = trace_id
             return {"status": 200, "headers": {"Content-Type": "application/json"},
                     "body": ok_body, "events": [event]}
         return {"status": 200, "headers": {"Content-Type": "application/json"},
@@ -202,5 +210,7 @@ def verify_inbound(args):
         "response_url": str(payload.get("response_url") or ""),
         "confirm_supported": True,
     }
+    if trace_id:
+        event["trace_id"] = trace_id
     return {"status": 200, "headers": {"Content-Type": "application/json"},
             "body": ok_body, "events": [event]}

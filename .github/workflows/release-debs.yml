@@ -55,7 +55,7 @@ jobs:
           python3 - <<'PY'
           import sys
           sys.path.insert(0, "/opt/nopass-agent")
-          import config, nopass_agent, orchestrator, dedup, deliver, feishu_card, wecom_card, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime, wxcrypto
+          import config, nopass_agent, orchestrator, dedup, deliver, receive, logx, feishu_card, wecom_card, agent_plugins, tool_registry, mcp_client, agent_skills, plugin_runtime, wxcrypto
           import lark_oapi.ws.client
           import dingtalk_stream
           import aibot
@@ -86,6 +86,7 @@ jobs:
       - name: 离线回归（安装布局下跑全部测试）
         run: |
           python3 tests/test_orchestrator.py
+          python3 tests/test_logx.py
           python3 tests/test_stream_echo.py
           python3 tests/test_adapter_dedup.py
           python3 tests/test_feishu_card.py

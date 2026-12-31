@@ -14,6 +14,7 @@
 SQLite 路径由 NOPASS_MEMORY_DB 指定，默认 /var/lib/nopass-agent/memory.db。
 模型只通过 memory 工具读写；用户说「清除记忆」或取消关注时删除对应 profile 数据。
 """
+import logx
 import json
 import os
 import sqlite3
@@ -379,7 +380,8 @@ def clear_profile_memory(profile, db_path=None):
         get_store(db_path).clear_profile(profile)
         return True
     except Exception as exc:
-        print(f"[长期记忆] 清除失败 profile={profile}: {exc}", flush=True)
+        logx.log_event("profile_memory_clear_failed", level="error",
+                       message=f"[长期记忆] 清除失败 profile={profile}: {exc}")
         return False
 
 

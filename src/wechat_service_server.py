@@ -35,6 +35,7 @@ import requests
 from dotenv import load_dotenv
 
 import endpoints
+import logx
 from config import (
     delete_profile,
     ensure_profile,
@@ -94,7 +95,7 @@ def access_token(force=False, bot_id=None):
     app_id = str(cfg.get("WECHAT_SERVICE_APP_ID") or bid or "").strip()
     app_secret = str(cfg.get("WECHAT_SERVICE_APP_SECRET") or "").strip()
     if not (app_id and app_secret):
-        log.error("缺少 WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET")
+        logx.log_event("wechat_access_token_missing", level="error", message="缺少 WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET")
         return ""
     with _token_lock:
         cached = _tokens.get(app_id, {"value": "", "expires_at": 0.0})
@@ -109,15 +110,16 @@ def access_token(force=False, bot_id=None):
                     "secret": app_secret,
                 },
                 timeout=8,
+                headers=logx.header(),
             )
             data = resp.json()
         except Exception as exc:
-            log.error("获取 access_token 异常(%s): %s", app_id, exc)
+            logx.log_event("wechat_access_token_request_failed", level="error", message=f"获取 access_token 异常({app_id}): {exc}")
             return ""
         token = data.get("access_token") or ""
         if not token:
-            log.error("获取 access_token 失败(%s): errcode=%s",
-                      app_id, data.get("errcode"))
+            logx.log_event("wechat_access_token_missing", level="error",
+                           message=f"获取 access_token 失败({app_id}): errcode={data.get('errcode')}")
             return ""
         _tokens[app_id] = {
             "value": token,
@@ -138,19 +140,20 @@ def send_text(openid, content, bot_id=None):
                 f"{API_BASE}/message/custom/send",
                 params={"access_token": token},
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=utf-8"},
+                headers={"Content-Type": "application/json; charset=utf-8",
+                         **logx.header()},
                 timeout=8,
             )
             data = resp.json()
         except Exception as exc:
-            log.error("客服消息推送异常: %s", exc)
+            logx.log_event("wechat_customer_message_send_failed", level="error", message=f"客服消息推送异常: {exc}")
             return False
         errcode = data.get("errcode", -1)
         if errcode == 0:
             return True
         if errcode in (40001, 40014, 42001) and attempt == 0:
             continue        # 令牌失效，强制刷新后重试一次
-        log.warning("客服消息推送失败 errcode=%s", errcode)
+        logx.log_event("wechat_customer_message_rejected", level="warning", message=f"客服消息推送失败 errcode={errcode}")
         return False
     return False
 
@@ -162,6 +165,7 @@ def _ctx_for(profile, pcfg, openid, bot_id=None):
         "mock": False, "channel": CHANNEL, "chat_id": openid, "sender": openid,
         # 服务号渠道整体不给 shell：不看 profile 配置，手工映射到既有 profile 也一样
         "allow_shell": False,
+        "trace_id": logx.current_trace_id(),
         "notify": lambda line, b=bid: send_text(openid, line, b),
         # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
         "confirm_supported": False,
@@ -173,7 +177,7 @@ def _process_message(openid, text, bot_id=None):
     profile = ensure_profile(CHANNEL_KEY, bid, openid)
     if not profile:
         # 未映射且渠道未开自动建：不进任何 profile，与其它渠道一致不回复
-        log.info("未命中 profile 且未开自动创建，消息忽略")
+        logx.log_event("wechat_profile_not_found_ignored", message="未命中 profile 且未开自动创建，消息忽略")
         return
     pcfg = load_profile_config(profile)
     actions = respond(text, _ctx_for(profile, pcfg, openid, bid))
@@ -183,7 +187,7 @@ def _process_message(openid, text, bot_id=None):
             if action.get("text"):
                 send_text(openid, action["text"], bid)
         else:
-            log.info("暂不支持的动作 type=%s profile=%s", kind, profile)
+            logx.log_event("wechat_unsupported_action_ignored", message=f"暂不支持的动作 type={kind} profile={profile}")
 
 
 def _process_task(task):
@@ -192,16 +196,16 @@ def _process_task(task):
     bot_id = task.get("bot_id") or _default_bot_id()
     if kind == "subscribe":
         profile = ensure_profile(CHANNEL_KEY, bot_id, openid)
-        log.info("关注事件 bot_id=%s profile=%s", bot_id, profile or "（未创建）")
+        logx.log_event("wechat_subscribe_processed", message=f"关注事件 bot_id={bot_id} profile={profile or '（未创建）'}")
     elif kind == "unsubscribe":
         removed = delete_profile(CHANNEL_KEY, bot_id, openid)
         for profile in removed:
             if not purge_session(profile, CHANNEL, openid,
                                  bot_id=bot_id, user_id=openid):
-                log.warning("取关清理：历史存储未删除 profile=%s", profile)
+                logx.log_event("wechat_unsubscribe_session_not_removed", level="warning", message=f"取关清理：历史存储未删除 profile={profile}")
             if profile.startswith("auto-") and not clear_profile_memory(profile):
-                log.warning("取关清理：长期记忆未删除 profile=%s", profile)
-        log.info("取关事件 bot_id=%s 已清理 profile 数=%s", bot_id, len(removed))
+                logx.log_event("wechat_unsubscribe_memory_not_removed", level="warning", message=f"取关清理：长期记忆未删除 profile={profile}")
+        logx.log_event("wechat_unsubscribe_cleaned", message=f"取关事件 bot_id={bot_id} 已清理 profile 数={len(removed)}")
     else:
         _process_message(openid, task.get("text", ""), bot_id)
 
@@ -209,11 +213,17 @@ def _process_task(task):
 def _worker_loop():
     while True:
         task = TASK_QUEUE.get()
+        trace_id = str(task.get("trace_id") or "").strip() if isinstance(task, dict) else ""
+        token = logx.bind_trace(
+            trace_id or logx.current_trace_id() or logx.new_trace_id())
         try:
             _process_task(task)
         except Exception as exc:
-            log.exception("处理任务异常 kind=%s: %s", task.get("kind"), exc)
+            logx.log_event(
+                "wechat_task_failed", level="error",
+                message=f"处理任务异常 kind={task.get('kind')}: {exc}")
         finally:
+            logx.reset_trace(token)
             TASK_QUEUE.task_done()
 
 
@@ -252,8 +262,8 @@ def _dispatch(root, bot_id=None):
         # 事件没有 MsgId，按微信推荐的 FromUserName + CreateTime 排重
         if not _seen.first_seen(f"{bid}:evt:{openid}:{create_time}:{event}"):
             return
-        TASK_QUEUE.put({"kind": event, "openid": openid, "bot_id": bid})
-        log.info("事件已入队 event=%s queue=%s", event, TASK_QUEUE.qsize())
+        logx.enqueue(TASK_QUEUE, {"kind": event, "openid": openid, "bot_id": bid})
+        logx.log_event("wechat_event_enqueued", message=f"事件已入队 event={event} queue={TASK_QUEUE.qsize()}")
         return
     if msg_type == "event":
         return          # 其他事件（菜单点击等）暂不处理
@@ -263,9 +273,9 @@ def _dispatch(root, bot_id=None):
     msg_key = f"msgid:{msg_id}" if msg_id else f"evt:{openid}:{create_time}:{msg_type}"
     if not _seen.first_seen(f"{bid}:{msg_key}"):
         return
-    TASK_QUEUE.put({"kind": "message", "openid": openid, "text": text,
-                    "bot_id": bid})
-    log.info("消息已入队 type=%s len=%s queue=%s", msg_type, len(text), TASK_QUEUE.qsize())
+    logx.enqueue(TASK_QUEUE, {"kind": "message", "openid": openid, "text": text,
+                             "bot_id": bid})
+    logx.log_event("wechat_message_enqueued", message=f"消息已入队 type={msg_type} len={len(text)} queue={TASK_QUEUE.qsize()}")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -284,37 +294,46 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         """服务器配置验签。"""
-        if urlparse(self.path).path != CALLBACK_PATH:
-            self._send(404)
-            return
-        qs = parse_qs(urlparse(self.path).query)
-        signature = qs.get("signature", [""])[0]
-        timestamp = qs.get("timestamp", [""])[0]
-        nonce = qs.get("nonce", [""])[0]
-        echostr = qs.get("echostr", [""])[0]
-        crypt = CRYPT
-        if crypt is None:
-            self._send(500, "missing endpoint key")
-            return
-        got = crypt.verify_url(signature, timestamp, nonce, echostr)
-        if got is not None:
-            self._send(200, got)
-            return
-        self._send(403, "forbidden")
+        token = logx.bind_headers(self.headers)
+        try:
+            if urlparse(self.path).path != CALLBACK_PATH:
+                self._send(404)
+                return
+            qs = parse_qs(urlparse(self.path).query)
+            signature = qs.get("signature", [""])[0]
+            timestamp = qs.get("timestamp", [""])[0]
+            nonce = qs.get("nonce", [""])[0]
+            echostr = qs.get("echostr", [""])[0]
+            crypt = CRYPT
+            if crypt is None:
+                self._send(500, "missing endpoint key")
+                return
+            got = crypt.verify_url(signature, timestamp, nonce, echostr)
+            if got is not None:
+                self._send(200, got)
+                return
+            self._send(403, "forbidden")
+        finally:
+            logx.reset_trace(token)
 
     def do_POST(self):
-        if urlparse(self.path).path != CALLBACK_PATH:
-            self._send(404)
-            return
+        token = logx.bind_headers(self.headers)
         try:
-            code, body = self._handle_post()
-        except Exception as exc:
-            log.exception("POST 处理异常: %s", exc)
-            code, body = 200, "success"
-        try:
-            self._send(code, body)
-        except OSError:
-            pass
+            if urlparse(self.path).path != CALLBACK_PATH:
+                self._send(404)
+                return
+            try:
+                code, body = self._handle_post()
+            except Exception as exc:
+                logx.log_event("wechat_post_exception", level="error",
+                               message=f"POST 处理异常: {exc}")
+                code, body = 200, "success"
+            try:
+                self._send(code, body)
+            except OSError:
+                pass
+        finally:
+            logx.reset_trace(token)
 
     def _handle_post(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -328,21 +347,21 @@ class Handler(BaseHTTPRequestHandler):
         outer = ET.fromstring(raw)
         msg_encrypt = _text_of(outer, "Encrypt")
         if not msg_encrypt:
-            log.warning("POST 缺少 Encrypt")
+            logx.log_event("wechat_post_missing_encrypt", level="warning", message="POST 缺少 Encrypt")
             return 403, "forbidden"
         crypt = CRYPT
         if crypt is None:
-            log.warning("POST 缺少端点密钥")
+            logx.log_event("wechat_endpoint_key_missing", level="warning", message="POST 缺少端点密钥")
             return 500, "missing endpoint key"
         if not crypt.verify_signature(
                 msg_signature, timestamp, nonce, msg_encrypt):
-            log.warning("POST 签名校验失败")
+            logx.log_event("wechat_signature_failed", level="warning", message="POST 签名校验失败")
             return 403, "forbidden"
         try:
             xml_text, app_id = crypt.decrypt_with_appid(msg_encrypt)
             root = ET.fromstring(xml_text)
         except Exception:
-            log.warning("POST 解密失败")
+            logx.log_event("wechat_decrypt_failed", level="warning", message="POST 解密失败")
             return 403, "forbidden"
         _dispatch(root, app_id)
         return 200, "success"
@@ -363,7 +382,7 @@ def _load_runtime_bots():
         if app_id in by_id:
             raise RuntimeError(f"微信服务号 app_id 重复：{app_id}")
         by_id[app_id] = cfg_item
-        log.info("微信服务号应用凭据 %s: app_id=%s", name, app_id)
+        logx.log_event("wechat_app_credentials_loaded", message=f"微信服务号应用凭据 {name}: app_id={app_id}")
     if not by_id:
         raise RuntimeError("没有可用的微信服务号应用凭据")
     return by_id
@@ -383,28 +402,26 @@ def _load_endpoint_crypt():
 def main():
     global BOT_ID, CRYPT, _BOTS
     load_dotenv("/etc/nopass-agent/env")
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
-    )
+    logx.setup()
     try:
         bots = _load_runtime_bots()
         crypt = _load_endpoint_crypt()
     except Exception as exc:
-        print(f"{exc}，无法接收回调。", flush=True)
+        logx.log_event("wechat_runtime_invalid", level="error",
+                       message=f"{exc}，无法接收回调。")
         return 1
     _BOTS = bots
     BOT_ID = next(iter(bots))
     CRYPT = crypt
 
     for i in range(2):
-        threading.Thread(target=_worker_loop, name=f"wechat-service-worker-{i}", daemon=True).start()
+        logx.spawn(_worker_loop, name=f"wechat-service-worker-{i}").start()
 
     host = os.getenv("WECHAT_SERVICE_LISTEN_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.getenv("WECHAT_SERVICE_LISTEN_PORT", "9002") or "9002")
     server = ThreadingHTTPServer((host, port), Handler)
-    log.info("微信服务号回调启动 %s:%s path=%s",
-             host, port, CALLBACK_PATH)
+    logx.log_event("wechat_callback_started",
+                   message=f"微信服务号回调启动 {host}:{port} path={CALLBACK_PATH}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

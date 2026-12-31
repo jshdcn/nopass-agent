@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import logging
+import logx
 import queue
 import re
 import subprocess
@@ -330,9 +331,8 @@ class StdioTransport:
             raise MCPTransportError(f"启动MCP stdio服务失败：{exc}")
         self._eof_error = None
         self._reader_proc = self._proc
-        self._reader = threading.Thread(
-            target=self._reader_loop, args=(self._proc,),
-            name="mcp-stdio-reader", daemon=True)
+        self._reader = logx.spawn(
+            self._reader_loop, self._proc, name="mcp-stdio-reader")
         self._reader.start()
 
     def _reader_loop(self, proc):
@@ -344,7 +344,8 @@ class StdioTransport:
                 try:
                     message = json.loads(line)
                 except ValueError:
-                    logger.warning("忽略MCP stdio服务输出的非法JSON行：%.200s", line)
+                    logx.log_event("mcp_stdio_invalid_json", level="warning",
+                                   message=f"忽略MCP stdio服务输出的非法JSON行：{str(line)[:200]}")
                     continue
                 if not isinstance(message, dict):
                     continue
@@ -358,7 +359,8 @@ class StdioTransport:
                             pass
                 # 通知和被禁止的server->client请求在此忽略
         except Exception as exc:
-            logger.debug("MCP stdio读取线程异常：%s", exc)
+            logx.log_event("mcp_stdio_reader_exception", level="debug",
+                           message=f"MCP stdio读取线程异常：{exc}")
             error = f"MCP stdio服务读取失败：{exc}"
         else:
             error = "MCP stdio服务已关闭输出"
@@ -424,7 +426,8 @@ class StdioTransport:
         try:
             self._write(message)
         except MCPTransportError:
-            logger.debug("MCP stdio通知发送失败")
+            logx.log_event("mcp_stdio_notify_failed", level="debug",
+                           message="MCP stdio通知发送失败")
 
     def restart(self):
         with self._state_lock:
@@ -527,7 +530,8 @@ class StreamableHTTPTransport:
             try:
                 message = json.loads(raw)
             except ValueError:
-                logger.warning("忽略MCP SSE里的非法JSON事件：%.200s", raw)
+                logx.log_event("mcp_sse_invalid_json", level="warning",
+                               message=f"忽略MCP SSE里的非法JSON事件：{str(raw)[:200]}")
                 return
             if not isinstance(message, dict):
                 return
@@ -762,12 +766,12 @@ class MCPClient:
                 if isinstance(raw, dict):
                     name = str(raw.get("name") or "")
                 msg = f"{self.server_name}跳过无效工具{name or '<未知>'}：{exc}"
-                logger.warning(msg)
+                logx.log_event("mcp_tool_invalid_skipped", level="warning", message=msg)
                 self.issues.append(msg)
                 continue
             if tool.name in tools:
                 msg = f"{self.server_name}跳过重复工具名：{tool.name}"
-                logger.warning(msg)
+                logx.log_event("mcp_tool_duplicate_skipped", level="warning", message=msg)
                 self.issues.append(msg)
                 continue
             tools[tool.name] = tool
