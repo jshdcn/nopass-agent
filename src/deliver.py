@@ -14,10 +14,10 @@
         同时只允许一条连接。所以只能由 adapter 进程代发，本模块通过
         /var/lib/nopass-agent/wecom.sock 把请求递进去。
 
-凭据全部来自 /etc/nopass-agent/env：
+平台应用凭据来自连接域 /etc/nopass-agent/endpoints/<channel>/apps/*.env
+（没有该目录时退回 /etc/nopass-agent/env）：
   FEISHU_APP_ID / FEISHU_APP_SECRET
-  DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET（robotCode 默认同 client_id，
-  可用 DINGTALK_ROBOT_CODE 覆盖）
+  DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET（robotCode 由 bot_id 传入）
   企微凭据由 adapter 进程持有，本模块不需要
 
 手工验证：
@@ -31,7 +31,7 @@ import time
 
 import requests
 
-import bot_credentials
+import endpoints
 
 ENV_PATH = "/etc/nopass-agent/env"
 WECOM_SOCK = "/var/lib/nopass-agent/wecom.sock"
@@ -76,15 +76,9 @@ def _cached(key, fetch):
 
 # ---------------- 飞书 ----------------
 
-def _resolve_bot(channel, bot_id=None):
-    """按 bot_id 取机器人出站凭据；旧单 bot 部署无需传 bot_id。"""
-    wanted = str(bot_id or "").strip()
-    bot = bot_credentials.find_bot_credentials(channel, wanted)
-    if bot is not None:
-        return bot, ""
-    if wanted:
-        return None, f"未找到 {channel} 机器人配置：{wanted}"
-    return None, f"{channel} 配置了多个机器人，推送必须指定 bot_id"
+def _resolve_app(channel, bot_id=None):
+    """从连接域取平台应用凭据；bot_id 只用来匹配该应用的标识。"""
+    return endpoints.find_app_credentials(channel, bot_id)
 
 
 def _feishu_token(bot):
@@ -103,11 +97,11 @@ def _feishu_token(bot):
 
 
 def _send_feishu(chat_id, text, bot_id=None):
-    bot, err = _resolve_bot("feishu", bot_id)
-    if bot is None:
+    app, err = _resolve_app("feishu", bot_id)
+    if app is None:
         return False, err
-    app_id = str(bot.get("FEISHU_APP_ID") or "").strip()
-    token = _cached(f"feishu:{app_id}", lambda: _feishu_token(bot))
+    app_id = str(app.get("FEISHU_APP_ID") or "").strip()
+    token = _cached(f"feishu:{app_id}", lambda: _feishu_token(app))
     r = requests.post(
         f"{FEISHU_BASE}/im/v1/messages",
         params={"receive_id_type": "chat_id"},
@@ -127,9 +121,9 @@ def _send_feishu(chat_id, text, bot_id=None):
 
 # ---------------- 钉钉 ----------------
 
-def _dingtalk_token(bot):
-    client_id = str(bot.get("DINGTALK_CLIENT_ID") or "").strip()
-    client_secret = str(bot.get("DINGTALK_CLIENT_SECRET") or "").strip()
+def _dingtalk_token(app):
+    client_id = str(app.get("DINGTALK_CLIENT_ID") or "").strip()
+    client_secret = str(app.get("DINGTALK_CLIENT_SECRET") or "").strip()
     if not (client_id and client_secret):
         raise RuntimeError("缺少 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET")
     r = requests.post(
@@ -150,15 +144,14 @@ def _send_dingtalk(chat_id, text, bot_id=None):
     """
     if (chat_id or "").startswith("cid"):
         return False, f"这是群会话 ID（{chat_id}）；本助理只支持单聊，需要 userid"
-    bot, err = _resolve_bot("dingtalk", bot_id)
-    if bot is None:
+    app, err = _resolve_app("dingtalk", bot_id)
+    if app is None:
         return False, err
-    client_id = str(bot.get("DINGTALK_CLIENT_ID") or "").strip()
-    token = _cached(f"dingtalk:{client_id}", lambda: _dingtalk_token(bot))
-    robot_code = (str(bot.get("DINGTALK_ROBOT_CODE") or "").strip()
-                  or client_id)
+    client_id = str(app.get("DINGTALK_CLIENT_ID") or "").strip()
+    token = _cached(f"dingtalk:{client_id}", lambda: _dingtalk_token(app))
+    robot_code = str(bot_id or "").strip()
     if not robot_code:
-        return False, "缺少 DINGTALK_ROBOT_CODE / DINGTALK_CLIENT_ID"
+        return False, "缺少 bot_id（钉钉 robotCode）"
     r = requests.post(
         f"{DINGTALK_BASE}/v1.0/robot/oToMessages/batchSend",
         headers={

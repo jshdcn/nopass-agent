@@ -33,7 +33,8 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from dotenv import load_dotenv
 
-import bot_credentials
+import endpoints
+from bot_identity import channel_key
 from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
@@ -63,7 +64,7 @@ def _default_bot_id():
 
 
 def _client_for(bid):
-    """按 bot_id 取发消息/拉引用用的应用 client；凭据来自 bot 配置或旧 env。"""
+    """按应用标识从连接域取飞书 client；bot 文件不承载应用凭据。"""
     bid = str(bid or "").strip()
     if not bid:
         return None
@@ -71,11 +72,11 @@ def _client_for(bid):
         cached = _clients.get(bid)
     if cached is not None:
         return cached
-    bot_cfg = bot_credentials.find_bot_credentials(CHANNEL_KEY, bid)
-    if not bot_cfg:
+    app_cfg, _err = endpoints.find_app_credentials(CHANNEL_KEY, bid)
+    if not app_cfg:
         return None
-    app_id = str(bot_cfg.get("FEISHU_APP_ID") or bid).strip()
-    secret = str(bot_cfg.get("FEISHU_APP_SECRET") or "").strip()
+    app_id = str(app_cfg.get("FEISHU_APP_ID") or bid).strip()
+    secret = str(app_cfg.get("FEISHU_APP_SECRET") or "").strip()
     if not (app_id and secret):
         return None
     client = (
@@ -371,17 +372,18 @@ def _resolve_mode(raw):
 
 
 def _load_runtime():
-    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
-    mode = _resolve_mode(os.getenv("FEISHU_MODE", "ws"))
+    """连接域：实例级模式和长连接应用凭据；不读 bot 身份文件。"""
+    env = endpoints.endpoint_env(CHANNEL_KEY)
+    mode = _resolve_mode(env.get("FEISHU_MODE", "ws"))
     if not mode:
         raise RuntimeError("FEISHU_MODE 只支持 ws / webhook / both")
-    app_id = os.getenv("FEISHU_APP_ID", "").strip()
-    app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
+    app_id = str(env.get("FEISHU_APP_ID") or "").strip()
+    app_secret = str(env.get("FEISHU_APP_SECRET") or "").strip()
     if mode in ("ws", "both") and not (app_id and app_secret):
         raise RuntimeError(
             "飞书开启长连接但缺少 FEISHU_APP_ID / FEISHU_APP_SECRET")
     if mode in ("webhook", "both"):
-        if not os.getenv("FEISHU_ENCRYPT_KEY", "").strip():
+        if not str(env.get("FEISHU_ENCRYPT_KEY") or "").strip():
             raise RuntimeError("飞书开启 Webhook 但缺少 FEISHU_ENCRYPT_KEY")
     return mode, app_id
 
@@ -414,18 +416,20 @@ def main():
     need_ws = mode in ("ws", "both")
     webhook_host = "127.0.0.1"
     webhook_port = 9001
+    endpoint_cfg = endpoints.endpoint_env(CHANNEL_KEY)
     if need_webhook:
         webhook_host = (
-            os.getenv("FEISHU_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+            str(endpoint_cfg.get("FEISHU_WEBHOOK_HOST") or "127.0.0.1").strip()
+            or "127.0.0.1"
         )
         try:
-            webhook_port = int(os.getenv("FEISHU_WEBHOOK_PORT", "9001") or "9001")
+            webhook_port = int(endpoint_cfg.get("FEISHU_WEBHOOK_PORT") or "9001")
         except ValueError:
             log.warning("FEISHU_WEBHOOK_PORT 不是合法端口。")
             return 1
 
     if need_ws:
-        app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
+        app_secret = str(endpoint_cfg.get("FEISHU_APP_SECRET") or "").strip()
         event_handler = (
             lark.EventDispatcherHandler.builder("", "")
             .register_p2_im_message_receive_v1(

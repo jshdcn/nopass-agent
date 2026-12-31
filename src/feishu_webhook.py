@@ -7,8 +7,10 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 from types import SimpleNamespace
+
+import endpoints
+from bot_identity import extract_bot_id, channel_key
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -125,15 +127,12 @@ CHANNEL = "飞书"
 CHANNEL_KEY = "feishu"
 
 
-def _env(key, default=""):
-    return (os.environ.get(key) or default).strip()
-
-
 def _endpoint_keys(encrypt_key=None, verification_token=None):
+    env = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
     return (
-        str(encrypt_key if encrypt_key is not None else _env("FEISHU_ENCRYPT_KEY")),
+        str(encrypt_key if encrypt_key is not None else env.get("FEISHU_ENCRYPT_KEY", "")),
         str(verification_token if verification_token is not None
-            else _env("FEISHU_VERIFICATION_TOKEN")),
+            else env.get("FEISHU_VERIFICATION_TOKEN", "")),
     )
 
 
@@ -196,7 +195,7 @@ def verify_inbound(args, encrypt_key=None, verification_token=None):
         return {"status": 403, "body": "forbidden", "events": []}
 
     header = payload.get("header") or {}
-    bot_id = str(header.get("app_id") or "").strip()
+    bot_id = extract_bot_id(CHANNEL_KEY, payload)
     event_type = header.get("event_type") or ""
     if event_type == "im.message.receive_v1":
         if not bot_id:

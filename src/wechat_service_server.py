@@ -13,9 +13,11 @@
   unsubscribe 时按微信隐私要求删除该用户信息（映射行、自动建的 profile、
   会话历史、待确认命令）。
 
-凭据（/etc/nopass-agent/env）：
-  WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET / WECHAT_SERVICE_TOKEN / WECHAT_SERVICE_ENCODING_AES_KEY
+连接域（/etc/nopass-agent/endpoints/wechat-service/endpoint.env，或旧 env）：
+  WECHAT_SERVICE_TOKEN / WECHAT_SERVICE_ENCODING_AES_KEY
   WECHAT_SERVICE_LISTEN_HOST（默认 127.0.0.1）/ WECHAT_SERVICE_LISTEN_PORT（默认 9002）
+平台应用凭据（/etc/nopass-agent/endpoints/wechat-service/apps/*.env，或旧 env）：
+  WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET
 
 用法：python3 wechat_service_server.py
 """
@@ -32,7 +34,8 @@ from urllib.parse import parse_qs, urlparse
 import requests
 from dotenv import load_dotenv
 
-import bot_credentials
+import endpoints
+from bot_identity import channel_key
 from config import (
     delete_profile,
     ensure_profile,
@@ -58,7 +61,7 @@ BOT_ID = ""
 CRYPT = None
 
 # 业务层凭据缓存：app_id -> 配置；入站解密只用实例 env 的端点密钥。
-_BOTS = {}
+_APPS = {}
 
 _token_lock = threading.Lock()
 _tokens = {}        # app_id -> {"value": token, "expires_at": ts}
@@ -67,22 +70,24 @@ _tokens = {}        # app_id -> {"value": token, "expires_at": ts}
 def _default_bot_id():
     if BOT_ID:
         return BOT_ID
-    if _BOTS:
-        return next(iter(_BOTS))
-    return os.getenv("WECHAT_SERVICE_APP_ID", "").strip()
+    if _APPS:
+        return next(iter(_APPS))
+    return endpoints.endpoint_value(channel_key(CHANNEL_KEY),
+                                    "WECHAT_SERVICE_APP_ID")
 
 
 def _bot_cfg(bot_id=None):
+    """按平台 app_id 从连接域取对应应用凭据。"""
     bid = str(bot_id or "").strip() or _default_bot_id()
-    if bid and bid in _BOTS:
-        return bid, _BOTS[bid]
+    if bid and bid in _APPS:
+        return bid, _APPS[bid]
     if bid:
-        cfg = bot_credentials.find_bot_credentials(CHANNEL_KEY, bid)
+        cfg, _err = endpoints.find_app_credentials(CHANNEL_KEY, bid)
         if cfg:
             return bid, cfg
-    if not bid and len(_BOTS) == 1:
-        only = next(iter(_BOTS))
-        return only, _BOTS[only]
+    if not bid and len(_APPS) == 1:
+        only = next(iter(_APPS))
+        return only, _APPS[only]
     return bid, {}
 
 
@@ -346,60 +351,61 @@ class Handler(BaseHTTPRequestHandler):
         return 200, "success"
 
 
-def _load_runtime_bots():
-    """只加载出站凭据（app_id/app_secret），入站端点密钥另看实例 env。"""
-    bots = bot_credentials.load_bot_credentials(CHANNEL_KEY)
+def _load_endpoint_apps():
+    """加载连接域中的应用凭据（app_id/app_secret），不保存 bot 绑定。"""
+    apps = endpoints.load_app_credentials(channel_key(CHANNEL_KEY))
     by_id = {}
-    for cfg_item in bots:
+    for cfg_item in apps:
         app_id = str(cfg_item.get("WECHAT_SERVICE_APP_ID") or "").strip()
         app_secret = str(cfg_item.get("WECHAT_SERVICE_APP_SECRET") or "").strip()
         name = cfg_item.get("_name") or app_id or "default"
         if not (app_id and app_secret):
             raise RuntimeError(
-                f"微信服务号机器人 {name} 缺少 "
+                f"微信服务号应用 {name} 缺少 "
                 "WECHAT_SERVICE_APP_ID / WECHAT_SERVICE_APP_SECRET")
         if app_id in by_id:
             raise RuntimeError(f"微信服务号 app_id 重复：{app_id}")
         by_id[app_id] = cfg_item
-        print(f"[微信服务号] 凭据 {name}: app_id={app_id}", flush=True)
+        log.info("微信服务号应用凭据 %s: app_id=%s", name, app_id)
     if not by_id:
-        raise RuntimeError("没有可用的微信服务号凭据")
+        raise RuntimeError("没有可用的微信服务号应用凭据")
     return by_id
 
 
 def _load_endpoint_crypt():
-    token = os.getenv("WECHAT_SERVICE_TOKEN", "").strip()
-    aes_key = os.getenv("WECHAT_SERVICE_ENCODING_AES_KEY", "").strip()
+    env = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+    token = str(env.get("WECHAT_SERVICE_TOKEN") or "").strip()
+    aes_key = str(env.get("WECHAT_SERVICE_ENCODING_AES_KEY") or "").strip()
     if not (token and aes_key):
         raise RuntimeError(
             "缺少 WECHAT_SERVICE_TOKEN / "
             "WECHAT_SERVICE_ENCODING_AES_KEY")
-    return WXBizMsgCrypt(token, aes_key,
-                         os.getenv("WECHAT_SERVICE_APP_ID", "").strip())
+    return WXBizMsgCrypt(token, aes_key, "")
 
 
 def main():
-    global BOT_ID, CRYPT, _BOTS
+    global BOT_ID, CRYPT, _APPS
     load_dotenv("/etc/nopass-agent/env")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
     )
     try:
-        bots = _load_runtime_bots()
+        apps = _load_endpoint_apps()
         crypt = _load_endpoint_crypt()
     except Exception as exc:
         print(f"{exc}，无法接收回调。", flush=True)
         return 1
-    _BOTS = bots
+    _APPS = apps
     BOT_ID = next(iter(bots))
     CRYPT = crypt
 
     for i in range(2):
         threading.Thread(target=_worker_loop, name=f"wechat-service-worker-{i}", daemon=True).start()
 
-    host = os.getenv("WECHAT_SERVICE_LISTEN_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    port = int(os.getenv("WECHAT_SERVICE_LISTEN_PORT", "9002") or "9002")
+    endpoint_cfg = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+    host = str(endpoint_cfg.get("WECHAT_SERVICE_LISTEN_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    port = int(endpoint_cfg.get("WECHAT_SERVICE_LISTEN_PORT") or "9002")
     server = ThreadingHTTPServer((host, port), Handler)
     log.info("微信服务号回调启动 %s:%s path=%s",
              host, port, CALLBACK_PATH)

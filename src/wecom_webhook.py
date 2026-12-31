@@ -13,6 +13,8 @@ import time
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+import endpoints
+from bot_identity import channel_key, extract_bot_id
 from wecom_card import card_action_from_payload
 
 CHANNEL = "企业微信"
@@ -82,10 +84,6 @@ class WeComCrypto:
         }
 
 
-def _env(key, default=""):
-    return (os.environ.get(key) or default).strip()
-
-
 def _qfirst(query, key):
     value = (query or {}).get(key)
     if isinstance(value, list):
@@ -94,8 +92,9 @@ def _qfirst(query, key):
 
 
 def _crypt():
-    token = _env("WECOM_BOT_TOKEN")
-    aes_key = _env("WECOM_BOT_ENCODING_AES_KEY")
+    env = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+    token = str(env.get("WECOM_BOT_TOKEN") or "").strip()
+    aes_key = str(env.get("WECOM_BOT_ENCODING_AES_KEY") or "").strip()
     if not (token and aes_key):
         raise RuntimeError("缺少 WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY")
     return WeComCrypto(token, aes_key)
@@ -117,7 +116,7 @@ def text_from_payload(payload):
 
 
 def _bot_id_from_payload(payload):
-    return str(payload.get("aibotid") or "").strip()
+    return extract_bot_id(channel_key(CHANNEL_KEY), payload)
 
 
 def verify_inbound(args):

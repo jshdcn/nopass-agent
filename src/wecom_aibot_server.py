@@ -14,10 +14,10 @@ HTTP 回调由统一 receive 入口按 /wecom 收口，本进程只监听本机�
   由 deliver() 把「会话 ID + 文本」递进来，这里转成长连接上的帧发出去。
   HTTP 回调模式没有长连接，回复由本进程按回调里的 response_url 发送。
 
-凭据（.env）：
-  WECHAT_BOT_ID / WECHAT_BOT_SECRET   长连接专用（Secret 与回调版 Token/AESKey 不同）
+连接域（/etc/nopass-agent/endpoints/wecom/endpoint.env，或旧的实例 env）：
+  WECHAT_BOT_ID / WECHAT_BOT_SECRET   长连接凭据（Secret 与回调版 Token/AESKey 不同）
   WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY  HTTP 回调验签解密
-  WECOM_BOT_ID（可选，默认取 WECHAT_BOT_ID）     HTTP 回调模式 profile 映射标识
+  WECOM_BOT_ID（可选）仅作为连接标识兜底，不写入 bot 身份配置
   AI_BASE_URL / AI_MODEL / AI_API_KEY 聊天模型配置
 
 用法：python3 wecom_aibot_server.py
@@ -33,6 +33,8 @@ import requests
 from dotenv import load_dotenv
 from aibot import WSClient, WSClientOptions, generate_req_id
 
+import endpoints
+from bot_identity import channel_key
 from config import load_config, profile_allows_shell, resolve_profile_config
 from dedup import make_seen
 from deliver import deliver
@@ -63,8 +65,9 @@ _WS_CLIENTS = {}
 def _default_bot_id():
     if _WS_CLIENTS:
         return next(iter(_WS_CLIENTS))
-    return (os.getenv("WECHAT_BOT_ID", "").strip()
-            or os.getenv("WECOM_BOT_ID", "").strip())
+    env = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+    return (str(env.get("WECHAT_BOT_ID") or "").strip()
+            or str(env.get("WECOM_BOT_ID") or "").strip())
 
 
 def _post_response_url(url, body):
@@ -469,23 +472,24 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
 
 
 def _load_runtime():
-    """实例级模式和长连接凭据；不从 bot 文件读传输方式。"""
-    mode = _resolve_mode(os.getenv("WECOM_MODE", "ws"))
+    """连接域：实例级模式和长连接凭据；不读 bot 身份文件。"""
+    env = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+    mode = _resolve_mode(env.get("WECOM_MODE", "ws"))
     if not mode:
         raise RuntimeError("WECOM_MODE 只支持 ws / webhook / both")
-    ws_id = os.getenv("WECHAT_BOT_ID", "").strip()
-    ws_secret = os.getenv("WECHAT_BOT_SECRET", "").strip()
+    ws_id = str(env.get("WECHAT_BOT_ID") or "").strip()
+    ws_secret = str(env.get("WECHAT_BOT_SECRET") or "").strip()
     if mode in ("ws", "both") and not (ws_id and ws_secret):
         raise RuntimeError(
             "企业微信开启长连接但缺少 WECHAT_BOT_ID / WECHAT_BOT_SECRET")
     if mode in ("webhook", "both"):
-        token = os.getenv("WECOM_BOT_TOKEN", "").strip()
-        aes_key = os.getenv("WECOM_BOT_ENCODING_AES_KEY", "").strip()
+        token = str(env.get("WECOM_BOT_TOKEN") or "").strip()
+        aes_key = str(env.get("WECOM_BOT_ENCODING_AES_KEY") or "").strip()
         if not (token and aes_key):
             raise RuntimeError(
                 "企业微信开启 Webhook 但缺少 "
                 "WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY")
-    return mode, ws_id or os.getenv("WECOM_BOT_ID", "").strip()
+    return mode, ws_id or str(env.get("WECOM_BOT_ID") or "").strip()
 
 
 def main():
@@ -512,7 +516,8 @@ def main():
     need_webhook = mode in ("webhook", "both")
 
     if need_ws:
-        secret = os.getenv("WECHAT_BOT_SECRET", "").strip()
+        endpoint_cfg = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+        secret = str(endpoint_cfg.get("WECHAT_BOT_SECRET") or "").strip()
         threading.Thread(target=_run_push_server_thread, name="wecom-push",
                          daemon=True).start()
         threading.Thread(
@@ -529,9 +534,10 @@ def main():
             pass
         return 0
 
-    host = os.getenv("WECOM_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    endpoint_cfg = endpoints.endpoint_env(channel_key(CHANNEL_KEY))
+    host = str(endpoint_cfg.get("WECOM_WEBHOOK_HOST") or "127.0.0.1").strip() or "127.0.0.1"
     try:
-        port = int(os.getenv("WECOM_WEBHOOK_PORT", "9004") or "9004")
+        port = int(endpoint_cfg.get("WECOM_WEBHOOK_PORT") or "9004")
     except ValueError:
         log.warning("WECOM_WEBHOOK_PORT 不是合法端口。")
         return 1

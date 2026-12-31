@@ -11,7 +11,7 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALLED = "/opt/nopass-agent"
-if os.path.isfile(os.path.join(INSTALLED, "bot_credentials.py")):
+if os.path.isfile(os.path.join(INSTALLED, "endpoints.py")):
     SRC = INSTALLED
 else:
     SRC = os.path.join(os.path.dirname(HERE), "src")
@@ -56,7 +56,8 @@ _card_trigger = types.ModuleType(
 _card_trigger.P2CardActionTriggerResponse = lambda *a, **k: {}
 sys.modules["lark_oapi.event.callback.model.p2_card_action_trigger"] = _card_trigger
 
-import bot_credentials as MB
+import endpoints as EP
+import bot_identity as BI
 import feishu_webhook as FW
 import dingtalk_webhook as DW
 import deliver as D
@@ -142,36 +143,38 @@ env_path = os.path.join(tmp, "env")
 write(env_path,
       "FEISHU_MODE=both\nFEISHU_APP_ID=app_ws\nFEISHU_APP_SECRET=sec_ws\n"
       "FEISHU_ENCRYPT_KEY=endpoint_key\nFEISHU_VERIFICATION_TOKEN=endpoint_tok\n")
-bots_root = os.path.join(tmp, "bots")
-# bot 文件里的 MODE / ENCRYPT_KEY 必须被忽略，只保留身份和出站凭据。
-write(os.path.join(bots_root, "feishu", "a.env"),
+endpoints_root = os.path.join(tmp, "endpoints")
+# 连接域 apps 文件只放平台应用凭据；MODE / EncryptKey 不属于这里。
+write(os.path.join(endpoints_root, "feishu", "apps", "a.env"),
       "FEISHU_APP_ID=cli_A\nFEISHU_APP_SECRET=sec_A\n"
       "FEISHU_MODE=webhook\nFEISHU_ENCRYPT_KEY=ignored_A\n")
-write(os.path.join(bots_root, "feishu", "b.env"),
+write(os.path.join(endpoints_root, "feishu", "apps", "b.env"),
       "FEISHU_APP_ID=cli_B\nFEISHU_APP_SECRET=sec_B\n"
       "FEISHU_MODE=ws\nFEISHU_ENCRYPT_KEY=ignored_B\n")
 
-print("== bot 文件只放身份/凭据 ==")
+print("== 连接域只存端点与应用凭据 ==")
 os.environ["NOPASS_ENV_PATH"] = env_path
-os.environ["NOPASS_BOTS_DIR"] = bots_root
+os.environ["NOPASS_ENDPOINTS_DIR"] = endpoints_root
 os.environ["FEISHU_MODE"] = "both"
 os.environ["FEISHU_APP_ID"] = "app_ws"
 os.environ["FEISHU_APP_SECRET"] = "sec_ws"
 os.environ["FEISHU_ENCRYPT_KEY"] = "endpoint_key"
 os.environ["FEISHU_VERIFICATION_TOKEN"] = "endpoint_tok"
-fs_bots = MB.load_bot_credentials("feishu")
-check("按目录加载凭据配置", len(fs_bots) == 2
-      and {b.get("FEISHU_APP_ID") for b in fs_bots} == {"cli_A", "cli_B"},
-      fs_bots)
-a_cfg = MB.find_bot_credentials("feishu", "cli_A")
-check("bot 文件不接受 MODE / EncryptKey",
+fs_apps = EP.load_app_credentials("feishu")
+check("按 apps 目录加载应用凭据", len(fs_apps) == 2
+      and {b.get("FEISHU_APP_ID") for b in fs_apps} == {"cli_A", "cli_B"},
+      fs_apps)
+a_cfg, _err = EP.find_app_credentials("feishu", "cli_A")
+check("apps 文件不接受 MODE / EncryptKey",
       a_cfg and "FEISHU_MODE" not in a_cfg
       and "FEISHU_ENCRYPT_KEY" not in a_cfg, a_cfg)
-legacy = MB.load_bot_credentials(
-    "feishu", env_path=env_path, bots_dir=os.path.join(tmp, "empty"))
-check("无 bot 目录时退回旧单 bot env",
+legacy = EP.load_app_credentials(
+    "feishu", env_path=env_path, endpoints_dir=os.path.join(tmp, "empty"))
+check("无 apps 目录时退回旧单 bot env",
       len(legacy) == 1 and legacy[0].get("_legacy")
       and legacy[0].get("FEISHU_APP_ID") == "app_ws")
+check("bot_id 只从报文取，不查配置",
+      BI.extract_bot_id("feishu", msg_payload("cli_B")) == "cli_B")
 
 print("== 飞书端点单密钥 + 报文取 app_id ==")
 resp_a = FW.verify_inbound(feishu_args(
