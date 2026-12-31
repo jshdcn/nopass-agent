@@ -136,6 +136,7 @@ check("URL 验证返回 challenge",
 
 signed_msg = json.loads(json.dumps(msg_payload))
 signed_msg["header"]["token"] = "tok-url"
+signed_msg["header"]["app_id"] = "cli_test"
 msg_raw = json.dumps(signed_msg, ensure_ascii=False).encode()
 msg_ts, msg_nonce = "1798400001", "nonce-msg"
 msg_sig = W.compute_signature(msg_ts, msg_nonce, key, msg_raw)
@@ -163,6 +164,7 @@ check("事件验签失败返回 403", resp["status"] == 403, resp)
 
 signed_card = json.loads(json.dumps(card_payload))
 signed_card["header"]["token"] = "tok-url"
+signed_card["header"]["app_id"] = "cli_test"
 card_raw = json.dumps(signed_card, ensure_ascii=False).encode()
 card_ts, card_nonce = "1798400002", "nonce-card"
 card_sig = W.compute_signature(card_ts, card_nonce, key, card_raw)

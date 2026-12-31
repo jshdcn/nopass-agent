@@ -64,12 +64,12 @@ def main(argv):
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     home = _load_home() or {}
     channel = home.get("channel") or ""
-    chat_id = home.get("chat_id") or ""
+    chat_id = home.get("target_id") or home.get("chat_id") or ""
     if not (channel and chat_id):
         print(f"[{stamp}] {name}: 未设置主渠道（发 /sethome），结果仅落日志\n{out}")
         return 1
 
-    ok, detail = deliver(channel, chat_id, out)
+    ok, detail = deliver(channel, chat_id, out, bot_id=home.get("bot_id"))
     if ok:
         print(f"[{stamp}] {name}: 已推送{home.get('name') or channel}")
         return 0

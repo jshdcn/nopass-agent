@@ -1,10 +1,7 @@
 """飞书 Webhook 模式：验签、解密与事件报文转换（纯函数，便于离线测试）。
 
-长连接模式由 lark_oapi SDK 直接产出事件对象；Webhook 模式收到的是飞书 JSON，
-这里负责：
-- 按 Encrypt Key 校验 X-Lark-Signature、解密 encrypt 载荷；
-- 校验 Verification Token；
-- 把原始 JSON 转成与 lark SDK event 同形的对象，复用现有消息/卡片处理逻辑。
+网关只认端点配置里的 Encrypt Key / Verification Token，不按 bot 清单逐个尝试。
+解密成功后从报文 header.app_id 取出 bot_id，交给业务层；未知 bot_id 不在这里拒绝。
 """
 import base64
 import hashlib
@@ -17,10 +14,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 
 def compute_signature(timestamp, nonce, encrypt_key, body_bytes):
-    """飞书 Webhook 签名：sha256(timestamp + nonce + encrypt_key + 原始 body)。
-
-    必须使用原始请求体字节；加密模式下 body 是 {"encrypt": "..."} 的密文包。
-    """
+    """飞书 Webhook 签名：sha256(timestamp + nonce + encrypt_key + 原始 body)。"""
     sign_bytes = f"{timestamp}{nonce}{encrypt_key}".encode("utf-8") + body_bytes
     return hashlib.sha256(sign_bytes).hexdigest()
 
@@ -126,6 +120,7 @@ def to_card_data(payload):
         )
     )
 
+
 CHANNEL = "飞书"
 CHANNEL_KEY = "feishu"
 
@@ -134,8 +129,20 @@ def _env(key, default=""):
     return (os.environ.get(key) or default).strip()
 
 
-def verify_inbound(args):
-    """校验一条飞书 HTTP 回调，返回响应与待处理事件。"""
+def _endpoint_keys(encrypt_key=None, verification_token=None):
+    return (
+        str(encrypt_key if encrypt_key is not None else _env("FEISHU_ENCRYPT_KEY")),
+        str(verification_token if verification_token is not None
+            else _env("FEISHU_VERIFICATION_TOKEN")),
+    )
+
+
+def verify_inbound(args, encrypt_key=None, verification_token=None):
+    """校验一条飞书 HTTP 回调，返回响应与待处理事件。
+
+    只使用端点唯一的 Encrypt Key / Verification Token，不遍历机器人配置。
+    解密后从 header.app_id 取 bot_id；未知 bot_id 原样交给业务层。
+    """
     if args.get("method") != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     try:
@@ -146,14 +153,13 @@ def verify_inbound(args):
     if not isinstance(outer, dict):
         return {"status": 400, "body": "bad json", "events": []}
 
-    encrypt_key = _env("FEISHU_ENCRYPT_KEY")
-    verification_token = _env("FEISHU_VERIFICATION_TOKEN")
+    key, token = _endpoint_keys(encrypt_key, verification_token)
     headers = args.get("headers") or {}
 
     # URL 验证：飞书后台保存回调地址时会发，官方请求不带签名头。
-    verify_payload = decrypt_url_verification(encrypt_key, outer)
+    verify_payload = decrypt_url_verification(key, outer)
     if verify_payload is not None:
-        if not verify_token(verify_payload, verification_token):
+        if not verify_token(verify_payload, token):
             return {"status": 403, "body": "forbidden", "events": []}
         return {
             "status": 200,
@@ -163,46 +169,56 @@ def verify_inbound(args):
                 ensure_ascii=False),
             "events": [],
         }
+    if not key and "encrypt" not in outer and outer.get("type") == "url_verification":
+        if not verify_token(outer, token):
+            return {"status": 403, "body": "forbidden", "events": []}
+        return {
+            "status": 200,
+            "headers": {"Content-Type": "application/json; charset=utf-8"},
+            "body": json.dumps({"challenge": outer.get("challenge", "")},
+                               ensure_ascii=False),
+            "events": [],
+        }
 
-    # 事件与卡片回传：必须用原始 body 验签，再解密。
     timestamp = headers.get("x-lark-request-timestamp", "")
     nonce = headers.get("x-lark-request-nonce", "")
     signature = headers.get("x-lark-signature", "")
-    if not verify_signature(timestamp, nonce, signature, encrypt_key, raw):
+    if not verify_signature(timestamp, nonce, signature, key, raw):
         return {"status": 403, "body": "forbidden", "events": []}
-
     if "encrypt" in outer:
-        if not encrypt_key:
-            return {"status": 403, "body": "forbidden", "events": []}
         try:
-            payload = json.loads(
-                decrypt_event(encrypt_key, outer.get("encrypt", "")))
+            payload = json.loads(decrypt_event(key, outer.get("encrypt", "")))
         except Exception:
             return {"status": 400, "body": "bad encrypt", "events": []}
     else:
         payload = outer
-    if not isinstance(payload, dict):
-        return {"status": 400, "body": "bad payload", "events": []}
-    if not verify_token(payload, verification_token):
+    if not isinstance(payload, dict) or not verify_token(payload, token):
         return {"status": 403, "body": "forbidden", "events": []}
 
     header = payload.get("header") or {}
+    bot_id = str(header.get("app_id") or "").strip()
     event_type = header.get("event_type") or ""
     if event_type == "im.message.receive_v1":
+        if not bot_id:
+            return {"status": 403, "body": "missing app_id", "events": []}
         return {
             "status": 200,
             "headers": {"Content-Type": "application/json; charset=utf-8"},
             "body": json.dumps({"code": 0}),
-            "events": [{"kind": "message", "payload": payload}],
+            "events": [{"kind": "message", "payload": payload,
+                        "bot_id": bot_id}],
         }
     if event_type == "card.action.trigger":
+        if not bot_id:
+            return {"status": 403, "body": "missing app_id", "events": []}
         return {
             "status": 200,
             "headers": {"Content-Type": "application/json; charset=utf-8"},
             "body": json.dumps(
                 {"toast": {"type": "info", "content": "已收到"}},
                 ensure_ascii=False),
-            "events": [{"kind": "card_action", "payload": payload}],
+            "events": [{"kind": "card_action", "payload": payload,
+                        "bot_id": bot_id}],
         }
     return {
         "status": 200,

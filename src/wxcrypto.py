@@ -54,6 +54,13 @@ class WXBizMsgCrypt:
         return raw[:-n]
 
     def decrypt(self, msg_encrypt):
+        xml, receive_id = self.decrypt_with_appid(msg_encrypt)
+        if receive_id != self.app_id:
+            raise ValueError("receive_id 与 AppID 不匹配")
+        return xml
+
+    def decrypt_with_appid(self, msg_encrypt):
+        """只按端点密钥解密，返回 (xml, receive_id)；app_id 交给业务层。"""
         cipher = Cipher(algorithms.AES(self.aes_key), modes.CBC(self.aes_key[:16]))
         decryptor = cipher.decryptor()
         raw = decryptor.update(base64.b64decode(msg_encrypt)) + decryptor.finalize()
@@ -62,9 +69,7 @@ class WXBizMsgCrypt:
         msg_len = struct.unpack("!I", content[:4])[0]
         xml = content[4:4 + msg_len].decode("utf-8")
         receive_id = content[4 + msg_len:].decode("utf-8")
-        if receive_id != self.app_id:
-            raise ValueError("receive_id 与 AppID 不匹配")
-        return xml
+        return xml, receive_id
 
     def encrypt(self, reply_xml):
         xml_bytes = reply_xml.encode("utf-8")
