@@ -62,6 +62,12 @@ def _sender(data):
 
 
 def verify_inbound(args, secret=None):
+    trace_id = str(args.get("trace_id") or "").strip()
+    if not trace_id:
+        for _k, _v in (args.get("headers") or {}).items():
+            if str(_k).lower() == "x-trace-id":
+                trace_id = str(_v or "").strip()
+                break
     if args.get("method") != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     headers = args.get("headers") or {}
@@ -112,6 +118,8 @@ def verify_inbound(args, secret=None):
         "dedup_key": str(data.get("msgId") or ""),
         "confirm_supported": False,
     }
+    if trace_id:
+        event["trace_id"] = trace_id
     return {
         "status": 200,
         "headers": {"Content-Type": "application/json; charset=utf-8"},

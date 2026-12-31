@@ -7,6 +7,7 @@ R6只把R1/R3/R4的平面能力接进一次进程运行期：
   - 系统管理员安装的插件视为可信，其暴露的工具直接进入当前进程可见工具集
 Hooks执行由R5负责，本模块不执行hooks。
 """
+import logx
 import atexit
 import os
 import threading
@@ -202,9 +203,10 @@ def start_plugin_runtime():
     """服务启动时调用：加载插件并把加载/组件问题打到启动日志。"""
     runtime = ensure_plugin_runtime()
     for path, error in runtime.failures:
-        print(f"[插件] 跳过 {path}：{error}", flush=True)
+        logx.log_event("plugin_skipped", level="warning",
+                       message=f"[插件] 跳过 {path}：{error}")
     for issue in runtime.issues:
-        print(f"[插件] {issue}", flush=True)
+        logx.log_event("plugin_issue", level="warning", message=f"[插件] {issue}")
     return runtime
 
 

@@ -42,6 +42,8 @@ from feishu_webhook import to_card_data, to_message_data, verify_inbound
 from orchestrator import on_choice, respond
 from receive import make_server
 
+import logx
+
 log = logging.getLogger("nopass.feishu")
 
 CHANNEL = "飞书"
@@ -94,7 +96,7 @@ def send_text(chat_id, text, bot_id=None):
     bid = bot_id or _default_bot_id()
     ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid)
     if not ok:
-        log.warning(f"[飞书] 发送失败({bid}): {detail}")
+        logx.log_event("feishu_send_failed", level="warning", message=f"[飞书] 发送失败({bid}): {detail}")
     return ok
 
 
@@ -103,7 +105,7 @@ def _send_card(chat_id, card_json, bot_id=None):
     bid = bot_id or _default_bot_id()
     client = _client_for(bid)
     if client is None:
-        log.warning(f"[飞书] 发卡片失败：客户端未初始化({bid})")
+        logx.log_event("feishu_card_client_uninitialized", level="warning", message=f"[飞书] 发卡片失败：客户端未初始化({bid})")
         return
     try:
         body = (
@@ -121,10 +123,11 @@ def _send_card(chat_id, card_json, bot_id=None):
         )
         resp = client.im.v1.message.create(req)
         if not resp.success():
-            log.warning(
-                f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}")
+            logx.log_event(
+                "feishu_card_send_failed", level="warning",
+                message=f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}")
     except Exception as exc:
-        log.warning(f"[飞书] 发卡片异常({bid}): {exc}")
+        logx.log_event("feishu_card_send_exception", level="warning", message=f"[飞书] 发卡片异常({bid}): {exc}")
 
 
 def run_actions(chat_id, actions, sender="", bot_id=None):
@@ -139,7 +142,7 @@ def run_actions(chat_id, actions, sender="", bot_id=None):
         elif kind == "confirm":
             _send_card(chat_id, build_confirm_card(action), bid)
         else:
-            log.info(f"[飞书] 暂不支持的动作：{kind}")
+            logx.log_event("feishu_unsupported_action", level="info", message=f"[飞书] 暂不支持的动作：{kind}")
 
 
 def _text_from_content(msg_type, content_raw):
@@ -193,11 +196,11 @@ def _fetch_message_text(message_id, bot_id=None):
         m = items[0]
         return _text_from_content(getattr(m, "msg_type", ""), getattr(m, "content", ""))
     except Exception as exc:
-        log.warning(f"[飞书] 取引用原消息失败({bid}): {exc}")
+        logx.log_event("feishu_quote_fetch_failed", level="warning", message=f"[飞书] 取引用原消息失败({bid}): {exc}")
         return ""
 
 
-def handle_message(data, bot_id=None):
+def _handle_message_impl(data, bot_id=None):
     """解报文 -> 交给编排层 -> 执行动作。（在独立线程里跑）"""
     bid = bot_id or _default_bot_id()
     try:
@@ -259,19 +262,29 @@ def handle_message(data, bot_id=None):
             "mock": False, "channel": CHANNEL,
             "chat_id": chat_id, "sender": sender,
             "allow_shell": profile_allows_shell(pcfg),
+            "trace_id": logx.current_trace_id(),
             # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
             "notify": lambda line, cid=chat_id, b=bid: send_text(cid, line, b),
             # 本渠道已实现确认卡片渲染与回传，自报支持
             "confirm_supported": True,        })
         run_actions(chat_id, actions, sender, bid)
     except Exception as exc:
-        log.warning(f"[飞书] 处理异常({bid}): {exc}")
+        logx.log_event("feishu_message_handle_exception", level="warning", message=f"[飞书] 处理异常({bid}): {exc}")
 
 
-def on_message(data, bot_id=None):
+def handle_message(data, bot_id=None, trace_id=None):
+    tid = str(trace_id or "").strip() or logx.current_trace_id() or logx.new_trace_id()
+    token = logx.bind_trace(tid)
+    try:
+        _handle_message_impl(data, bot_id)
+    finally:
+        logx.reset_trace(token)
+
+
+def on_message(data, bot_id=None, trace_id=None):
     """事件回调：必须立刻返回，重活丢线程，否则阻塞 ws 心跳。"""
-    threading.Thread(target=handle_message, args=(data, bot_id),
-                     daemon=True).start()
+    tid = str(trace_id or "").strip() or logx.current_trace_id() or logx.new_trace_id()
+    logx.spawn(handle_message, data, bot_id, tid, name="feishu-message").start()
 
 
 def _card_ctx(data, bot_id=None):
@@ -292,12 +305,13 @@ def _card_ctx(data, bot_id=None):
         "mock": False, "channel": CHANNEL,
         "chat_id": chat_id, "sender": sender,
         "allow_shell": profile_allows_shell(pcfg),
+        "trace_id": logx.current_trace_id(),
         "notify": lambda line, cid=chat_id, b=bid: send_text(cid, line, b),
         "confirm_supported": True,
     }
 
 
-def _handle_card_action(data, bot_id=None):
+def _handle_card_action_impl(data, bot_id=None):
     """按钮回传的执行体：解析 pid -> on_choice 按需执行 -> 结果发文本。（独立线程）"""
     bid = bot_id or _default_bot_id()
     try:
@@ -312,13 +326,22 @@ def _handle_card_action(data, bot_id=None):
         if chat_id:
             run_actions(chat_id, actions, ctx.get("sender", ""), bid)
     except Exception as exc:
-        log.warning(f"[飞书] 卡片回传处理异常({bid}): {exc}")
+        logx.log_event("feishu_card_action_exception", level="warning", message=f"[飞书] 卡片回传处理异常({bid}): {exc}")
+
+
+def _handle_card_action(data, bot_id=None, trace_id=None):
+    tid = str(trace_id or "").strip() or logx.current_trace_id() or logx.new_trace_id()
+    token = logx.bind_trace(tid)
+    try:
+        _handle_card_action_impl(data, bot_id)
+    finally:
+        logx.reset_trace(token)
 
 
 def on_card_action(data, bot_id=None):
     """card.action.trigger 回调：立刻回 toast，重活丢线程。"""
-    threading.Thread(target=_handle_card_action, args=(data, bot_id),
-                     daemon=True).start()
+    logx.spawn(_handle_card_action, data, bot_id, logx.new_trace_id(),
+               name="feishu-card").start()
     return P2CardActionTriggerResponse(
         {"toast": {"type": "info", "content": "已收到"}}
     )
@@ -332,7 +355,7 @@ class _LocalManager:
         return verify_inbound(request)
 
 
-def _process_http_event(event):
+def _process_http_event_impl(event):
     """处理一条已验签的 HTTP 回调事件。未知 bot_id 不在这里拒绝。"""
     try:
         kind = event.get("kind")
@@ -341,10 +364,21 @@ def _process_http_event(event):
         if kind == "message":
             on_message(to_message_data(payload), bid)
         elif kind == "card_action":
-            threading.Thread(target=_handle_card_action,
-                             args=(to_card_data(payload), bid), daemon=True).start()
+            logx.spawn(_handle_card_action, to_card_data(payload), bid,
+                       logx.current_trace_id() or logx.new_trace_id(),
+                       name="feishu-card").start()
     except Exception as exc:
-        log.warning(f"[飞书 webhook] 处理异常: {exc}")
+        logx.log_event("feishu_http_event_exception", level="warning", message=f"[飞书 webhook] 处理异常: {exc}")
+
+
+def _process_http_event(event):
+    tid = (str(event.get("trace_id") or "").strip()
+           or logx.current_trace_id() or logx.new_trace_id())
+    token = logx.bind_trace(tid)
+    try:
+        _process_http_event_impl(event)
+    finally:
+        logx.reset_trace(token)
 
 
 def make_webhook_server(host="127.0.0.1", port=9001, on_event=None):
@@ -389,15 +423,12 @@ def _load_runtime():
 def main():
     global cfg, agent_name, bot_id, _lark_client
     load_dotenv("/etc/nopass-agent/env")
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
-    )
+    logx.setup()
 
     try:
         mode, ws_app_id = _load_runtime()
     except RuntimeError as exc:
-        log.warning(f"{exc}，无法启动飞书连接器。")
+        logx.log_event("feishu_runtime_invalid", level="warning", message=f"{exc}，无法启动飞书连接器。")
         return 1
     bot_id = ws_app_id
     _lark_client = _client_for(ws_app_id) if ws_app_id else None
@@ -407,7 +438,7 @@ def main():
         from plugin_runtime import start_plugin_runtime
         start_plugin_runtime()
     except Exception as exc:
-        log.warning(f"[插件] 初始化失败：{exc}")
+        logx.log_event("plugin_init_failed", level="warning", message=f"[插件] 初始化失败：{exc}")
     agent_name = os.getenv("AI_NAME", "").strip()
 
     need_webhook = mode in ("webhook", "both")
@@ -421,7 +452,7 @@ def main():
         try:
             webhook_port = int(os.getenv("FEISHU_WEBHOOK_PORT", "9001") or "9001")
         except ValueError:
-            log.warning("FEISHU_WEBHOOK_PORT 不是合法端口。")
+            logx.log_event("feishu_webhook_port_invalid", level="warning", message="FEISHU_WEBHOOK_PORT 不是合法端口。")
             return 1
 
     if need_ws:
@@ -442,15 +473,13 @@ def main():
         )
 
         def _run_ws():
-            log.info(f"飞书长连接启动中… app_id={ws_app_id}")
+            logx.log_event("feishu_ws_starting", message=f"飞书长连接启动中… app_id={ws_app_id}")
             try:
                 ws_client.start()
             except Exception as exc:
-                log.warning(f"[飞书] 长连接线程异常({ws_app_id}): {exc}")
+                logx.log_event("feishu_ws_thread_exception", level="warning", message=f"[飞书] 长连接线程异常({ws_app_id}): {exc}")
 
-        threading.Thread(
-            target=_run_ws, name=f"feishu-ws-{ws_app_id}", daemon=True,
-        ).start()
+        logx.spawn(_run_ws, name=f"feishu-ws-{ws_app_id}").start()
 
     if not need_webhook:
         try:
@@ -461,9 +490,10 @@ def main():
         return 0
 
     server = make_webhook_server(webhook_host, webhook_port, _process_http_event)
-    log.info(
-        f"飞书 Webhook 启动中 {webhook_host}:{webhook_port} path=/lark "
-        f"mode={mode}")
+    logx.log_event(
+        "feishu_webhook_started",
+        message=f"飞书 Webhook 启动中 {webhook_host}:{webhook_port} path=/lark "
+                f"mode={mode}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

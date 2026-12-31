@@ -408,9 +408,25 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 挂载失败一律回退并打日志，`/status` 会显示当前存储后端、扩展名与待确认条数。
 依赖方向是单向的：扩展依赖本体，本体不认识扩展。
 
+## 日志与 trace_id
+
+现有业务日志由 `src/logx.py` 接管：原有业务日志调用改为
+`logx.log_event(event, level=..., message=...)`，保留原 `message` 文本；交互式 REPL
+的终端提示与回复仍直接写 stdout。
+
+- `log_event` 与标准 `logging` 输出统一为单行 JSON，自动带 `trace_id`。
+- HTTP 入站/出站使用 `X-Trace-Id`，跨线程用 `logx.spawn()`，微信服务号队列用
+  `logx.enqueue()`，`systemd-run` 子进程用 `NOPASS_TRACE_ID` 环境变量透传。
+- 各服务入口调用 `logx.setup()`；每轮请求/消息生成 12 位十六进制随机 `trace_id`，
+  `logx.bind_headers()` 大小写不敏感地承接上游 `X-Trace-Id` 并返回可用于恢复上下文的 token。
+- 凭据类字段名和 URL 自动转成 `<key>_fp` 指纹；业务标识字段由调用方自行用 `logx.fp()`；
+  URL、query、token 与 Authorization 在日志文本中清洗；单字段 256 字、单行 4096 字，
+  普通日志 300 条/分钟，ERROR 不限流。
+
 ## 测试
 
 ```bash
+python3 tests/test_logx.py             # 23 项，trace_id 透传、旧日志接管、脱敏与限流
 python3 tests/test_orchestrator.py     # 134 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
