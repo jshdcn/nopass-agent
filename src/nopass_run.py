@@ -69,7 +69,7 @@ def main(argv):
         print(f"[{stamp}] {name}: 未设置主渠道（发 /sethome），结果仅落日志\n{out}")
         return 1
 
-    ok, detail = deliver(channel, chat_id, out)
+    ok, detail = deliver(channel, chat_id, out, bot_id=home.get("bot_id"))
     if ok:
         print(f"[{stamp}] {name}: 已推送{home.get('name') or channel}")
         return 0

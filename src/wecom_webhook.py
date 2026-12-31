@@ -1,4 +1,8 @@
-"""企业微信智能机器人 URL 回调协议。"""
+"""企业微信智能机器人 URL 回调协议。
+
+端点只认实例配置里的 WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY，解密一次。
+bot_id 从明文报文的 aibotid 取；不按 bot 配置逐个试 key，也不拿实例配置兜底冒充。
+"""
 import base64
 import hashlib
 import json
@@ -97,11 +101,6 @@ def _crypt():
     return WeComCrypto(token, aes_key)
 
 
-def _bot_id(payload):
-    return str(payload.get("aibotid") or _env("WECOM_BOT_ID")
-               or _env("WECHAT_BOT_ID"))
-
-
 def text_from_payload(payload):
     msg_type = str(payload.get("msgtype") or "")
     if msg_type == "text":
@@ -115,6 +114,10 @@ def text_from_payload(payload):
     if msg_type == "voice":
         return str((payload.get("voice") or {}).get("content") or "").strip()
     return ""
+
+
+def _bot_id_from_payload(payload):
+    return str(payload.get("aibotid") or "").strip()
 
 
 def verify_inbound(args):
@@ -133,7 +136,7 @@ def verify_inbound(args):
         try:
             return {"status": 200, "body": crypt.decrypt(echo), "events": []}
         except Exception:
-            return {"status": 400, "body": "bad echostr", "events": []}
+            return {"status": 403, "body": "forbidden", "events": []}
     if method != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     try:
@@ -142,28 +145,31 @@ def verify_inbound(args):
         encrypted = str(outer.get("encrypt") or "")
     except Exception:
         return {"status": 400, "body": "bad json", "events": []}
-    if not encrypted or not crypt.verify_signature(
+    if not encrypted:
+        return {"status": 403, "body": "forbidden", "events": []}
+    if not crypt.verify_signature(
             _qfirst(query, "msg_signature"), _qfirst(query, "timestamp"),
             _qfirst(query, "nonce"), encrypted):
         return {"status": 403, "body": "forbidden", "events": []}
     try:
         payload = json.loads(crypt.decrypt(encrypted))
     except Exception:
-        return {"status": 400, "body": "bad encrypt", "events": []}
+        return {"status": 403, "body": "forbidden", "events": []}
     if not isinstance(payload, dict):
         return {"status": 400, "body": "bad payload", "events": []}
     ok_body = json.dumps(crypt.encrypt_response("success"), ensure_ascii=False)
+    bot_id = _bot_id_from_payload(payload)
     msg_type = str(payload.get("msgtype") or "")
     if msg_type == "event":
         action = card_action_from_payload(payload)
         sender = str(((payload.get("from") or {}).get("userid")) or "").strip()
-        chat_id = str(payload.get("chatid") or sender).strip()
-        if action and sender and chat_id:
+        chat_id = str(payload.get("chatid") or "").strip()
+        if action and sender:
             event = {
                 "kind": "card_action",
                 "channel": CHANNEL,
                 "channel_key": CHANNEL_KEY,
-                "bot_id": _bot_id(payload),
+                "bot_id": bot_id,
                 "sender": sender,
                 "chat_id": chat_id,
                 "pid": action["pid"],
@@ -179,15 +185,15 @@ def verify_inbound(args):
                 "body": ok_body, "events": []}
     text = text_from_payload(payload)
     sender = str(((payload.get("from") or {}).get("userid")) or "").strip()
-    chat_id = str(payload.get("chatid") or sender).strip()
-    if not (text and sender and chat_id):
+    chat_id = str(payload.get("chatid") or "").strip()
+    if not (text and sender):
         return {"status": 200, "headers": {"Content-Type": "application/json"},
                 "body": ok_body, "events": []}
     event = {
         "kind": "message",
         "channel": CHANNEL,
         "channel_key": CHANNEL_KEY,
-        "bot_id": _bot_id(payload),
+        "bot_id": bot_id,
         "sender": sender,
         "chat_id": chat_id,
         "text": text,

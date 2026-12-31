@@ -333,15 +333,15 @@ def _fake_post(url, **kwargs):
     return _FakeResp()
 
 
-WS._response_urls.clear()
-WS._put_response_url("c1", resp["events"][0]["response_url"])
 orig_post = WS.requests.post
 WS.requests.post = _fake_post
 try:
-    ok_url = WS.send_text("c1", "回复文本")
+    ok_url = WS.send_text(
+        "c1", "回复文本",
+        response_url=resp["events"][0]["response_url"])
 finally:
     WS.requests.post = orig_post
-check("企微 adapter 直接用 response_url 发 markdown，不经过 deliver",
+check("企微 adapter 只用本条 response_url 发 markdown，不经过 deliver",
       ok_url is True and captured.get("url") == "https://example.invalid/response"
       and captured.get("json") == {
           "msgtype": "markdown", "markdown": {"content": "回复文本"}},

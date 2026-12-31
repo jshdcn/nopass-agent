@@ -4,12 +4,10 @@
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-模式由 FEISHU_MODE 选择：ws（默认长连接）/ webhook（HTTP 回调）/ both。
-长连接出站 wss，无需公网入口；Webhook 模式监听本机 /lark，由 nginx 反代，
-用 Encrypt Key 验签解密后复用同一套消息与卡片处理逻辑。
-
-注意：飞书长连接同一应用可多客户端并存，消息会分发。
-      本进程上线前，Hermes 侧飞书渠道必须已下线。
+模式由实例级 FEISHU_MODE 选择：ws（默认长连接）/ webhook（HTTP 回调）/ both。
+长连接出站 wss，无需公网入口，进程内最多一条；Webhook 模式监听本机 /lark，
+由 nginx 反代，用端点 Encrypt Key 验签解密，报文 header.app_id 就是 bot_id。
+bot 凭据文件只用于按 bot_id 取应用凭据，不保存传输绑定关系。
 
 引用回复：飞书把被引用消息的原文放在 parent_id/root_id 指向的消息里，
 不在本条 content.text 中。这里按 parent_id -> upper_message_id -> root_id
@@ -21,6 +19,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
@@ -33,6 +32,7 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from dotenv import load_dotenv
 
+import multi_bot
 from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
@@ -48,27 +48,59 @@ cfg = {}
 agent_name = ""
 bot_id = ""
 _lark_client = None
+_clients_lock = threading.Lock()
+_clients = {}
 
 # 接入层自己防重投：报文 message_id 只在本渠道去重用，不上交编排层。
-# 飞书每条消息起独立线程处理，去重表带锁，检查与写入在临界区内完成。
 _seen = make_seen(lock=threading.Lock())
 
 
-def send_text(chat_id, text):
-    """用应用身份往会话发一条文本。返回是否送达。
+def _default_bot_id():
+    return bot_id or (os.getenv("FEISHU_APP_ID", "") or "").strip()
 
-    编排层靠返回值统计拒收，所以必须如实返回，不能吞掉失败只记日志。
-    """
-    ok, detail = deliver(CHANNEL, chat_id, text)
+
+def _client_for(bid):
+    """按 bot_id 取发消息/拉引用用的应用 client；凭据来自 bot 配置或旧 env。"""
+    bid = str(bid or "").strip()
+    if not bid:
+        return None
+    with _clients_lock:
+        cached = _clients.get(bid)
+    if cached is not None:
+        return cached
+    bot_cfg = multi_bot.find_bot(CHANNEL_KEY, bid)
+    if not bot_cfg:
+        return None
+    app_id = str(bot_cfg.get("FEISHU_APP_ID") or bid).strip()
+    secret = str(bot_cfg.get("FEISHU_APP_SECRET") or "").strip()
+    if not (app_id and secret):
+        return None
+    client = (
+        lark.Client.builder()
+        .app_id(app_id)
+        .app_secret(secret)
+        .build()
+    )
+    with _clients_lock:
+        _clients[bid] = client
+    return client
+
+
+def send_text(chat_id, text, bot_id=None):
+    """用指定机器人身份往会话发一条文本。返回是否送达。"""
+    bid = bot_id or _default_bot_id()
+    ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid)
     if not ok:
-        print(f"[飞书] 发送失败: {detail}", flush=True)
+        print(f"[飞书] 发送失败({bid}): {detail}", flush=True)
     return ok
 
 
-def _send_card(chat_id, card_json):
-    """用应用身份发一条交互卡片。与 deliver 同进程、共用凭据，失败只记日志。"""
-    if _lark_client is None:
-        print("[飞书] 发卡片失败：客户端未初始化", flush=True)
+def _send_card(chat_id, card_json, bot_id=None):
+    """用指定机器人身份发一条交互卡片。失败只记日志。"""
+    bid = bot_id or _default_bot_id()
+    client = _client_for(bid)
+    if client is None:
+        print(f"[飞书] 发卡片失败：客户端未初始化({bid})", flush=True)
         return
     try:
         body = (
@@ -84,25 +116,27 @@ def _send_card(chat_id, card_json):
             .request_body(body)
             .build()
         )
-        resp = _lark_client.im.v1.message.create(req)
+        resp = client.im.v1.message.create(req)
         if not resp.success():
             print(
-                f"[飞书] 发卡片失败: code={resp.code} msg={resp.msg}", flush=True
+                f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}",
+                flush=True,
             )
     except Exception as exc:
-        print(f"[飞书] 发卡片异常: {exc}", flush=True)
+        print(f"[飞书] 发卡片异常({bid}): {exc}", flush=True)
 
 
-def run_actions(chat_id, actions, sender=""):
+def run_actions(chat_id, actions, sender="", bot_id=None):
     """执行编排层的动作：text 直发；confirm 渲染成交互卡片；menu 尚未实现。"""
+    bid = bot_id or _default_bot_id()
     for action in actions:
         kind = action.get("type")
         if kind == "text":
             if not action.get("text"):
                 continue        # 内容已流式推完，编排层会返回空文本动作
-            send_text(chat_id, action["text"])
+            send_text(chat_id, action["text"], bid)
         elif kind == "confirm":
-            _send_card(chat_id, build_confirm_card(action))
+            _send_card(chat_id, build_confirm_card(action), bid)
         else:
             print(f"[飞书] 暂不支持的动作：{kind}", flush=True)
 
@@ -142,13 +176,15 @@ def _reply_target(message):
     return ""
 
 
-def _fetch_message_text(message_id):
+def _fetch_message_text(message_id, bot_id=None):
     """按 message_id 拉原消息正文；失败返回空串，绝不影响主流程。"""
-    if not message_id or _lark_client is None:
+    bid = bot_id or _default_bot_id()
+    client = _client_for(bid)
+    if not message_id or client is None:
         return ""
     try:
         req = GetMessageRequest.builder().message_id(message_id).build()
-        resp = _lark_client.im.v1.message.get(req)
+        resp = client.im.v1.message.get(req)
         data = getattr(resp, "data", None)
         items = getattr(data, "items", None) if data is not None else None
         if not items:
@@ -156,12 +192,13 @@ def _fetch_message_text(message_id):
         m = items[0]
         return _text_from_content(getattr(m, "msg_type", ""), getattr(m, "content", ""))
     except Exception as exc:
-        print(f"[飞书] 取引用原消息失败: {exc}", flush=True)
+        print(f"[飞书] 取引用原消息失败({bid}): {exc}", flush=True)
         return ""
 
 
-def handle_message(data):
+def handle_message(data, bot_id=None):
     """解报文 -> 交给编排层 -> 执行动作。（在独立线程里跑）"""
+    bid = bot_id or _default_bot_id()
     try:
         event = getattr(data, "event", None)
         message = getattr(event, "message", None)
@@ -186,11 +223,11 @@ def handle_message(data):
             return
 
         msg_id = getattr(message, "message_id", "") or ""
-        if not _seen.first_seen(msg_id):
+        if not _seen.first_seen(f"{bid}:{msg_id}"):
             return
 
         # 引用回复：原文不在本条正文里，反查后注入给编排层（编排层只收到拼好的文本）
-        quoted = _fetch_message_text(_reply_target(message))
+        quoted = _fetch_message_text(_reply_target(message), bid)
         if quoted:
             text = f"[Replying to: {quoted}]\n{text}"
 
@@ -212,31 +249,33 @@ def handle_message(data):
         # 拿不到用户身份（含平台测试/探活流量）不进任何 profile，按协议直接结束
         if not sender:
             return
-        profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
+        profile, pcfg = resolve_profile_config(CHANNEL_KEY, bid, sender)
         if not profile:
             return
 
         actions = respond(text, {
-            "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+            "cfg": pcfg, "profile": profile, "bot_id": bid,
             "mock": False, "channel": CHANNEL,
             "chat_id": chat_id, "sender": sender,
             "allow_shell": profile_allows_shell(pcfg),
             # 长命令进度：走 deliver 而不是回复通道，后台线程调用才安全
-            "notify": lambda line: send_text(chat_id, line),
+            "notify": lambda line, cid=chat_id, b=bid: send_text(cid, line, b),
             # 本渠道已实现确认卡片渲染与回传，自报支持
             "confirm_supported": True,        })
-        run_actions(chat_id, actions, sender)
+        run_actions(chat_id, actions, sender, bid)
     except Exception as exc:
-        print(f"[飞书] 处理异常: {exc}", flush=True)
+        print(f"[飞书] 处理异常({bid}): {exc}", flush=True)
 
 
-def on_message(data):
+def on_message(data, bot_id=None):
     """事件回调：必须立刻返回，重活丢线程，否则阻塞 ws 心跳。"""
-    threading.Thread(target=handle_message, args=(data,), daemon=True).start()
+    threading.Thread(target=handle_message, args=(data, bot_id),
+                     daemon=True).start()
 
 
-def _card_ctx(data):
+def _card_ctx(data, bot_id=None):
     """从卡片回传里还原会话上下文，供编排层校验（会话与点的人都要对上）。"""
+    bid = bot_id or _default_bot_id()
     event = getattr(data, "event", None)
     context = getattr(event, "context", None)
     operator = getattr(event, "operator", None)
@@ -244,39 +283,41 @@ def _card_ctx(data):
     sender = (getattr(operator, "open_id", "") or "") if operator is not None else ""
     if not sender:
         return None
-    profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
+    profile, pcfg = resolve_profile_config(CHANNEL_KEY, bid, sender)
     if not profile:
         return None
     return {
-        "cfg": pcfg, "profile": profile, "bot_id": bot_id,
+        "cfg": pcfg, "profile": profile, "bot_id": bid,
         "mock": False, "channel": CHANNEL,
         "chat_id": chat_id, "sender": sender,
         "allow_shell": profile_allows_shell(pcfg),
-        "notify": lambda line: send_text(chat_id, line),
+        "notify": lambda line, cid=chat_id, b=bid: send_text(cid, line, b),
         "confirm_supported": True,
     }
 
 
-def _handle_card_action(data):
+def _handle_card_action(data, bot_id=None):
     """按钮回传的执行体：解析 pid -> on_choice 按需执行 -> 结果发文本。（独立线程）"""
+    bid = bot_id or _default_bot_id()
     try:
         pid, accept = parse_card_action(data)
         if not pid:
             return
-        ctx = _card_ctx(data)
+        ctx = _card_ctx(data, bid)
         if not ctx:
             return
         actions = on_choice(ctx, pid, accept)
         chat_id = ctx.get("chat_id", "")
         if chat_id:
-            run_actions(chat_id, actions, ctx.get("sender", ""))
+            run_actions(chat_id, actions, ctx.get("sender", ""), bid)
     except Exception as exc:
-        print(f"[飞书] 卡片回传处理异常: {exc}", flush=True)
+        print(f"[飞书] 卡片回传处理异常({bid}): {exc}", flush=True)
 
 
-def on_card_action(data):
+def on_card_action(data, bot_id=None):
     """card.action.trigger 回调：立刻回 toast，重活丢线程。"""
-    threading.Thread(target=_handle_card_action, args=(data,), daemon=True).start()
+    threading.Thread(target=_handle_card_action, args=(data, bot_id),
+                     daemon=True).start()
     return P2CardActionTriggerResponse(
         {"toast": {"type": "info", "content": "已收到"}}
     )
@@ -291,15 +332,16 @@ class _LocalManager:
 
 
 def _process_http_event(event):
-    """处理一条已验签的 HTTP 回调事件。"""
+    """处理一条已验签的 HTTP 回调事件。未知 bot_id 不在这里拒绝。"""
     try:
         kind = event.get("kind")
         payload = event.get("payload") or {}
+        bid = event.get("bot_id") or ""
         if kind == "message":
-            on_message(to_message_data(payload))
+            on_message(to_message_data(payload), bid)
         elif kind == "card_action":
             threading.Thread(target=_handle_card_action,
-                             args=(to_card_data(payload),), daemon=True).start()
+                             args=(to_card_data(payload), bid), daemon=True).start()
     except Exception as exc:
         print(f"[飞书 webhook] 处理异常: {exc}", flush=True)
 
@@ -327,20 +369,33 @@ def _resolve_mode(raw):
     return ""
 
 
+def _load_runtime():
+    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
+    mode = _resolve_mode(os.getenv("FEISHU_MODE", "ws"))
+    if not mode:
+        raise RuntimeError("FEISHU_MODE 只支持 ws / webhook / both")
+    app_id = os.getenv("FEISHU_APP_ID", "").strip()
+    app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
+    if mode in ("ws", "both") and not (app_id and app_secret):
+        raise RuntimeError(
+            "飞书开启长连接但缺少 FEISHU_APP_ID / FEISHU_APP_SECRET")
+    if mode in ("webhook", "both"):
+        if not os.getenv("FEISHU_ENCRYPT_KEY", "").strip():
+            raise RuntimeError("飞书开启 Webhook 但缺少 FEISHU_ENCRYPT_KEY")
+    return mode, app_id
+
+
 def main():
     global cfg, agent_name, bot_id, _lark_client
     load_dotenv("/etc/nopass-agent/env")
 
-    app_id = os.getenv("FEISHU_APP_ID", "").strip()
-    app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
-    if not (app_id and app_secret):
-        print("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET，无法启动飞书连接器。")
+    try:
+        mode, ws_app_id = _load_runtime()
+    except RuntimeError as exc:
+        print(f"{exc}，无法启动飞书连接器。", flush=True)
         return 1
-
-    mode = _resolve_mode(os.getenv("FEISHU_MODE", "ws"))
-    if not mode:
-        print("FEISHU_MODE 只支持 ws / webhook / both。")
-        return 1
+    bot_id = ws_app_id
+    _lark_client = _client_for(ws_app_id) if ws_app_id else None
 
     cfg = load_config()
     try:
@@ -349,54 +404,63 @@ def main():
     except Exception as exc:
         print(f"[插件] 初始化失败：{exc}", flush=True)
     agent_name = os.getenv("AI_NAME", "").strip()
-    bot_id = app_id
-    _lark_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).build()
 
+    need_webhook = mode in ("webhook", "both")
+    need_ws = mode in ("ws", "both")
     webhook_host = "127.0.0.1"
     webhook_port = 9001
-    if mode in ("webhook", "both"):
-        encrypt_key = os.getenv("FEISHU_ENCRYPT_KEY", "").strip()
-        if not encrypt_key:
-            print("Webhook 模式缺少 FEISHU_ENCRYPT_KEY，无法验签。")
-            return 1
-        webhook_host = os.getenv("FEISHU_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    if need_webhook:
+        webhook_host = (
+            os.getenv("FEISHU_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        )
         try:
             webhook_port = int(os.getenv("FEISHU_WEBHOOK_PORT", "9001") or "9001")
         except ValueError:
-            print("FEISHU_WEBHOOK_PORT 不是合法端口。")
+            print("FEISHU_WEBHOOK_PORT 不是合法端口。", flush=True)
             return 1
 
-    ws_client = None
-    if mode in ("ws", "both"):
+    if need_ws:
+        app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
         event_handler = (
             lark.EventDispatcherHandler.builder("", "")
-            .register_p2_im_message_receive_v1(on_message)
-            .register_p2_card_action_trigger(on_card_action)
+            .register_p2_im_message_receive_v1(
+                lambda data: on_message(data, ws_app_id))
+            .register_p2_card_action_trigger(
+                lambda data: on_card_action(data, ws_app_id))
             .build()
         )
         ws_client = lark.ws.Client(
-            app_id,
+            ws_app_id,
             app_secret,
             event_handler=event_handler,
             log_level=lark.LogLevel.INFO,
         )
 
-    if mode == "ws":
-        print("飞书长连接启动中…", flush=True)
-        ws_client.start()
-        return 0
-
-    if mode == "both":
         def _run_ws():
-            print("飞书长连接启动中…", flush=True)
+            print(f"飞书长连接启动中… app_id={ws_app_id}", flush=True)
             try:
                 ws_client.start()
             except Exception as exc:
-                print(f"[飞书] 长连接线程异常: {exc}", flush=True)
-        threading.Thread(target=_run_ws, name="feishu-ws", daemon=True).start()
+                print(f"[飞书] 长连接线程异常({ws_app_id}): {exc}", flush=True)
+
+        threading.Thread(
+            target=_run_ws, name=f"feishu-ws-{ws_app_id}", daemon=True,
+        ).start()
+
+    if not need_webhook:
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+        return 0
 
     server = make_webhook_server(webhook_host, webhook_port, _process_http_event)
-    print(f"飞书 Webhook 启动中 {webhook_host}:{webhook_port} path=/lark mode={mode}", flush=True)
+    print(
+        f"飞书 Webhook 启动中 {webhook_host}:{webhook_port} path=/lark "
+        f"mode={mode}",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -31,6 +31,8 @@ import time
 
 import requests
 
+import multi_bot
+
 ENV_PATH = "/etc/nopass-agent/env"
 WECOM_SOCK = "/var/lib/nopass-agent/wecom.sock"
 
@@ -74,9 +76,20 @@ def _cached(key, fetch):
 
 # ---------------- 飞书 ----------------
 
-def _feishu_token():
-    app_id = _env("FEISHU_APP_ID")
-    app_secret = _env("FEISHU_APP_SECRET")
+def _resolve_bot(channel, bot_id=None):
+    """按 bot_id 取机器人出站凭据；旧单 bot 部署无需传 bot_id。"""
+    wanted = str(bot_id or "").strip()
+    bot = multi_bot.find_bot(channel, wanted)
+    if bot is not None:
+        return bot, ""
+    if wanted:
+        return None, f"未找到 {channel} 机器人配置：{wanted}"
+    return None, f"{channel} 配置了多个机器人，推送必须指定 bot_id"
+
+
+def _feishu_token(bot):
+    app_id = str(bot.get("FEISHU_APP_ID") or "").strip()
+    app_secret = str(bot.get("FEISHU_APP_SECRET") or "").strip()
     if not (app_id and app_secret):
         raise RuntimeError("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET")
     r = requests.post(
@@ -89,8 +102,12 @@ def _feishu_token():
     return data["tenant_access_token"], int(data.get("expire", 7200))
 
 
-def _send_feishu(chat_id, text):
-    token = _cached("feishu", _feishu_token)
+def _send_feishu(chat_id, text, bot_id=None):
+    bot, err = _resolve_bot("feishu", bot_id)
+    if bot is None:
+        return False, err
+    app_id = str(bot.get("FEISHU_APP_ID") or "").strip()
+    token = _cached(f"feishu:{app_id}", lambda: _feishu_token(bot))
     r = requests.post(
         f"{FEISHU_BASE}/im/v1/messages",
         params={"receive_id_type": "chat_id"},
@@ -110,9 +127,9 @@ def _send_feishu(chat_id, text):
 
 # ---------------- 钉钉 ----------------
 
-def _dingtalk_token():
-    client_id = _env("DINGTALK_CLIENT_ID")
-    client_secret = _env("DINGTALK_CLIENT_SECRET")
+def _dingtalk_token(bot):
+    client_id = str(bot.get("DINGTALK_CLIENT_ID") or "").strip()
+    client_secret = str(bot.get("DINGTALK_CLIENT_SECRET") or "").strip()
     if not (client_id and client_secret):
         raise RuntimeError("缺少 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET")
     r = requests.post(
@@ -125,7 +142,7 @@ def _dingtalk_token():
     return data["accessToken"], int(data.get("expireIn", 7200))
 
 
-def _send_dingtalk(chat_id, text):
+def _send_dingtalk(chat_id, text, bot_id=None):
     """只发单聊：nopass-agent 是私人助理，不进群。
 
     钉钉单聊推送接口按 userid 投递，接口本身最多支持 20 个 userid 批量，
@@ -133,8 +150,13 @@ def _send_dingtalk(chat_id, text):
     """
     if (chat_id or "").startswith("cid"):
         return False, f"这是群会话 ID（{chat_id}）；本助理只支持单聊，需要 userid"
-    token = _cached("dingtalk", _dingtalk_token)
-    robot_code = _env("DINGTALK_ROBOT_CODE") or _env("DINGTALK_CLIENT_ID")
+    bot, err = _resolve_bot("dingtalk", bot_id)
+    if bot is None:
+        return False, err
+    client_id = str(bot.get("DINGTALK_CLIENT_ID") or "").strip()
+    token = _cached(f"dingtalk:{client_id}", lambda: _dingtalk_token(bot))
+    robot_code = (str(bot.get("DINGTALK_ROBOT_CODE") or "").strip()
+                  or client_id)
     if not robot_code:
         return False, "缺少 DINGTALK_ROBOT_CODE / DINGTALK_CLIENT_ID"
     r = requests.post(
@@ -158,7 +180,7 @@ def _send_dingtalk(chat_id, text):
 
 # ---------------- 企业微信 ----------------
 
-def _send_wecom(chat_id, text):
+def _send_wecom(chat_id, text, bot_id=None):
     """递交给 adapter 进程，由它在自己的长连接上发帧。"""
     if not os.path.exists(WECOM_SOCK):
         return False, f"企微推送端点不存在（{WECOM_SOCK}），adapter 未运行或未升级"
@@ -166,8 +188,11 @@ def _send_wecom(chat_id, text):
     sock.settimeout(20)
     try:
         sock.connect(WECOM_SOCK)
+        payload = {"chatid": chat_id, "text": text}
+        if bot_id:
+            payload["bot_id"] = bot_id
         sock.sendall(
-            json.dumps({"chatid": chat_id, "text": text}, ensure_ascii=False).encode() + b"\n"
+            json.dumps(payload, ensure_ascii=False).encode() + b"\n"
         )
         buf = b""
         while not buf.endswith(b"\n"):
@@ -187,8 +212,11 @@ def _send_wecom(chat_id, text):
 
 # ---------------- 入口 ----------------
 
-def deliver(channel, chat_id, text):
-    """往指定渠道的指定会话推一条文本。返回 (ok, 错误详情)。"""
+def deliver(channel, chat_id, text, bot_id=None):
+    """往指定渠道的指定会话推一条文本。返回 (ok, 错误详情)。
+
+    bot_id 用于多机器人渠道选择出站凭据；只有单 bot 的旧部署可以省略。
+    """
     raw = (channel or "").strip()
     key = ALIASES.get(raw) or ALIASES.get(raw.lower()) or ""
     if not key:
@@ -199,12 +227,12 @@ def deliver(channel, chat_id, text):
         return False, "内容为空"
     try:
         if key == "feishu":
-            return _send_feishu(chat_id, text)
+            return _send_feishu(chat_id, text, bot_id)
         if key == "dingtalk":
-            return _send_dingtalk(chat_id, text)
+            return _send_dingtalk(chat_id, text, bot_id)
         if key == "wechat-service":
             return False, "微信服务号暂不支持主动推送（仅回调回复）"
-        return _send_wecom(chat_id, text)
+        return _send_wecom(chat_id, text, bot_id)
     except Exception as exc:
         return False, f"{key} 推送异常：{exc}"
 
@@ -213,6 +241,7 @@ if __name__ == "__main__":
     if len(sys.argv) < 4:
         print("用法: deliver.py <渠道> <会话ID> <文本>")
         raise SystemExit(2)
-    ok, detail = deliver(sys.argv[1], sys.argv[2], sys.argv[3])
+    bot_id = sys.argv[4] if len(sys.argv) > 4 else None
+    ok, detail = deliver(sys.argv[1], sys.argv[2], sys.argv[3], bot_id)
     print("成功" if ok else f"失败：{detail}")
     raise SystemExit(0 if ok else 1)

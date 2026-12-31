@@ -4,8 +4,10 @@
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-模式由 DINGTALK_MODE 选择：stream（默认长连接）/ webhook（HTTP 回调）/ both。
+模式由实例级 DINGTALK_MODE 选择：stream（默认长连接）/ webhook / both。
 HTTP 回调由统一 receive 入口按 /dingtalk 收口，本进程只监听本机内部回调端口。
+进程内最多一条 Stream 连接；Webhook 用端点签名密钥验签，报文 robotCode 即 bot_id。
+bot 凭据文件只用于按 bot_id 取应用凭据，不保存传输绑定关系。
 
 凭据（.env）：
   DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET   钉钉开放平台应用凭据
@@ -21,6 +23,7 @@ import asyncio
 import os
 import sys
 import threading
+import time
 
 from dotenv import load_dotenv
 import dingtalk_stream
@@ -42,14 +45,19 @@ CALLBACK_PATH = "/dingtalk"
 _seen = make_seen(lock=threading.Lock())
 
 
-def send_text(chat_id, text):
+def _default_bot_id():
+    return os.getenv("DINGTALK_CLIENT_ID", "").strip()
+
+
+def send_text(chat_id, text, bot_id=None):
     """主动发一条文本。进度回报在后台线程里跑，只能走这条路。
 
     返回是否送达：编排层靠它统计拒收，失败不能只吞进日志。
     """
-    ok, detail = deliver(CHANNEL, chat_id, text)
+    bid = bot_id or _default_bot_id()
+    ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid)
     if not ok:
-        print(f"[钉钉] 发送失败: {detail}", flush=True)
+        print(f"[钉钉] 发送失败({bid}): {detail}", flush=True)
     return ok
 
 
@@ -69,7 +77,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
             return AckMessage.STATUS_OK, "OK"
 
         msg_id = getattr(incoming, "message_id", "") or ""
-        if not _seen.first_seen(msg_id):
+        if not _seen.first_seen(f"{self.bot_id}:{msg_id}"):
             return AckMessage.STATUS_OK, "OK"
 
         # senderStaffId 只在一个企业内唯一：同一个机器人可被多个企业安装，
@@ -99,8 +107,8 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
             "sender": sender, "allow_shell": profile_allows_shell(pcfg),
             "reply_text": reply_text,
             # 进度回报只能走 deliver：后台线程拿不到 session_webhook
-            "notify": lambda line: send_text(
-                getattr(incoming, "sender_id", "") or conv_id, line),
+            "notify": lambda line, b=self.bot_id: send_text(
+                getattr(incoming, "sender_id", "") or conv_id, line, b),
             # 本渠道未实现确认卡片渲染，编排层因此不会发来 confirm
             "confirm_supported": False,
         })
@@ -122,10 +130,10 @@ def _process_http_event(event):
         chat_id = (event.get("chat_id") or "").strip()
         if not (text and sender and chat_id):
             return
+        bot_id = (event.get("bot_id") or "").strip()
         msg_id = event.get("dedup_key") or ""
-        if not _seen.first_seen(msg_id):
+        if not _seen.first_seen(f"{bot_id}:{msg_id}"):
             return
-        bot_id = event.get("bot_id") or os.getenv("DINGTALK_CLIENT_ID", "").strip()
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
             return
@@ -135,14 +143,14 @@ def _process_http_event(event):
             "sender": sender, "allow_shell": profile_allows_shell(pcfg),
             "reply_text": event.get("reply_text") or "",
             # HTTP 回调没有 session_webhook，回复与进度都走 deliver
-            "notify": lambda line: send_text(chat_id, line),
+            "notify": lambda line, b=bot_id: send_text(chat_id, line, b),
             "confirm_supported": False,
         })
         out = texts(actions)
         if sum(1 for a in actions if a.get("type") == "text") != len(actions):
             print("[钉钉] 有未支持的动作，已跳过", flush=True)
         if out:
-            send_text(chat_id, out)
+            send_text(chat_id, out, bot_id)
     except Exception as exc:
         print(f"[钉钉 HTTP] 处理异常: {exc}", flush=True)
 
@@ -179,18 +187,30 @@ def _resolve_mode(raw):
     return ""
 
 
-def main():
-    load_dotenv("/etc/nopass-agent/env")
-
-    client_id = os.getenv("DINGTALK_CLIENT_ID", "").strip()
-    client_secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
-    if not (client_id and client_secret):
-        print("缺少 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET，无法启动钉钉连接器。")
-        return 1
-
+def _load_runtime():
+    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
     mode = _resolve_mode(os.getenv("DINGTALK_MODE", "stream"))
     if not mode:
-        print("DINGTALK_MODE 只支持 stream / webhook / both。")
+        raise RuntimeError("DINGTALK_MODE 只支持 stream / webhook / both")
+    client_id = os.getenv("DINGTALK_CLIENT_ID", "").strip()
+    client_secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
+    if mode in ("stream", "both") and not (client_id and client_secret):
+        raise RuntimeError(
+            "钉钉开启 Stream 但缺少 DINGTALK_CLIENT_ID / DINGTALK_CLIENT_SECRET")
+    if mode in ("webhook", "both"):
+        if not (os.getenv("DINGTALK_SIGN_SECRET", "").strip() or client_secret):
+            raise RuntimeError(
+                "钉钉开启 Webhook 但缺少 DINGTALK_SIGN_SECRET / "
+                "DINGTALK_CLIENT_SECRET")
+    return mode, client_id
+
+
+def main():
+    load_dotenv("/etc/nopass-agent/env")
+    try:
+        mode, stream_bot_id = _load_runtime()
+    except RuntimeError as exc:
+        print(f"{exc}，无法启动钉钉连接器。", flush=True)
         return 1
 
     cfg = load_config()
@@ -200,37 +220,41 @@ def main():
     except Exception as exc:
         print(f"[插件] 初始化失败：{exc}", flush=True)
 
-    if mode == "stream":
-        credential = dingtalk_stream.Credential(client_id, client_secret)
-        client = dingtalk_stream.DingTalkStreamClient(credential)
-        client.register_callback_handler(
-            dingtalk_stream.ChatbotMessage.TOPIC, BotHandler(client_id)
-        )
-        print("钉钉 Stream 客户端启动中…", flush=True)
-        client.start_forever()
+    need_stream = mode in ("stream", "both")
+    need_webhook = mode in ("webhook", "both")
+
+    def _run_stream(client_id, client_secret):
+        print(f"钉钉 Stream 客户端启动中… client_id={client_id}", flush=True)
+        try:
+            credential = dingtalk_stream.Credential(client_id, client_secret)
+            client = dingtalk_stream.DingTalkStreamClient(credential)
+            client.register_callback_handler(
+                dingtalk_stream.ChatbotMessage.TOPIC, BotHandler(client_id)
+            )
+            client.start_forever()
+        except Exception as exc:
+            print(f"[钉钉] 长连接线程异常({client_id}): {exc}", flush=True)
+
+    if need_stream:
+        secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
+        threading.Thread(
+            target=_run_stream, args=(stream_bot_id, secret),
+            name=f"dingtalk-stream-{stream_bot_id}", daemon=True,
+        ).start()
+
+    if not need_webhook:
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
         return 0
-
-    if mode == "both":
-        def _run_stream():
-            print("钉钉 Stream 客户端启动中…", flush=True)
-            try:
-                credential = dingtalk_stream.Credential(client_id, client_secret)
-                client = dingtalk_stream.DingTalkStreamClient(credential)
-                client.register_callback_handler(
-                    dingtalk_stream.ChatbotMessage.TOPIC, BotHandler(client_id)
-                )
-                client.start_forever()
-            except Exception as exc:
-                print(f"[钉钉] 长连接线程异常: {exc}", flush=True)
-
-        threading.Thread(target=_run_stream, name="dingtalk-stream",
-                         daemon=True).start()
 
     host = os.getenv("DINGTALK_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
     try:
         port = int(os.getenv("DINGTALK_WEBHOOK_PORT", "9003") or "9003")
     except ValueError:
-        print("DINGTALK_WEBHOOK_PORT 不是合法端口。")
+        print("DINGTALK_WEBHOOK_PORT 不是合法端口。", flush=True)
         return 1
 
     def _on_event(event):

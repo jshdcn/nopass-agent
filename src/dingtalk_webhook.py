@@ -1,7 +1,7 @@
 """钉钉机器人 HTTP 回调协议。
 
-签名：Base64(HMAC-SHA256(key=appSecret, msg=timestamp + "\\n" + appSecret))；
-timestamp 单位为毫秒，与当前时间相差超过 1 小时视为非法。
+端点只认 `DINGTALK_SIGN_SECRET`（未配置时退回 `DINGTALK_CLIENT_SECRET`）验签；
+解密后从 payload 的 `robotCode` 取 bot_id，不按 bot 清单逐个试密钥。
 """
 import base64
 import hashlib
@@ -16,6 +16,10 @@ CHANNEL_KEY = "dingtalk"
 
 def _env(key, default=""):
     return (os.environ.get(key) or default).strip()
+
+
+def _sign_secret():
+    return _env("DINGTALK_SIGN_SECRET") or _env("DINGTALK_CLIENT_SECRET")
 
 
 def sign(timestamp, secret):
@@ -44,8 +48,9 @@ def verify_signature(headers, secret, now_ms=None):
     return hmac.compare_digest(sign(timestamp, secret), provided)
 
 
-def _verify_sign(headers):
-    return verify_signature(headers, _env("DINGTALK_CLIENT_SECRET"))
+def _verify_sign(headers, secret=None):
+    return verify_signature(
+        headers, secret if secret is not None else _sign_secret())
 
 
 def _sender(data):
@@ -56,11 +61,12 @@ def _sender(data):
     return f"{corp_id}:{staff_id}", staff_id
 
 
-def verify_inbound(args):
+def verify_inbound(args, secret=None):
     if args.get("method") != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     headers = args.get("headers") or {}
-    if not _verify_sign(headers):
+    endpoint_secret = _sign_secret() if secret is None else str(secret)
+    if not verify_signature(headers, endpoint_secret):
         return {"status": 403, "body": "forbidden", "events": []}
     try:
         raw = base64.b64decode(args.get("body_b64") or "")
@@ -72,6 +78,8 @@ def verify_inbound(args):
     if "encrypt" in data:
         return {"status": 400, "body": "encrypted callback not supported",
                 "events": []}
+
+    bot_id = str(data.get("robotCode") or "").strip()
     msg_type = str(data.get("msgtype") or data.get("msgType") or "")
     if msg_type != "text":
         return {"status": 200, "body": json.dumps({"success": True}),
@@ -93,7 +101,7 @@ def verify_inbound(args):
         "kind": "message",
         "channel": CHANNEL,
         "channel_key": CHANNEL_KEY,
-        "bot_id": _env("DINGTALK_CLIENT_ID"),
+        "bot_id": bot_id,
         "sender": sender,
         "chat_id": chat_id,
         "text": text,

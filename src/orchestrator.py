@@ -1005,6 +1005,7 @@ def cmd_sethome(ctx):
                 "channel": key,
                 "name": name,
                 "chat_id": chat_id,
+                "bot_id": ctx.get("bot_id", ""),
                 "set_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             },
             fh,

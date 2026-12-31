@@ -288,8 +288,6 @@ def _fake_post(url, **kwargs):
     return _FakeResp()
 
 
-WS._response_urls.clear()
-WS._put_response_url("c1", "https://example.invalid/response")
 orig_post = WS.requests.post
 WS.requests.post = _fake_post
 orig_resolve = WS.resolve_profile_config

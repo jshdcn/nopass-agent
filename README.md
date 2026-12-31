@@ -140,14 +140,21 @@ Hooks排在后续版本。
   `FEISHU_WEBHOOK_PORT`（默认 `9001`），由统一 `receive` 转发；消息、引用与确认
   卡片复用与长连接相同的处理逻辑。
 - **钉钉双模式**：`DINGTALK_MODE` 取 `stream`（默认长连接）/ `webhook`（HTTP 回调）/ `both`。
-  `webhook` 模式走 `/dingtalk`，用 `DINGTALK_CLIENT_SECRET` 按钉钉官方
-  `HMAC-SHA256(timestamp + "\n" + appSecret)` 验签；内部监听 `DINGTALK_WEBHOOK_HOST`:
-  `DINGTALK_WEBHOOK_PORT`（默认 `127.0.0.1:9003`）。HTTP 回复与进度走现有 `deliver` 单聊接口。
+  `webhook` 模式走 `/dingtalk`，用 `DINGTALK_SIGN_SECRET`（未配置时退回
+  `DINGTALK_CLIENT_SECRET`）按钉钉官方 `HMAC-SHA256(timestamp + "\n" + appSecret)` 验签；
+  内部监听 `DINGTALK_WEBHOOK_HOST`:`DINGTALK_WEBHOOK_PORT`（默认 `127.0.0.1:9003`）。
+  HTTP 回复与进度走现有 `deliver` 单聊接口。
 - **企微双模式**：`WECOM_MODE` 取 `ws`（默认长连接）/ `webhook`（HTTP 回调）/ `both`。
-  `webhook` 模式走 `/wecom`，配置 `WECOM_BOT_TOKEN` 与 `WECOM_BOT_ENCODING_AES_KEY`
-  验签解密（`WECOM_BOT_ID` 可选，默认取 `WECHAT_BOT_ID`），内部监听
-  `WECOM_WEBHOOK_HOST`:`WECOM_WEBHOOK_PORT`（默认 `127.0.0.1:9004`）。回调里的
-  `response_url` 由企微连接器进程按会话保存在内存，回复与主动推送都通过本机端点交给该进程，优先用 `response_url` 发 markdown，取不到时回退长连接 socket。长连接与 HTTP 回调均支持确认卡片（`button_interaction`），点击事件按 `template_card_event` 解析后交给编排层 `on_choice` 执行并回显结果。
+  `webhook` 模式走 `/wecom`，配置实例级 `WECOM_BOT_TOKEN` 与 `WECOM_BOT_ENCODING_AES_KEY`
+  验签解密，内部监听 `WECOM_WEBHOOK_HOST`:`WECOM_WEBHOOK_PORT`（默认 `127.0.0.1:9004`）。
+  每条 HTTP 回调的 `response_url` 只用于本条消息的回复，不按会话缓存、不跨消息复用，
+  发送失败只记录，不回退长连接。长连接与 HTTP 回调均支持确认卡片（`button_interaction`），
+  点击事件按 `template_card_event` 解析后交给编排层 `on_choice` 执行并回显结果。
+- **多机器人凭据**：`/etc/nopass-agent/bots/<channel>/<name>.env` 每文件一个机器人，
+  只放身份和出站凭据，不放 `*_MODE`、端口或端点解密密钥。入站端点只认实例 env 里的一把
+  签名/解密密钥，解密后从报文取 `bot_id`（飞书 `header.app_id`、钉钉 `robotCode`、企微
+  `aibotid`、服务号 `receive_id`），本地不维护 bot 与传输方式的绑定表。实例内最多一条长连接，
+  Webhook 可接收多个 `bot_id` 但共用端点密钥；跨企业多租户按独立实例部署。
 - 自动建/删会写 `/etc/nopass-agent/profiles/` 与 `profiles.map`，服务账号需对二者有写权限：
   `chown root:<服务账号>` 后 `profiles/` 770、`profiles.map` 660（`/etc/nopass-agent` 本身保持
   755 即可，删映射时若原子替换失败会退回就地重写）。权限不够时只记日志、不抛异常，消息照常回复。
