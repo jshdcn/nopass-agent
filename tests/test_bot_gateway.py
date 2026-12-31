@@ -11,7 +11,7 @@ import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALLED = "/opt/nopass-agent"
-if os.path.isfile(os.path.join(INSTALLED, "multi_bot.py")):
+if os.path.isfile(os.path.join(INSTALLED, "bot_credentials.py")):
     SRC = INSTALLED
 else:
     SRC = os.path.join(os.path.dirname(HERE), "src")
@@ -56,7 +56,7 @@ _card_trigger = types.ModuleType(
 _card_trigger.P2CardActionTriggerResponse = lambda *a, **k: {}
 sys.modules["lark_oapi.event.callback.model.p2_card_action_trigger"] = _card_trigger
 
-import multi_bot as MB
+import bot_credentials as MB
 import feishu_webhook as FW
 import dingtalk_webhook as DW
 import deliver as D
@@ -159,15 +159,15 @@ os.environ["FEISHU_APP_ID"] = "app_ws"
 os.environ["FEISHU_APP_SECRET"] = "sec_ws"
 os.environ["FEISHU_ENCRYPT_KEY"] = "endpoint_key"
 os.environ["FEISHU_VERIFICATION_TOKEN"] = "endpoint_tok"
-fs_bots = MB.load_bots("feishu")
+fs_bots = MB.load_bot_credentials("feishu")
 check("按目录加载凭据配置", len(fs_bots) == 2
       and {b.get("FEISHU_APP_ID") for b in fs_bots} == {"cli_A", "cli_B"},
       fs_bots)
-a_cfg = MB.find_bot("feishu", "cli_A")
+a_cfg = MB.find_bot_credentials("feishu", "cli_A")
 check("bot 文件不接受 MODE / EncryptKey",
       a_cfg and "FEISHU_MODE" not in a_cfg
       and "FEISHU_ENCRYPT_KEY" not in a_cfg, a_cfg)
-legacy = MB.load_bots(
+legacy = MB.load_bot_credentials(
     "feishu", env_path=env_path, bots_dir=os.path.join(tmp, "empty"))
 check("无 bot 目录时退回旧单 bot env",
       len(legacy) == 1 and legacy[0].get("_legacy")
@@ -316,10 +316,11 @@ def _fake_post(url, **kwargs):
 
 
 two_entered = threading.Event()
-allow_one = threading.Event()
+seen_ctx = {}
 
 
 def _fake_respond(text, ctx):
+    seen_ctx[text] = dict(ctx)
     if text == "one":
         two_entered.wait(2)
         return [{"type": "text", "text": "reply-one"}]
@@ -358,6 +359,10 @@ try:
           and by_url.get("https://example.invalid/url-two", {}).get(
               "markdown", {}).get("content") == "reply-two",
           posted)
+    check("单聊没有 chatid 时保持为空，不拿 sender 冒充",
+          seen_ctx.get("one", {}).get("chat_id") == ""
+          and seen_ctx.get("one", {}).get("sender") == "u1",
+          seen_ctx.get("one"))
 
     posted.clear()
 
@@ -370,14 +375,23 @@ try:
     called = []
     WC.deliver = lambda *a, **k: called.append(a) or (True, "")
     WC.respond = lambda text, ctx: [{"type": "text", "text": "reply-fail"}]
-    WC._process_http_event({
-        "kind": "message", "sender": "u1", "chat_id": "",
-        "text": "fail", "dedup_key": "msg-fail",
-        "response_url": "https://example.invalid/url-fail",
-        "bot_id": "wc_A",
-    })
-    check("HTTP 回复失败只记录，不跨模式回退长连接",
-          len(posted) == 1 and not called, (posted, called))
+    archived = []
+    orig_record = WC.orchestrator._record_undelivered
+    WC.orchestrator._record_undelivered = lambda ctx, text: archived.append(
+        (ctx.get("sender"), text))
+    try:
+        WC._process_http_event({
+            "kind": "message", "sender": "u1", "chat_id": "",
+            "text": "fail", "dedup_key": "msg-fail",
+            "response_url": "https://example.invalid/url-fail",
+            "bot_id": "wc_A",
+        })
+    finally:
+        WC.orchestrator._record_undelivered = orig_record
+    check("HTTP 回复失败只记录并写未送达存档，不跨模式回退长连接",
+          len(posted) == 1 and not called
+          and archived == [("u1", "reply-fail")],
+          (posted, called, archived))
 finally:
     WC.requests.post = orig_post
     WC.resolve_profile_config = orig_resolve

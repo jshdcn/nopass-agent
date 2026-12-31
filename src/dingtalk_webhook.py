@@ -93,6 +93,7 @@ def verify_inbound(args, secret=None):
     if not sender:
         return {"status": 200, "body": json.dumps({"success": True}),
                 "events": []}
+    corp_id = str(data.get("senderCorpId") or "").strip()
     conversation_id = str(data.get("conversationId") or "").strip()
     conversation_type = str(data.get("conversationType") or "").strip()
     chat_id = (staff_id if conversation_type in ("1", "single")
@@ -103,6 +104,8 @@ def verify_inbound(args, secret=None):
         "channel_key": CHANNEL_KEY,
         "bot_id": bot_id,
         "sender": sender,
+        "corp_id": corp_id,
+        "user_id": staff_id,
         "chat_id": chat_id,
         "text": text,
         "reply_text": "",

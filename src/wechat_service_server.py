@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, urlparse
 import requests
 from dotenv import load_dotenv
 
-import multi_bot
+import bot_credentials
 from config import (
     delete_profile,
     ensure_profile,
@@ -77,7 +77,7 @@ def _bot_cfg(bot_id=None):
     if bid and bid in _BOTS:
         return bid, _BOTS[bid]
     if bid:
-        cfg = multi_bot.find_bot(CHANNEL_KEY, bid)
+        cfg = bot_credentials.find_bot_credentials(CHANNEL_KEY, bid)
         if cfg:
             return bid, cfg
     if not bid and len(_BOTS) == 1:
@@ -194,7 +194,8 @@ def _process_task(task):
     elif kind == "unsubscribe":
         removed = delete_profile(CHANNEL_KEY, bot_id, openid)
         for profile in removed:
-            if not purge_session(profile, CHANNEL, openid):
+            if not purge_session(profile, CHANNEL, openid,
+                                 bot_id=bot_id, user_id=openid):
                 log.warning("取关清理：历史存储未删除 profile=%s", profile)
             if profile.startswith("auto-") and not clear_profile_memory(profile):
                 log.warning("取关清理：长期记忆未删除 profile=%s", profile)
@@ -347,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def _load_runtime_bots():
     """只加载出站凭据（app_id/app_secret），入站端点密钥另看实例 env。"""
-    bots = multi_bot.load_bots(CHANNEL_KEY)
+    bots = bot_credentials.load_bot_credentials(CHANNEL_KEY)
     by_id = {}
     for cfg_item in bots:
         app_id = str(cfg_item.get("WECHAT_SERVICE_APP_ID") or "").strip()

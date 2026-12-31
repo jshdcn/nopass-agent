@@ -1,4 +1,4 @@
-"""机器人身份/凭据配置加载。
+"""机器人身份与出站凭据读取（不是多机器人路由注册表）。
 
 这里只回答「某个 bot_id 发消息用哪份凭据」，不保存任何传输绑定关系：
 不看 MODE，不看监听地址/端口，也不根据 bot 清单挑选入站路由。
@@ -53,7 +53,7 @@ def _read_env_file(path):
     return values
 
 
-def _channel_key(channel):
+def channel_key(channel):
     raw = str(channel or "").strip()
     return CHANNEL_ALIASES.get(raw.lower(), CHANNEL_ALIASES.get(raw, raw))
 
@@ -67,9 +67,9 @@ def _base_env(env_path=None):
     return data
 
 
-def bot_id(channel, cfg):
+def credential_bot_id(channel, cfg):
     """从一份机器人凭据配置里取它的 bot_id。"""
-    key = _channel_key(channel)
+    key = channel_key(channel)
     cfg = cfg or {}
     def get(name):
         return str(cfg.get(name) or "").strip()
@@ -84,13 +84,13 @@ def bot_id(channel, cfg):
     return ""
 
 
-def load_bots(channel, env_path=None, bots_dir=None):
+def load_bot_credentials(channel, env_path=None, bots_dir=None):
     """加载某渠道的机器人凭据配置。
 
     有 /etc/nopass-agent/bots/<channel>/*.env 时每文件一个机器人，只读取该渠道
     允许的身份/凭据键；否则返回单份旧 env 配置（_legacy=True）。
     """
-    key = _channel_key(channel)
+    key = channel_key(channel)
     root = bots_dir or os.environ.get("NOPASS_BOTS_DIR") or BOTS_ROOT
     base = _base_env(env_path)
     files = sorted(glob.glob(os.path.join(root, key, "*.env")))
@@ -112,18 +112,18 @@ def load_bots(channel, env_path=None, bots_dir=None):
     return bots
 
 
-def find_bot(channel, wanted_bot_id, env_path=None, bots_dir=None):
+def find_bot_credentials(channel, wanted_bot_id, env_path=None, bots_dir=None):
     """按 bot_id 找凭据；wanted_bot_id 为空时仅当只有一个 bot 才返回。"""
-    key = _channel_key(channel)
-    bots = load_bots(key, env_path=env_path, bots_dir=bots_dir)
+    key = channel_key(channel)
+    bots = load_bot_credentials(key, env_path=env_path, bots_dir=bots_dir)
     wanted = str(wanted_bot_id or "").strip()
     if wanted:
         for cfg in bots:
-            if bot_id(key, cfg) == wanted:
+            if credential_bot_id(key, cfg) == wanted:
                 return cfg
         # 实例 env 里的长连接凭据也允许作为该 bot 的出站凭据，不是传输绑定。
         base = _base_env(env_path)
-        if bot_id(key, base) == wanted:
+        if credential_bot_id(key, base) == wanted:
             base["_name"] = "env"
             base["_legacy"] = True
             return base

@@ -16,6 +16,7 @@ bot 凭据文件只用于按 bot_id 取应用凭据，不保存传输绑定关�
 用法：python3 feishu_ws_server.py
 """
 import json
+import logging
 import os
 import sys
 import threading
@@ -32,7 +33,7 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 )
 from dotenv import load_dotenv
 
-import multi_bot
+import bot_credentials
 from config import load_config, profile_allows_shell, resolve_profile_config
 from deliver import deliver
 from dedup import make_seen
@@ -40,6 +41,8 @@ from feishu_card import build_confirm_card, parse_card_action
 from feishu_webhook import to_card_data, to_message_data, verify_inbound
 from orchestrator import on_choice, respond
 from receive import make_server
+
+log = logging.getLogger("nopass.feishu")
 
 CHANNEL = "飞书"
 CHANNEL_KEY = "feishu"
@@ -68,7 +71,7 @@ def _client_for(bid):
         cached = _clients.get(bid)
     if cached is not None:
         return cached
-    bot_cfg = multi_bot.find_bot(CHANNEL_KEY, bid)
+    bot_cfg = bot_credentials.find_bot_credentials(CHANNEL_KEY, bid)
     if not bot_cfg:
         return None
     app_id = str(bot_cfg.get("FEISHU_APP_ID") or bid).strip()
@@ -91,7 +94,7 @@ def send_text(chat_id, text, bot_id=None):
     bid = bot_id or _default_bot_id()
     ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid)
     if not ok:
-        print(f"[飞书] 发送失败({bid}): {detail}", flush=True)
+        log.warning(f"[飞书] 发送失败({bid}): {detail}")
     return ok
 
 
@@ -100,7 +103,7 @@ def _send_card(chat_id, card_json, bot_id=None):
     bid = bot_id or _default_bot_id()
     client = _client_for(bid)
     if client is None:
-        print(f"[飞书] 发卡片失败：客户端未初始化({bid})", flush=True)
+        log.warning(f"[飞书] 发卡片失败：客户端未初始化({bid})")
         return
     try:
         body = (
@@ -118,12 +121,10 @@ def _send_card(chat_id, card_json, bot_id=None):
         )
         resp = client.im.v1.message.create(req)
         if not resp.success():
-            print(
-                f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}",
-                flush=True,
-            )
+            log.warning(
+                f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}")
     except Exception as exc:
-        print(f"[飞书] 发卡片异常({bid}): {exc}", flush=True)
+        log.warning(f"[飞书] 发卡片异常({bid}): {exc}")
 
 
 def run_actions(chat_id, actions, sender="", bot_id=None):
@@ -138,7 +139,7 @@ def run_actions(chat_id, actions, sender="", bot_id=None):
         elif kind == "confirm":
             _send_card(chat_id, build_confirm_card(action), bid)
         else:
-            print(f"[飞书] 暂不支持的动作：{kind}", flush=True)
+            log.info(f"[飞书] 暂不支持的动作：{kind}")
 
 
 def _text_from_content(msg_type, content_raw):
@@ -192,7 +193,7 @@ def _fetch_message_text(message_id, bot_id=None):
         m = items[0]
         return _text_from_content(getattr(m, "msg_type", ""), getattr(m, "content", ""))
     except Exception as exc:
-        print(f"[飞书] 取引用原消息失败({bid}): {exc}", flush=True)
+        log.warning(f"[飞书] 取引用原消息失败({bid}): {exc}")
         return ""
 
 
@@ -264,7 +265,7 @@ def handle_message(data, bot_id=None):
             "confirm_supported": True,        })
         run_actions(chat_id, actions, sender, bid)
     except Exception as exc:
-        print(f"[飞书] 处理异常({bid}): {exc}", flush=True)
+        log.warning(f"[飞书] 处理异常({bid}): {exc}")
 
 
 def on_message(data, bot_id=None):
@@ -311,7 +312,7 @@ def _handle_card_action(data, bot_id=None):
         if chat_id:
             run_actions(chat_id, actions, ctx.get("sender", ""), bid)
     except Exception as exc:
-        print(f"[飞书] 卡片回传处理异常({bid}): {exc}", flush=True)
+        log.warning(f"[飞书] 卡片回传处理异常({bid}): {exc}")
 
 
 def on_card_action(data, bot_id=None):
@@ -343,7 +344,7 @@ def _process_http_event(event):
             threading.Thread(target=_handle_card_action,
                              args=(to_card_data(payload), bid), daemon=True).start()
     except Exception as exc:
-        print(f"[飞书 webhook] 处理异常: {exc}", flush=True)
+        log.warning(f"[飞书 webhook] 处理异常: {exc}")
 
 
 def make_webhook_server(host="127.0.0.1", port=9001, on_event=None):
@@ -388,11 +389,15 @@ def _load_runtime():
 def main():
     global cfg, agent_name, bot_id, _lark_client
     load_dotenv("/etc/nopass-agent/env")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
+    )
 
     try:
         mode, ws_app_id = _load_runtime()
     except RuntimeError as exc:
-        print(f"{exc}，无法启动飞书连接器。", flush=True)
+        log.warning(f"{exc}，无法启动飞书连接器。")
         return 1
     bot_id = ws_app_id
     _lark_client = _client_for(ws_app_id) if ws_app_id else None
@@ -402,7 +407,7 @@ def main():
         from plugin_runtime import start_plugin_runtime
         start_plugin_runtime()
     except Exception as exc:
-        print(f"[插件] 初始化失败：{exc}", flush=True)
+        log.warning(f"[插件] 初始化失败：{exc}")
     agent_name = os.getenv("AI_NAME", "").strip()
 
     need_webhook = mode in ("webhook", "both")
@@ -416,7 +421,7 @@ def main():
         try:
             webhook_port = int(os.getenv("FEISHU_WEBHOOK_PORT", "9001") or "9001")
         except ValueError:
-            print("FEISHU_WEBHOOK_PORT 不是合法端口。", flush=True)
+            log.warning("FEISHU_WEBHOOK_PORT 不是合法端口。")
             return 1
 
     if need_ws:
@@ -437,11 +442,11 @@ def main():
         )
 
         def _run_ws():
-            print(f"飞书长连接启动中… app_id={ws_app_id}", flush=True)
+            log.info(f"飞书长连接启动中… app_id={ws_app_id}")
             try:
                 ws_client.start()
             except Exception as exc:
-                print(f"[飞书] 长连接线程异常({ws_app_id}): {exc}", flush=True)
+                log.warning(f"[飞书] 长连接线程异常({ws_app_id}): {exc}")
 
         threading.Thread(
             target=_run_ws, name=f"feishu-ws-{ws_app_id}", daemon=True,
@@ -456,11 +461,9 @@ def main():
         return 0
 
     server = make_webhook_server(webhook_host, webhook_port, _process_http_event)
-    print(
+    log.info(
         f"飞书 Webhook 启动中 {webhook_host}:{webhook_port} path=/lark "
-        f"mode={mode}",
-        flush=True,
-    )
+        f"mode={mode}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

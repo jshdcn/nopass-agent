@@ -31,7 +31,7 @@ import time
 
 import requests
 
-import multi_bot
+import bot_credentials
 
 ENV_PATH = "/etc/nopass-agent/env"
 WECOM_SOCK = "/var/lib/nopass-agent/wecom.sock"
@@ -79,7 +79,7 @@ def _cached(key, fetch):
 def _resolve_bot(channel, bot_id=None):
     """按 bot_id 取机器人出站凭据；旧单 bot 部署无需传 bot_id。"""
     wanted = str(bot_id or "").strip()
-    bot = multi_bot.find_bot(channel, wanted)
+    bot = bot_credentials.find_bot_credentials(channel, wanted)
     if bot is not None:
         return bot, ""
     if wanted:

@@ -338,16 +338,16 @@ def tool_loop(messages, cfg, mock, allow_tools=True):
 
 O.chat = tool_loop
 r = O.respond("看下进程", ctx(notify=pushed.append))
-check("probe 走隔离单元，收到 argv", sandbox_calls == [["ps", "aux"]], sandbox_calls)
+check("probe 走隔离单元，收到 argv", sandbox_calls == [["sh", "-c", "ps aux"]], sandbox_calls)
 check("最终答复吐给 IM", len(r) == 1 and r[0]["type"] == "text" and "进程看起来正常" in r[0]["text"], r)
 check("不推原始输出到 IM", pushed == [], pushed)
 check("不进 undelivered.jsonl", undelivered == [], undelivered)
 check("第二轮把 tool 结果回喂模型", len(seen_messages) == 2 and any(
-    m.get("role") == "tool" and "[sandbox] ps aux" in (m.get("content") or "")
+    m.get("role") == "tool" and "[sandbox] sh -c ps aux" in (m.get("content") or "")
     for m in seen_messages[1]), seen_messages)
 hist = O.store().history("飞书:oc_1")
 check("tool 结果以 role=tool 落 history", any(
-    m["role"] == "tool" and "[sandbox] ps aux" in (m.get("content") or "") for m in hist), hist)
+    m["role"] == "tool" and "[sandbox] sh -c ps aux" in (m.get("content") or "") for m in hist), hist)
 check("assistant tool_calls 也落 history", any(
     m["role"] == "assistant" and m.get("tool_calls") for m in hist), hist)
 
@@ -369,7 +369,7 @@ r = O.respond("查下内存", ctx())
 hist = O.store().history("飞书:oc_1")
 check("外部存储保留 tool 结果与 call_id", any(
     m.get("role") == "tool" and m.get("tool_call_id") == "c_ext"
-    and "[sandbox] free -m" in (m.get("content") or "") for m in hist), hist)
+    and "[sandbox] sh -c free -m" in (m.get("content") or "") for m in hist), hist)
 check("外部存储保留 assistant tool_calls", any(
     m.get("role") == "assistant" and m.get("tool_calls") for m in hist), hist)
 os.environ.pop("NOPASS_STORE")
@@ -388,7 +388,7 @@ def once_probe(messages, cfg, mock, allow_tools=True):
 
 O.chat = once_probe
 r = O.respond("试试", ctx(sender="stranger", allow_shell=False))
-check("probe 不设命令白名单", sandbox_calls == [["curl", "-s", "http://169.254.169.254/"]], sandbox_calls)
+check("probe 不设命令白名单", sandbox_calls == [["sh", "-c", "curl -s http://169.254.169.254/"]], sandbox_calls)
 check("不要求 allow_shell 与 sender 白名单", len(r) == 1 and r[0]["text"] == "好的", (sandbox_calls, r))
 
 # 人发 IM 的 /probe 文本不再被解析为命令
@@ -576,7 +576,7 @@ def two_calls_once(messages, cfg, mock, allow_tools=True):
 O.chat = two_calls_once
 r = O.respond("一起查", ctx())
 hist = O.store().history("飞书:oc_1")
-check("并行调用只执行首个", sandbox_calls == [["free", "-m"]], sandbox_calls)
+check("并行调用只执行首个", sandbox_calls == [["sh", "-c", "free -m"]], sandbox_calls)
 check("并行调用其余补全 tool 回执", any(
     m.get("role") == "tool" and m.get("tool_call_id") == "p2"
     and "不支持并行" in (m.get("content") or "") for m in hist), hist)
@@ -1141,6 +1141,44 @@ O._run_cmd, O._http_get_bytes, O._release_json = _real_run, _real_http, _real_re
 O.DEB_OUT = _real_debout
 O.UPDATE_DIR = _real_updatedir
 
+
+print("== 会话键与 sethome ==")
+O._STORE = O.MemoryStore()
+ident_ctx = ctx(bot_id="bot_A", corp_id="corp_X", user_id="staff_9")
+check("会话键由 channel+bot_id+corp_id+user_id 组成",
+      O._session_key(ident_ctx) == "飞书:bot_A:corp_X:staff_9",
+      O._session_key(ident_ctx))
+O._STORE.append(O._legacy_session_key(ident_ctx), "user", "旧历史")
+check("存量旧键有历史时继续沿用以避免丢上下文",
+      O._active_session_key(ident_ctx) == O._legacy_session_key(ident_ctx),
+      O._active_session_key(ident_ctx))
+_home_bak = O.HOME_FILE
+_home_tmp = tempfile.mktemp(suffix=".json")
+O.HOME_FILE = _home_tmp
+try:
+    r = O.cmd_sethome({
+        "channel": "企业微信", "chat_id": "", "sender": "u1",
+        "user_id": "u1", "bot_id": "wc_A", "corp_id": "",
+    })
+    home = json.load(open(O.HOME_FILE, encoding="utf-8"))
+    check("单聊无 chatid 也能 sethome，并保存 target_id/完整身份",
+          "已把" in r and home.get("target_id") == "u1"
+          and home.get("user_id") == "u1"
+          and home.get("bot_id") == "wc_A"
+          and home.get("session_key") == "企业微信:wc_A::u1", (r, home))
+finally:
+    O.HOME_FILE = _home_bak
+    try:
+        os.remove(_home_tmp)
+    except OSError:
+        pass
+
+print("== probe 交给 sh -c ==")
+pipe_calls = []
+O._sandbox_shell = lambda argv, c: pipe_calls.append(argv) or "ok"
+O._exec_probe("ps aux | grep nginx", ctx())
+check("probe 管道命令整条交给 sh -c",
+      pipe_calls == [["sh", "-c", "ps aux | grep nginx"]], pipe_calls)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")

@@ -189,7 +189,7 @@ def verify_inbound(args, encrypt_key=None, verification_token=None):
         try:
             payload = json.loads(decrypt_event(key, outer.get("encrypt", "")))
         except Exception:
-            return {"status": 403, "body": "forbidden", "events": []}
+            return {"status": 400, "body": "bad encrypt", "events": []}
     else:
         payload = outer
     if not isinstance(payload, dict) or not verify_token(payload, token):

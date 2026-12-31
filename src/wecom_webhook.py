@@ -136,7 +136,7 @@ def verify_inbound(args):
         try:
             return {"status": 200, "body": crypt.decrypt(echo), "events": []}
         except Exception:
-            return {"status": 403, "body": "forbidden", "events": []}
+            return {"status": 400, "body": "bad echostr", "events": []}
     if method != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     try:
@@ -154,7 +154,7 @@ def verify_inbound(args):
     try:
         payload = json.loads(crypt.decrypt(encrypted))
     except Exception:
-        return {"status": 403, "body": "forbidden", "events": []}
+        return {"status": 400, "body": "bad encrypt", "events": []}
     if not isinstance(payload, dict):
         return {"status": 400, "body": "bad payload", "events": []}
     ok_body = json.dumps(crypt.encrypt_response("success"), ensure_ascii=False)

@@ -45,6 +45,7 @@ import uuid
 
 from config import load_config, profile_allows_shell
 from nopass_agent import (
+    CHANNEL_KEYS,
     HOME_FILE,
     build_system_prompt,
     chat,
@@ -223,10 +224,42 @@ def extension():
 # ---------------------------------------------------------------- 入口
 
 
-def _session_key(ctx):
+def _legacy_session_key(ctx):
+    """旧会话键：profile:channel:chat_id，用于兼容存量历史和未带bot_id的调用。"""
     base = f"{ctx.get('channel') or 'local'}:{ctx.get('chat_id') or 'local'}"
     profile = (ctx.get("profile") or "").strip()
     return f"{profile}:{base}" if profile else base
+
+
+def _session_key(ctx):
+    """会话唯一键：channel + bot_id + corp_id + user_id。
+
+    字段缺失显式留空，不拿别的字段冒充；未携带bot_id/corp_id的旧调用仍用旧键。
+    """
+    bot_id = str(ctx.get("bot_id") or "").strip()
+    corp_id = str(ctx.get("corp_id") or "").strip()
+    if not (bot_id or corp_id):
+        return _legacy_session_key(ctx)
+    channel = ctx.get("channel") or "local"
+    user_id = (str(ctx.get("user_id") or "").strip()
+               or str(ctx.get("sender") or "").strip()
+               or str(ctx.get("chat_id") or "").strip()
+               or "local")
+    return f"{channel}:{bot_id}:{corp_id}:{user_id}"
+
+
+def _active_session_key(ctx):
+    """优先新键；存量历史还在旧键时继续读写旧键，避免升级后丢上下文。"""
+    key = _session_key(ctx)
+    legacy = _legacy_session_key(ctx)
+    if key == legacy:
+        return key
+    try:
+        if not store().history(key) and store().history(legacy):
+            return legacy
+    except Exception:
+        pass
+    return key
 
 
 REF_MAX_CHARS = 2000    # 引用正文回灌模型的截断长度
@@ -370,7 +403,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     persist=False 时不读写会话历史（定时任务推送）；allow_confirm=False 时
     propose 回 tool 错误、不渲染卡片。
     """
-    key = _session_key(ctx)
+    key = _active_session_key(ctx)
     allowed_tools = _allowed_tools(ctx)
     tools_ok = bool(allowed_tools)
     for rnd in range(MAX_TOOL_ROUNDS):
@@ -472,7 +505,7 @@ def respond(content, ctx):
     content = (content or "").strip()
     if not content:
         return []
-    key = _session_key(ctx)
+    key = _active_session_key(ctx)
 
     command_out = match_command(content, ctx)
     if command_out is not None:
@@ -588,22 +621,25 @@ def _append_message(key, msg):
         print(f"[编排层] 会话历史回写失败: {exc}", flush=True)
 
 
-def purge_session(profile, channel, chat_id):
+def purge_session(profile, channel, chat_id, bot_id="", corp_id="", user_id=""):
     """删除某个会话的全部历史与待确认命令（渠道侧要求删除用户信息时调用）。
 
-    返回是否清掉了历史存储。外部存储若未实现 clear()/delete()，历史无法删除，
-    返回 False，由调用方记录告警。
+    同时清旧键与带bot_id的新键；返回是否清掉了历史存储。外部存储若未实现
+    clear()/delete()，历史无法删除，返回 False，由调用方记录告警。
     """
-    key = _session_key({"profile": profile, "channel": channel, "chat_id": chat_id})
+    ctx = {"profile": profile, "channel": channel, "chat_id": chat_id,
+           "bot_id": bot_id, "corp_id": corp_id, "sender": user_id or chat_id}
+    keys = {_legacy_session_key(ctx), _session_key(ctx)}
     st = store()
     fn = getattr(st, "clear", None) or getattr(st, "delete", None)
     cleared = False
     if callable(fn):
-        try:
-            fn(key)
-            cleared = True
-        except Exception as exc:
-            print(f"[编排层] 清除会话历史失败: {exc}", flush=True)
+        for key in keys:
+            try:
+                fn(key)
+                cleared = True
+            except Exception as exc:
+                print(f"[编排层] 清除会话历史失败: {exc}", flush=True)
     with _PENDING_LOCK:
         for pid, item in list(_PENDING.items()):
             if (len(item) >= 6 and item[5] == profile
@@ -637,9 +673,9 @@ def on_choice(ctx, choice_id, accept=True):
     # 命令与结果回写历史：命令记为 user（旁白前缀），结果记为 assistant 旁白，
     # 避免中段 system 角色被非首位 system 透传的供应商拒掉；当下不再额外调模型。
     # 流式模式下结果已经推完、这里拿到空串，历史记一句旁白留痕。
-    _append_history(key=_session_key(ctx), role="user", content=f"【已执行命令】{cmd}")
+    _append_history(key=_active_session_key(ctx), role="user", content=f"【已执行命令】{cmd}")
     _append_history(
-        key=_session_key(ctx),
+        key=_active_session_key(ctx),
         role="assistant",
         content=f"【命令执行结果】{result or '（已流式回显到当前会话）'}",
     )
@@ -655,6 +691,10 @@ _undelivered_lock = threading.RLock()
 
 
 def _undelivered_key(ctx):
+    bot_id = str(ctx.get("bot_id") or "").strip()
+    corp_id = str(ctx.get("corp_id") or "").strip()
+    if bot_id or corp_id:
+        return _session_key(ctx)
     base = f"{ctx.get('channel', '')}|{ctx.get('chat_id', '')}"
     profile = (ctx.get("profile") or "").strip()
     return f"{profile}|{base}" if profile else base
@@ -964,16 +1004,13 @@ def _exec_probe(command, ctx):
     """原生 probe 工具调用：不设命令白名单，靠账号权限与网络权限两层硬隔离兜底。
 
     不走 allow_shell / _sys_allowed（那是人发 /sys 带外命令的授权模型）；
-    shlex.split 只拆词不解释 shell 元字符，argv 直交 systemd-run --，无 sh -c。
+    整条命令交给 sh -c，管道、重定向、引号按 shell 语义执行；隔离边界不变。
     结果只回喂模型并落 history，不推 IM、不进 undelivered.jsonl。
     """
-    try:
-        argv = shlex.split(str(command or ""))
-    except ValueError as exc:
-        return f"命令解析失败：{exc}"
-    if not argv:
+    command = str(command or "")
+    if not command.strip():
         return "（空命令）"
-    return _sandbox_shell(argv, ctx)
+    return _sandbox_shell(["sh", "-c", command], ctx)
 
 
 def match_shell(text, ctx):
@@ -992,9 +1029,11 @@ def match_shell(text, ctx):
 
 
 def cmd_sethome(ctx):
-    """把当前会话登记为推送/运维主渠道。"""
-    chat_id = ctx.get("chat_id", "")
-    if not chat_id:
+    """把当前会话登记为推送/运维主渠道，并保存完整会话身份。"""
+    chat_id = str(ctx.get("chat_id") or "").strip()
+    sender = str(ctx.get("sender") or ctx.get("user_id") or "").strip()
+    target_id = chat_id or sender
+    if not target_id:
         return "拿不到当前会话 ID，无法设置主渠道。"
     name = ctx.get("channel", "飞书")
     key = CHANNEL_KEYS.get(name, "feishu")
@@ -1005,7 +1044,12 @@ def cmd_sethome(ctx):
                 "channel": key,
                 "name": name,
                 "chat_id": chat_id,
+                "target_id": target_id,
+                "sender": sender,
+                "user_id": sender,
                 "bot_id": ctx.get("bot_id", ""),
+                "corp_id": ctx.get("corp_id", ""),
+                "session_key": _session_key(ctx),
                 "set_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             },
             fh,

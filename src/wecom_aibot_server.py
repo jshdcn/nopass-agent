@@ -24,6 +24,7 @@ HTTP 回调由统一 receive 入口按 /wecom 收口，本进程只监听本机�
 """
 import asyncio
 import json
+import logging
 import os
 import threading
 import time
@@ -35,12 +36,15 @@ from aibot import WSClient, WSClientOptions, generate_req_id
 from config import load_config, profile_allows_shell, resolve_profile_config
 from dedup import make_seen
 from deliver import deliver
+import orchestrator
 from orchestrator import on_choice, respond, texts
 from receive import make_server
 from wecom_card import build_confirm_card, parse_confirm_choice
 from wecom_webhook import verify_inbound
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
+log = logging.getLogger("nopass.wecom")
+
 CHANNEL = "企业微信"
 CHANNEL_KEY = "wecom"
 CALLBACK_PATH = "/wecom"
@@ -98,16 +102,18 @@ def send_text(chat_id, text, bot_id=None, response_url=None):
     bid = bot_id or _default_bot_id()
     ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid or None)
     if not ok:
-        print(f"[企业微信] 发送失败: {detail}", flush=True)
+        log.warning(f"[企业微信] 发送失败: {detail}")
     return ok
 
 
 def _send_card(chat_id, card_body, bot_id="", response_url=None):
-    """用本条 response_url 发模板卡片；没有 URL 不发送。"""
+    """用本条 response_url 发模板卡片；没有 URL 返回 None，保持旧调用语义。"""
+    if not response_url:
+        return None
     return _post_response_url(response_url, card_body)
 
 
-def _dispatch_http_actions(chat_id, actions, bot_id="", response_url=""):
+def _dispatch_http_actions(chat_id, actions, bot_id="", response_url="", ctx=None):
     """把编排层动作发回 HTTP 会话：文本走 markdown，确认走模板卡片。"""
     out = texts(actions)
     if out:
@@ -116,7 +122,9 @@ def _dispatch_http_actions(chat_id, actions, bot_id="", response_url=""):
             {"msgtype": "markdown", "markdown": {"content": out}},
         )
         if not sent[0]:
-            print(f"[企业微信] 文本回复未送达({bot_id}): {sent[1]}", flush=True)
+            log.warning(f"[企业微信] 文本回复未送达({bot_id}): {sent[1]}")
+            if ctx is not None:
+                orchestrator._record_undelivered(ctx, out)
     for action in actions:
         kind = action.get("type")
         if kind == "text":
@@ -125,14 +133,15 @@ def _dispatch_http_actions(chat_id, actions, bot_id="", response_url=""):
             try:
                 body = build_confirm_card(action)
             except Exception as exc:
-                print(f"[企业微信] 构造确认卡片失败: {exc}", flush=True)
+                log.warning(f"[企业微信] 构造确认卡片失败: {exc}")
                 continue
             sent = _send_card(chat_id, body, bot_id, response_url=response_url)
-            if not sent[0]:
-                print(f"[企业微信] 确认卡片未送达({bot_id}): {sent[1]}",
-                      flush=True)
+            if sent is None:
+                log.warning(f"[企业微信] 缺少 response_url({bot_id})，无法发送确认卡片")
+            elif not sent[0]:
+                log.warning(f"[企业微信] 确认卡片未送达({bot_id}): {sent[1]}")
             continue
-        print("[企业微信] 有未支持的动作，已跳过", flush=True)
+        log.info("[企业微信] 有未支持的动作，已跳过")
 
 
 def _http_ctx(event, profile, pcfg, bot_id, sender, chat_id):
@@ -156,10 +165,8 @@ def _process_http_event(event):
         if not sender:
             return
         bot_id = (event.get("bot_id") or "").strip()
-        raw_chat_id = (event.get("chat_id") or "").strip()
-        target_id = raw_chat_id or sender
-        # 单聊 raw payload 没有 chatid：会话目标是对方 userid；response_url 只认本条事件。
-        chat_id = target_id
+        chat_id = (event.get("chat_id") or "").strip()
+        # 单聊 raw payload 没有 chatid：保留空值，sender 另存；回复只认本条 response_url。
         response_url = event.get("response_url") or ""
         msgid = event.get("dedup_key") or ""
         if not _seen.first_seen(f"{bot_id}:{msgid}"):
@@ -178,9 +185,10 @@ def _process_http_event(event):
             if not text:
                 return
             actions = respond(text, ctx)
-        _dispatch_http_actions(chat_id, actions, bot_id, response_url=response_url)
+        _dispatch_http_actions(chat_id, actions, bot_id,
+                               response_url=response_url, ctx=ctx)
     except Exception as exc:
-        print(f"[企业微信 HTTP] 处理异常: {exc}", flush=True)
+        log.warning(f"[企业微信 HTTP] 处理异常: {exc}")
 
 
 class _LocalManager:
@@ -256,7 +264,7 @@ async def start_push_server(client=None):
         lambda r, w: _handle_push(r, w), path=PUSH_SOCK
     )
     os.chmod(PUSH_SOCK, 0o600)
-    print(f"主动推送端点就绪：{PUSH_SOCK}", flush=True)
+    log.info(f"主动推送端点就绪：{PUSH_SOCK}")
     return server
 
 
@@ -271,7 +279,7 @@ def _run_push_server_thread():
     try:
         loop.run_until_complete(_serve_push())
     except Exception as exc:
-        print(f"[企业微信] 主动推送端点异常: {exc}", flush=True)
+        log.warning(f"[企业微信] 主动推送端点异常: {exc}")
 
 
 def _resolve_mode(raw):
@@ -308,7 +316,7 @@ def _ws_notify(ws_client, chat_id, loop):
             fut.result(timeout=30)
             return True
         except Exception as exc:
-            print(f"[企业微信] 发送失败: {exc}", flush=True)
+            log.warning(f"[企业微信] 发送失败: {exc}")
             return False
     return notify
 
@@ -325,9 +333,9 @@ async def _send_ws_actions(ws_client, frame, chat_id, actions):
             try:
                 cards.append(build_confirm_card(action))
             except Exception as exc:
-                print(f"[企业微信] 构造确认卡片失败: {exc}", flush=True)
+                log.warning(f"[企业微信] 构造确认卡片失败: {exc}")
             continue
-        print("[企业微信] 有未支持的动作，已跳过", flush=True)
+        log.info("[企业微信] 有未支持的动作，已跳过")
     if out:
         if frame is not None:
             await ws_client.reply_stream(
@@ -353,11 +361,11 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
 
     @ws_client.on("authenticated")
     def on_authenticated():
-        print(f"已连接企业微信（长连接认证成功） bot_id={bot_id}。")
+        log.info(f"已连接企业微信（长连接认证成功） bot_id={bot_id}。")
 
     @ws_client.on("disconnected")
     def on_disconnected(reason):
-        print(f"连接断开({bot_id})：{reason}（将自动重连）")
+        log.info(f"连接断开({bot_id})：{reason}（将自动重连）")
 
     @ws_client.on("event.enter_chat")
     async def on_enter_chat(frame):
@@ -452,7 +460,7 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
     except KeyboardInterrupt:
         ws_client.disconnect()
     except Exception as exc:
-        print(f"[企业微信] 长连接线程异常({bot_id}): {exc}", flush=True)
+        log.warning(f"[企业微信] 长连接线程异常({bot_id}): {exc}")
     finally:
         cur = _WS_CLIENTS.get(bot_id)
         if cur and cur[0] is loop:
@@ -482,10 +490,14 @@ def _load_runtime():
 
 def main():
     load_dotenv("/etc/nopass-agent/env")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s",
+    )
     try:
         mode, ws_bot_id = _load_runtime()
     except RuntimeError as exc:
-        print(f"{exc}，无法启动企业微信连接器。", flush=True)
+        log.warning(f"{exc}，无法启动企业微信连接器。")
         return 1
 
     cfg = load_config()
@@ -493,7 +505,7 @@ def main():
         from plugin_runtime import start_plugin_runtime
         start_plugin_runtime()
     except Exception as exc:
-        print(f"[插件] 初始化失败：{exc}", flush=True)
+        log.warning(f"[插件] 初始化失败：{exc}")
 
     agent_name = os.getenv("AI_NAME", "").strip()
     need_ws = mode in ("ws", "both")
@@ -521,7 +533,7 @@ def main():
     try:
         port = int(os.getenv("WECOM_WEBHOOK_PORT", "9004") or "9004")
     except ValueError:
-        print("WECOM_WEBHOOK_PORT 不是合法端口。", flush=True)
+        log.warning("WECOM_WEBHOOK_PORT 不是合法端口。")
         return 1
 
     def _on_event(event):
@@ -529,8 +541,7 @@ def main():
                          daemon=True).start()
 
     server = make_webhook_server(host, port, _on_event)
-    print(f"企业微信 HTTP 回调启动中 {host}:{port} path=/wecom mode={mode}",
-          flush=True)
+    log.info(f"企业微信 HTTP 回调启动中 {host}:{port} path=/wecom mode={mode}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
