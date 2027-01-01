@@ -463,6 +463,32 @@ finally:
 check("未知 bot_id 原样交给业务层",
       seen_events == ["cli_UNKNOWN"], seen_events)
 
+print("== 未声明 MODE 不预设传输方式 ==")
+
+
+def _raises_runtime_error(fn):
+    try:
+        fn()
+    except RuntimeError:
+        return True
+    return False
+
+
+for _label, _mod, _key in (("飞书", FS, "FEISHU_MODE"),
+                           ("企微", WC, "WECOM_MODE"),
+                           ("钉钉", DT, "DINGTALK_MODE")):
+    _saved_mode = os.environ.pop(_key, None)
+    try:
+        check(f"{_label}未声明 MODE 拒绝启动",
+              _raises_runtime_error(_mod._load_runtime), _key)
+        os.environ[_key] = "wbesocket"
+        check(f"{_label}取值无法识别也拒绝启动",
+              _raises_runtime_error(_mod._load_runtime), _key)
+    finally:
+        os.environ.pop(_key, None)
+        if _saved_mode is not None:
+            os.environ[_key] = _saved_mode
+
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
 if bad:

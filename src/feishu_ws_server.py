@@ -4,7 +4,8 @@
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-模式由实例级 FEISHU_MODE 选择：ws（默认长连接）/ webhook（HTTP 回调）/ both。
+模式必须由实例级 FEISHU_MODE 显式声明：webhook（HTTP 回调）/ ws（长连接）/ both。
+未声明或取值无法识别时拒绝启动，代码不替运维选传输方式。
 长连接出站 wss，无需公网入口，进程内最多一条；Webhook 模式监听本机 /lark，
 由 nginx 反代，用端点 Encrypt Key 验签解密，报文 header.app_id 就是 bot_id。
 bot 凭据文件只用于按 bot_id 取应用凭据，不保存传输绑定关系。
@@ -395,20 +396,24 @@ def make_webhook_server(host="127.0.0.1", port=9001, on_event=None):
 
 def _resolve_mode(raw):
     value = (raw or "").strip().lower()
-    if value in ("", "ws", "websocket", "long", "long-connection", "长连接"):
-        return "ws"
     if value in ("webhook", "callback", "http", "回调"):
         return "webhook"
+    if value in ("ws", "websocket", "long", "long-connection", "长连接"):
+        return "ws"
     if value in ("both", "dual", "双模式"):
         return "both"
     return ""
 
 
 def _load_runtime():
-    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
-    mode = _resolve_mode(os.getenv("FEISHU_MODE", "ws"))
+    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。
+
+    """
+    mode = _resolve_mode(os.getenv("FEISHU_MODE", ""))
     if not mode:
-        raise RuntimeError("FEISHU_MODE 只支持 ws / webhook / both")
+        raise RuntimeError(
+            "未设置或无法识别的 FEISHU_MODE：请在 /etc/nopass-agent/env "
+            "显式声明 webhook / ws / both")
     app_id = os.getenv("FEISHU_APP_ID", "").strip()
     app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
     if mode in ("ws", "both") and not (app_id and app_secret):
@@ -416,7 +421,9 @@ def _load_runtime():
             "飞书开启长连接但缺少 FEISHU_APP_ID / FEISHU_APP_SECRET")
     if mode in ("webhook", "both"):
         if not os.getenv("FEISHU_ENCRYPT_KEY", "").strip():
-            raise RuntimeError("飞书开启 Webhook 但缺少 FEISHU_ENCRYPT_KEY")
+            raise RuntimeError(
+                "飞书开启 Webhook 但缺少 FEISHU_ENCRYPT_KEY；"
+                "如需长连接请在 /etc/nopass-agent/env 显式设置 FEISHU_MODE=ws")
     return mode, app_id
 
 
