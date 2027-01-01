@@ -280,20 +280,13 @@ def _mode_enabled(raw, http_values, both_values):
     return value in http_values or value in both_values
 
 
-def connector_script(connector):
-    """连接器脚本在本机安装路径；不存在视为未安装。"""
-    spec = UPSTREAM_CONFIG.get(connector) or {}
-    script = spec.get("script")
-    if not script:
-        return ""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), script)
-
-
 def connector_http_enabled(connector):
     spec = UPSTREAM_CONFIG.get(connector)
     if not spec:
         return False
-    if not os.path.isfile(connector_script(connector)):
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          spec["script"])
+    if not os.path.isfile(script):
         return False
     mode_env = spec["mode_env"]
     if not mode_env:
@@ -321,19 +314,10 @@ def build_upstreams():
     """按已安装且开启 HTTP 入站的连接器生成 本机地址 映射。"""
     upstreams = {}
     for connector, spec in UPSTREAM_CONFIG.items():
-        if connector_http_enabled(connector):
-            host = _env(spec["host_env"], "127.0.0.1") or "127.0.0.1"
-            upstreams[connector] = (host, _upstream_port(spec))
+        if not connector_http_enabled(connector):
             continue
-        # 已安装但没开回调：多半是没显式声明 *_MODE，留一条告警，
-        # 免得运维只看到回调路径 404 却分不清是"没装"还是"没配"。
-        mode_env = spec["mode_env"]
-        if mode_env and os.path.isfile(connector_script(connector)):
-            logx.log_event(
-                "receive_connector_mode_unset", level="warning",
-                message=(f"连接器 {connector} 已安装，但 {mode_env} 未声明为 "
-                         f"webhook / both，其回调路径不注册；如需 HTTP 回调请在 "
-                         f"{ENV_PATH} 显式声明"))
+        host = _env(spec["host_env"], "127.0.0.1") or "127.0.0.1"
+        upstreams[connector] = (host, _upstream_port(spec))
     return upstreams
 
 

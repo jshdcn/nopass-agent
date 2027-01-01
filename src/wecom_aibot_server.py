@@ -49,8 +49,6 @@ import logx
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 log = logging.getLogger("nopass.wecom")
 
-ENV_PATH = "/etc/nopass-agent/env"
-
 CHANNEL = "企业微信"
 CHANNEL_KEY = "wecom"
 CALLBACK_PATH = "/wecom"
@@ -508,9 +506,7 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
 def _load_runtime():
     """实例级模式和长连接凭据；不从 bot 文件读传输方式。
 
-    自行加载 ENV_PATH，避免调用方漏掉 load_dotenv 时把"未声明"误判成默认值。
     """
-    load_dotenv(ENV_PATH)
     mode = _resolve_mode(os.getenv("WECOM_MODE", ""))
     if not mode:
         raise RuntimeError(
@@ -533,7 +529,7 @@ def _load_runtime():
 
 
 def main():
-    load_dotenv(ENV_PATH)
+    load_dotenv("/etc/nopass-agent/env")
     logx.setup()
     try:
         mode, ws_bot_id = _load_runtime()

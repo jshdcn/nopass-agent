@@ -297,7 +297,7 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 **升级前置检查**：传输方式没有默认值，`FEISHU_MODE`、`DINGTALK_MODE`、`WECOM_MODE`
 必须已经显式写在 `/etc/nopass-agent/env` 里（`webhook` / `ws` 或 `stream` / `both`）。
 缺值或取值无法识别时，对应连接器拒绝启动，`receive` 也不注册它的回调路径（返回 404）；
-systemd 按 `StartLimitBurst` 重试若干次后停在 failed，`journalctl -u <unit>` 里能看到
+unit 是 `Restart=always`，会按 `RestartSec=5` 持续重拉，`journalctl -u <unit>` 里能看到
 `*_runtime_invalid` 事件。这属于配置缺失而非升级失败，补齐 env 后重启对应 unit 即可。
 
 `/update` 按公共 env `/etc/nopass-agent/env` 的 `UPDATE_CHANNEL` 选择通道，默认 `release`：

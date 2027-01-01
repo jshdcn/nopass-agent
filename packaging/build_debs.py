@@ -119,10 +119,6 @@ UNIT_TEMPLATE = """[Unit]
 Description=nopass-agent ({desc})
 After=network-online.target
 Wants=network-online.target
-# 配置缺失（例如未声明 *_MODE）时进程按 1 退出，靠 StartLimit 收口，
-# 避免 Restart=always 每 5 秒无限重拉刷日志。
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 [Service]
 User=ubuntu
@@ -318,13 +314,7 @@ def build(job):
         ex_dst = os.path.join(root, "usr/share/doc", job["name"], "examples")
         os.makedirs(ex_dst, exist_ok=True)
         for name in sorted(os.listdir(EXAMPLES)):
-            src = os.path.join(EXAMPLES, name)
-            dst = os.path.join(ex_dst, name)
-            if os.path.isdir(src):
-                # agents/<id>/AGENT.md 这类分层样例整目录搬，保留层级
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                shutil.copy2(src, dst)
+            shutil.copy2(os.path.join(EXAMPLES, name), os.path.join(ex_dst, name))
 
     # maintainer script：随包 unit 在 postinst 里 enable + start，prerm 里 disable。
     # 这是 systemd 打包的标准做法（debhelper 的 dh_installsystemd 生成同样逻辑），

@@ -42,8 +42,6 @@ import logx
 
 log = logging.getLogger("nopass.dingtalk")
 
-ENV_PATH = "/etc/nopass-agent/env"
-
 CHANNEL = "钉钉"
 CHANNEL_KEY = "dingtalk"
 CALLBACK_PATH = "/dingtalk"
@@ -218,9 +216,7 @@ def _resolve_mode(raw):
 def _load_runtime():
     """实例级模式和长连接凭据；不读 bot 文件里的 MODE。
 
-    自行加载 ENV_PATH，避免调用方漏掉 load_dotenv 时把"未声明"误判成默认值。
     """
-    load_dotenv(ENV_PATH)
     mode = _resolve_mode(os.getenv("DINGTALK_MODE", ""))
     if not mode:
         raise RuntimeError(
@@ -240,7 +236,7 @@ def _load_runtime():
 
 
 def main():
-    load_dotenv(ENV_PATH)
+    load_dotenv("/etc/nopass-agent/env")
     logx.setup()
     try:
         mode, stream_client_id = _load_runtime()
