@@ -29,6 +29,7 @@
 
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
 """
+import copy
 import glob
 import hashlib
 import json
@@ -65,6 +66,23 @@ OP_COMMANDS = ("/sethome", "/update", "/status")
 # 工具调用回环上限：6 轮总调用 = 前 5 轮允许工具 + 最后 1 轮关闭工具产摘要，
 # 既防模型反复调 probe 刷 transient unit，也给连续排查留出余量。
 MAX_TOOL_ROUNDS = 6
+# 工具回执 prompt 续跑：无模型 MCP 服务只做材料校验、拼下一轮节点 prompt，
+# 宿主拿到回执里的 prompt 后替它跑模型、把结果回填进 materials 再调同一工具。
+# 只按 profile 的 AGENT_PROMPT_LOOP 开启，默认关——别的插件工具恰好返回 prompt
+# 字段时不会被顺手触发。续跑轮数按关卡数给余量（三关 + 一次返工），与上面 6 轮
+# 工具回环分开计。
+PROMPT_LOOP_MAX = 4
+PROMPT_LOOP_LIMIT = 6          # profile 配置的上限封顶，防一次续跑吃掉整轮预算
+PROMPT_LOOP_PARSE_TRIES = 2    # 同一关模型输出解析失败时的尝试次数
+PROMPT_LOOP_ARG = "materials"  # 回填参数名：回执 missing[0] 作为键写进这个对象
+# 节点 prompt 是纯指令（business 关还要求“把用户自然语言描述的业务标准化”），
+# 用户原话不在 prompt 里，由宿主把最近几轮对话拼在 prompt 后面。
+PROMPT_LOOP_CONTEXT_TURNS = 6      # 最多带最近几条对话
+PROMPT_LOOP_CONTEXT_CHARS = 4000   # 单条对话截断长度
+PROMPT_LOOP_SYSTEM = (
+    "你是按上游向导契约产出内容的大模型节点。严格按用户消息里的输出契约回复："
+    "只输出合法 JSON，不加解释，不套代码块。"
+)
 HEARTBEAT_SEC = 20      # 长命令无输出时的保底回报间隔
 STREAM_PUSH_CHARS = 4096  # 流式回显攒够这么多字符就触发一次推送
 # 单条推送的字节上限。4096 字符按中文 UTF-8 算约 12KB，会超过钉钉（2048 字节）
@@ -394,6 +412,295 @@ def _allowed_tools(ctx):
     return {t["function"]["name"] for t in configured_tools(ctx.get("cfg") or {})}
 
 
+def _truthy(value):
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def prompt_loop_enabled(cfg):
+    """当前 profile 是否开启工具回执 prompt 续跑；没配就是关。"""
+    return _truthy((cfg or {}).get("AGENT_PROMPT_LOOP"))
+
+
+def prompt_loop_max(cfg):
+    raw = (cfg or {}).get("AGENT_PROMPT_LOOP_MAX")
+    try:
+        num = int(str(raw).strip())
+    except (TypeError, ValueError):
+        num = PROMPT_LOOP_MAX
+    return max(1, min(num, PROMPT_LOOP_LIMIT))
+
+
+def _parse_prompt_receipt(receipt):
+    """认出工具回执里的向导契约：{ok=false, missing[非空], prompt[非空]}。
+
+    认不出（不是JSON、已放行、没给下一轮 prompt）一律返回 None，交回原有流程。
+    prompt 与 missing 必须同时成立：只回一个 prompt 字段的工具不触发续跑。
+    """
+    if not isinstance(receipt, str):
+        return None
+    text = receipt.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("ok") is True:
+        return None
+    prompt = data.get("prompt")
+    missing = data.get("missing")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    if not isinstance(missing, list) or not missing:
+        return None
+    return data
+
+
+def _extract_json_value(text):
+    """从模型回复里取JSON：整体解析 → 去代码块 → 取首尾括号之间的片段。
+
+    关卡材料既有对象（business、solution）也有数组（risks），两种括号都认。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    candidates = [raw]
+    fence = re.match(r"^```[A-Za-z0-9_-]*\s*\n?(.*?)\n?```$", raw, re.S)
+    if fence:
+        candidates.append(fence.group(1).strip())
+    for chunk in list(candidates):
+        starts = [i for i in (chunk.find("{"), chunk.find("[")) if i >= 0]
+        if not starts:
+            continue
+        start = min(starts)
+        end = max(chunk.rfind("}"), chunk.rfind("]"))
+        if end > start:
+            candidates.append(chunk[start:end + 1])
+    for chunk in candidates:
+        try:
+            return json.loads(chunk)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _prompt_loop_receipt(receipt, rounds, gate="", output=None, stopped="",
+                         materials=None):
+    """把续跑结果做成一条回执：最终判定 + 最后一关模型产出，供外层模型收尾。
+
+    判定原样保留，不替工具改 ok/missing；续跑信息单独放 prompt_loop，
+    外层模型据此知道跑了几关、最后一关产出什么、为什么停下、材料攒到哪一步。
+    """
+    info = {"rounds": int(rounds), "last_gate": gate, "output": output}
+    if materials is not None:
+        info["materials"] = materials
+    if stopped:
+        info["stopped"] = stopped
+    base = None
+    if isinstance(receipt, str):
+        try:
+            base = json.loads(receipt)
+        except (TypeError, ValueError):
+            base = None
+    if isinstance(base, dict):
+        base = dict(base)
+        base["prompt_loop"] = info
+        return json.dumps(base, ensure_ascii=False)
+    return json.dumps({"result": receipt, "prompt_loop": info}, ensure_ascii=False)
+
+
+def _prompt_gate_type(name, gate):
+    """按工具 inputSchema 取某一关材料的声明类型（string/array/object/空）。"""
+    tool = default_registry().get(name)
+    spec = getattr(tool, "spec", None) if tool is not None else None
+    params = ((spec or {}).get("function") or {}).get("parameters") or {}
+    arg = (params.get("properties") or {}).get(PROMPT_LOOP_ARG) or {}
+    prop = (arg.get("properties") or {}).get(gate) or {}
+    return prop.get("type") if isinstance(prop, dict) else None
+
+
+def _coerce_gate_value(value, expected):
+    """把模型产出对齐成工具声明的材料形状。
+
+    模型节点吐的是 JSON 对象，材料未必是对象：solution 关的材料就是 output 字符串。
+    声明 string / array 而模型多包了一层单键对象时取内层；对不上就原样交，
+    由工具判 invalid，宿主不替它猜。
+    """
+    if expected == "string":
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict):
+            inner = value.get("output")
+            if isinstance(inner, str):
+                return inner
+            if len(value) == 1:
+                only = next(iter(value.values()))
+                if isinstance(only, str):
+                    return only
+        return value
+    if expected == "array":
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict) and len(value) == 1:
+            only = next(iter(value.values()))
+            if isinstance(only, list):
+                return only
+        return value
+    return value
+
+
+def _prompt_context(messages):
+    """续跑用的对话上下文：只留文本对话，去掉 system、tool 与工具空壳。
+
+    节点 prompt 自己不携带用户原话，business 关还要靠它知道用户描述了哪个业务；
+    工具回执（尤其是刚拿到的超长 prompt）不回灌，避免把契约文本又喂一遍。
+    """
+    lines = []
+    for msg in messages or []:
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        body = (msg.get("content") or "").strip()
+        if not body:
+            continue
+        if len(body) > PROMPT_LOOP_CONTEXT_CHARS:
+            body = body[:PROMPT_LOOP_CONTEXT_CHARS] + "…（已截断）"
+        lines.append(f"{'用户' if role == 'user' else '助手'}：{body}")
+    return "\n\n".join(lines[-PROMPT_LOOP_CONTEXT_TURNS:])
+
+
+def _prompt_continuation(name, args, receipt, ctx, messages=None):
+    """按工具回执里的 prompt 续跑，返回最终回执文本。
+
+    一环：模型按 prompt 产出 JSON → 以 missing[0] 为键回填进 materials →
+    带全量材料重调同一工具。跑到工具放行（回执不再是向导契约）、prompt 为空、
+    轮数上限或任一步失败为止。失败只停在这里并把现状带回，不假装成功。
+    """
+    data = _parse_prompt_receipt(receipt)
+    if data is None:
+        return receipt
+    cfg = ctx.get("cfg") or {}
+    mock = bool(ctx.get("mock"))
+    materials = args.get(PROMPT_LOOP_ARG)
+    materials = copy.deepcopy(materials) if isinstance(materials, dict) else {}
+    context_text = _prompt_context(messages)
+    max_rounds = prompt_loop_max(cfg)
+    started = time.time()
+    profile = str(ctx.get("profile") or "")
+    logx.log_event(
+        "prompt_loop_start", channel=ctx.get("channel", ""), profile=profile,
+        tool=name, max_rounds=max_rounds,
+        first_gate=str((data.get("missing") or [""])[0]),
+    )
+    rounds = 0
+    gate = ""
+    output = None
+    stopped = ""
+
+    def done(gate_="", output_=None, stopped_=""):
+        return _prompt_loop_receipt(
+            receipt, rounds, gate_, output_, stopped_, materials)
+
+    while rounds < max_rounds:
+        rounds += 1
+        prompt = (data.get("prompt") or "").strip()
+        gate = str((data.get("missing") or [""])[0])
+        round_started = time.time()
+        output = None
+        for attempt in range(PROMPT_LOOP_PARSE_TRIES):
+            ask = prompt
+            if context_text:
+                ask += "\n\n【对话上下文】\n" + context_text
+            if attempt:
+                ask += ("\n\n【格式提醒】上一次回复不是合法 JSON。"
+                        "只返回 JSON 本体，不要解释、不要代码块、不要前后缀。")
+            try:
+                raw = chat_message(
+                    [{"role": "system", "content": PROMPT_LOOP_SYSTEM},
+                     {"role": "user", "content": ask}],
+                    cfg, mock, allow_tools=False)
+            except Exception as exc:
+                stopped = "llm_error"
+                logx.log_event(
+                    "prompt_loop_end", level="error",
+                    channel=ctx.get("channel", ""), profile=profile, tool=name,
+                    rounds=rounds, gate=gate, stopped=stopped,
+                    elapsed_ms=int((time.time() - started) * 1000),
+                    error_type=logx.error_type(exc), error=logx.safe_error(exc),
+                )
+                return done(gate, stopped_=stopped)
+            output = _extract_json_value((raw or {}).get("content") or "")
+            if output is not None:
+                break
+        if output is None:
+            stopped = "json_invalid"
+            logx.log_event(
+                "prompt_loop_end", level="warning",
+                channel=ctx.get("channel", ""), profile=profile, tool=name,
+                rounds=rounds, gate=gate, stopped=stopped,
+                elapsed_ms=int((time.time() - started) * 1000),
+            )
+            return done(gate, stopped_=stopped)
+        material = _coerce_gate_value(output, _prompt_gate_type(name, gate))
+        if (isinstance(output, dict)
+                and str(output.get("is_ai_complete", "")).strip() == "0"
+                and str(output.get("follow_up_question") or "").strip()):
+            # 模型自报没理解透、要追问：追问循环归宿主面对用户，不在这里重跑同一关。
+            # 未放行的材料仍然攒着，下一轮补完再交，服务端无状态、材料就是状态。
+            stopped = "follow_up"
+            if gate:
+                materials[gate] = material
+            logx.log_event(
+                "prompt_loop_end", channel=ctx.get("channel", ""),
+                profile=profile, tool=name, rounds=rounds, gate=gate,
+                stopped=stopped,
+                elapsed_ms=int((time.time() - started) * 1000),
+            )
+            return done(gate, output, stopped)
+        if gate:
+            materials[gate] = material
+        call_args = dict(args)
+        call_args[PROMPT_LOOP_ARG] = materials
+        try:
+            ok, receipt = default_registry().call(name, call_args, ctx)
+        except Exception as exc:
+            stopped = "tool_error"
+            logx.log_event(
+                "prompt_loop_end", level="error",
+                channel=ctx.get("channel", ""), profile=profile, tool=name,
+                rounds=rounds, gate=gate, stopped=stopped,
+                elapsed_ms=int((time.time() - started) * 1000),
+                error_type=logx.error_type(exc), error=logx.safe_error(exc),
+            )
+            return done(gate, output, stopped)
+        if not ok:
+            stopped = "tool_error"
+            logx.log_event(
+                "prompt_loop_end", level="error",
+                channel=ctx.get("channel", ""), profile=profile, tool=name,
+                rounds=rounds, gate=gate, stopped=stopped,
+                elapsed_ms=int((time.time() - started) * 1000),
+                error=logx.safe_text(receipt),
+            )
+            return done(gate, output, stopped)
+        logx.log_event(
+            "prompt_loop_round", channel=ctx.get("channel", ""), profile=profile,
+            tool=name, round=rounds, gate=gate, ok=True,
+            elapsed_ms=int((time.time() - round_started) * 1000),
+        )
+        data = _parse_prompt_receipt(receipt)
+        if data is None:
+            break
+    else:
+        stopped = "round_limit"
+    logx.log_event(
+        "prompt_loop_end", channel=ctx.get("channel", ""), profile=profile,
+        tool=name, rounds=rounds, gate=gate, stopped=stopped,
+        elapsed_ms=int((time.time() - started) * 1000),
+    )
+    return done(gate, output, stopped)
+
+
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
@@ -489,7 +796,9 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                         _append_message(key, tail)
                 return [confirm(_pend(cmd, ctx), cmd)]
             else:
-                _, receipt = default_registry().call(name, args, ctx)
+                ok, receipt = default_registry().call(name, args, ctx)
+                if ok and prompt_loop_enabled(ctx.get("cfg")):
+                    receipt = _prompt_continuation(name, args, receipt, ctx, messages)
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": receipt}
                 messages.append(tool_msg)

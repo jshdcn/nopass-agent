@@ -1180,6 +1180,264 @@ O._exec_probe("ps aux | grep nginx", ctx())
 check("probe 管道命令整条交给 sh -c",
       pipe_calls == [["sh", "-c", "ps aux | grep nginx"]], pipe_calls)
 
+print("== 工具回执 prompt 续跑 ==")
+GUIDE = {"calls": [], "nested": 0, "context_seen": False}
+GUIDE_OUTPUTS = {
+    "business": {
+        "business_name": "商户收款", "business_process": "用户扫码付款给商户",
+        "std_info": [{
+            "step_no": 1, "step_name": "扫码", "carrier": 1,
+            "from_role": "用户", "to_role": "商户", "from_controllable": True,
+            "to_controllable": False, "other_visible_roles": [],
+            "from_multiple": False, "to_multiple": False,
+        }],
+    },
+    "risks": [{"step_id": 1, "step_no": 1, "step_name": "扫码",
+              "risk_detail": [{"risk_name": "伪造", "risk_scheme": "伪造"}]}],
+    "solution": {"output": "建议接入风控与限额。"},
+}
+
+
+def _guide(args, _ctx):
+    materials = dict(args.get("materials") or {})
+    GUIDE["calls"].append(materials)
+    missing = [g for g in ("business", "risks", "solution") if g not in materials]
+    if missing:
+        return json.dumps({
+            "ok": False, "missing": missing, "invalid": [],
+            "prompt": "【%s 节点 prompt】按契约只输出 %s JSON" % (missing[0], missing[0]),
+            "coverage": {},
+        }, ensure_ascii=False)
+    return json.dumps({"ok": True, "missing": [], "invalid": [], "prompt": "",
+                       "coverage": {"gates": 3}}, ensure_ascii=False)
+
+
+O.default_registry().register({
+    "type": "function",
+    "function": {
+        "name": "guide",
+        "description": "风险诊断向导",
+        "parameters": {"type": "object", "properties": {
+            "session_id": {"type": "string"},
+            "materials": {"type": "object"},
+        }},
+    },
+}, handler=_guide, source="test")
+
+
+def guide_chat(messages, cfg, mock, allow_tools=True):
+    last = messages[-1]
+    body = str(last.get("content") or "")
+    if last.get("role") == "user" and "节点 prompt】" in body:
+        GUIDE["nested"] += 1
+        if "【对话上下文】" in body and "帮我诊断收款业务" in body:
+            GUIDE["context_seen"] = True
+        gate = body.split("【")[1].split(" ")[0]
+        return {"role": "assistant", "content": json.dumps(
+            GUIDE_OUTPUTS[gate], ensure_ascii=False)}
+    if last.get("role") == "tool":
+        return {"role": "assistant", "content": "已按向导完成"}
+    return tool_msg("guide", call_id="g%d" % (len(GUIDE["calls"]) + 1),
+                    materials={})
+
+
+def guide_reset():
+    GUIDE["calls"].clear()
+    GUIDE["nested"] = 0
+    GUIDE["context_seen"] = False
+
+
+def last_tool_receipt():
+    for m in reversed(O.store().history("飞书:oc_1")):
+        if m.get("role") == "tool":
+            try:
+                return json.loads(m.get("content") or "")
+            except (TypeError, ValueError):
+                return m.get("content")
+    return None
+
+
+# 默认不开：回执原样进历史，不替模型跑节点
+reset()
+guide_reset()
+O.chat = guide_chat
+O.respond("帮我诊断收款业务", ctx(cfg={"AGENT_TOOLS": "guide"}))
+r = last_tool_receipt()
+check("未开 AGENT_PROMPT_LOOP 时只调一次工具",
+      len(GUIDE["calls"]) == 1 and GUIDE["nested"] == 0, (GUIDE, r))
+check("未开启时回执原样带着 prompt 进历史",
+      isinstance(r, dict) and r.get("prompt") and "prompt_loop" not in r, r)
+
+# 开启：按 missing 依次回填，三关跑完再收尾
+reset()
+guide_reset()
+O.chat = guide_chat
+O.respond("帮我诊断收款业务", ctx(
+    cfg={"AGENT_TOOLS": "guide", "AGENT_PROMPT_LOOP": "1"}))
+r = last_tool_receipt()
+check("开启后按三关各调一次工具", len(GUIDE["calls"]) == 4, GUIDE["calls"])
+check("回填材料按 missing[0] 逐关累积",
+      GUIDE["calls"][1].get("business") == GUIDE_OUTPUTS["business"]
+      and GUIDE["calls"][2].get("risks") == GUIDE_OUTPUTS["risks"]
+      and GUIDE["calls"][3].get("solution") == GUIDE_OUTPUTS["solution"],
+      GUIDE["calls"])
+check("节点 prompt 拼上了对话上下文",
+      GUIDE["context_seen"] and GUIDE["nested"] == 3, GUIDE)
+check("最终回执保留 ok 并带最后一关产出",
+      isinstance(r, dict) and r.get("ok") is True
+      and r.get("prompt_loop", {}).get("rounds") == 3
+      and r.get("prompt_loop", {}).get("last_gate") == "solution"
+      and r.get("prompt_loop", {}).get("output") == GUIDE_OUTPUTS["solution"], r)
+check("续跑不把节点 prompt 写进会话历史",
+      all("节点 prompt" not in str(m.get("content") or "")
+          for m in O.store().history("飞书:oc_1")), O.store().history("飞书:oc_1"))
+
+# 模型不按契约吐 JSON：停下并如实标记，不假成功
+reset()
+guide_reset()
+O.chat = lambda messages, cfg, mock, allow_tools=True: (
+    {"role": "assistant", "content": "我不确定，先问问你"}
+    if messages[-1].get("role") == "user" and "节点 prompt】" in
+    str(messages[-1].get("content") or "")
+    else guide_chat(messages, cfg, mock, allow_tools))
+O.respond("帮我诊断收款业务", ctx(
+    cfg={"AGENT_TOOLS": "guide", "AGENT_PROMPT_LOOP": "1"}))
+r = last_tool_receipt()
+check("模型没吐 JSON 时不回填材料",
+      len(GUIDE["calls"]) == 1 and GUIDE["nested"] == 0, GUIDE)
+check("解析失败标记 json_invalid",
+      isinstance(r, dict) and r.get("prompt_loop", {}).get("stopped") == "json_invalid",
+      r)
+
+# 轮数上限：跑满 AGENT_PROMPT_LOOP_MAX 就停，不无限续
+reset()
+guide_reset()
+O.chat = guide_chat
+O.respond("帮我诊断收款业务", ctx(
+    cfg={"AGENT_TOOLS": "guide", "AGENT_PROMPT_LOOP": "1",
+         "AGENT_PROMPT_LOOP_MAX": "1"}))
+r = last_tool_receipt()
+check("续跑轮数按 AGENT_PROMPT_LOOP_MAX 收口",
+      len(GUIDE["calls"]) == 2 and GUIDE["nested"] == 1
+      and isinstance(r, dict)
+      and r.get("prompt_loop", {}).get("stopped") == "round_limit", (GUIDE, r))
+
+# 模型自报没理解透、要追问：停下来交给宿主问用户，不重跑同一关
+reset()
+guide_reset()
+
+
+def follow_up_chat(messages, cfg, mock, allow_tools=True):
+    last = messages[-1]
+    body = str(last.get("content") or "")
+    if last.get("role") == "user" and "节点 prompt】" in body:
+        GUIDE["nested"] += 1
+        return {"role": "assistant", "content": json.dumps({
+            "business_name": "商户收款", "business_process": "",
+            "std_info": [], "is_ai_complete": 0,
+            "follow_up_question": "资金是实时到账还是T+1？",
+        }, ensure_ascii=False)}
+    if last.get("role") == "tool":
+        return {"role": "assistant", "content": "资金是实时到账还是T+1？"}
+    return tool_msg("guide", call_id="f1", materials={})
+
+
+O.chat = follow_up_chat
+actions = O.respond("帮我诊断收款业务", ctx(
+    cfg={"AGENT_TOOLS": "guide", "AGENT_PROMPT_LOOP": "1"}))
+r = last_tool_receipt()
+check("追问信号不触发重跑同一关",
+      len(GUIDE["calls"]) == 1 and GUIDE["nested"] == 1
+      and isinstance(r, dict)
+      and r.get("prompt_loop", {}).get("stopped") == "follow_up"
+      and "T+1" in json.dumps(r, ensure_ascii=False), (GUIDE, r))
+check("追问时未放行材料仍攒在回执里",
+      isinstance(r, dict)
+      and r.get("prompt_loop", {}).get("materials", {}).get("business", {})
+      .get("follow_up_question") == "资金是实时到账还是T+1？", r)
+check("追问直接回到用户",
+      len(actions) == 1 and "T+1" in actions[0]["text"], actions)
+
+# 契约识别：已放行、缺 missing、非 JSON 都不触发
+check("已放行的回执不触发续跑",
+      O._parse_prompt_receipt('{"ok": true, "missing": [], "prompt": ""}') is None)
+check("只有 prompt 没有 missing 不触发续跑",
+      O._parse_prompt_receipt('{"prompt": "下一关"}') is None)
+check("普通工具回执不触发续跑",
+      O._parse_prompt_receipt("内存还很充足") is None)
+check("JSON 抽取兼容数组与代码块",
+      O._extract_json_value("[1, 2]") == [1, 2]
+      and O._extract_json_value("```json\n{\"a\": 1}\n```") == {"a": 1}
+      and O._extract_json_value("先说明\n{\"a\": 1}\n后说明") == {"a": 1}
+      and O._extract_json_value("没有 JSON") is None)
+
+# 材料形状按工具 inputSchema 对齐：solution 关材料是 output 字符串，不是对象
+check("string 材料按 schema 拆掉 output 包装",
+      O._coerce_gate_value({"output": "建议"}, "string") == "建议"
+      and O._coerce_gate_value({"唯一键": "文本"}, "string") == "文本"
+      and O._coerce_gate_value({"a": 1}, "string") == {"a": 1}
+      and O._coerce_gate_value("已是字符串", "string") == "已是字符串")
+check("array 材料按 schema 拆掉单键包装",
+      O._coerce_gate_value({"steps": [1]}, "array") == [1]
+      and O._coerce_gate_value([1, 2], "array") == [1, 2]
+      and O._coerce_gate_value({"a": 1, "b": 2}, "array") == {"a": 1, "b": 2})
+check("schema 未声明时原样交",
+      O._coerce_gate_value({"output": "x"}, None) == {"output": "x"})
+
+# 端到端：工具 schema 声明 solution 为 string 时回填的是字符串
+SCHEMA_GUIDE = {"calls": []}
+
+
+def _guide_str(args, _ctx):
+    materials = dict(args.get("materials") or {})
+    SCHEMA_GUIDE["calls"].append(materials)
+    if isinstance(materials.get("solution"), str) and materials["solution"]:
+        return json.dumps({"ok": True, "missing": [], "invalid": [], "prompt": ""},
+                          ensure_ascii=False)
+    return json.dumps({
+        "ok": False,
+        "missing": [g for g in ("business", "risks", "solution") if g not in materials],
+        "invalid": [], "prompt": "【solution 节点 prompt】只输出 solution JSON",
+    }, ensure_ascii=False)
+
+
+O.default_registry().register({
+    "type": "function",
+    "function": {
+        "name": "guide_str",
+        "description": "声明 string 型材料的向导",
+        "parameters": {"type": "object", "properties": {
+            "materials": {"type": "object", "properties": {
+                "business": {"type": "object"},
+                "risks": {"type": "array"},
+                "solution": {"type": "string"},
+            }},
+        }},
+    },
+}, handler=_guide_str, source="test")
+
+reset()
+
+
+def str_chat(messages, cfg, mock, allow_tools=True):
+    last = messages[-1]
+    body = str(last.get("content") or "")
+    if last.get("role") == "user" and "节点 prompt】" in body:
+        return {"role": "assistant",
+                "content": json.dumps(GUIDE_OUTPUTS["solution"], ensure_ascii=False)}
+    if last.get("role") == "tool":
+        return {"role": "assistant", "content": "完成"}
+    return tool_msg("guide_str", call_id="s1", materials={})
+
+
+O.chat = str_chat
+O.respond("帮我诊断收款业务", ctx(
+    cfg={"AGENT_TOOLS": "guide_str", "AGENT_PROMPT_LOOP": "1"}))
+check("工具声明 string 时回填字符串而非对象",
+      SCHEMA_GUIDE["calls"] and SCHEMA_GUIDE["calls"][-1].get("solution")
+      == GUIDE_OUTPUTS["solution"]["output"], SCHEMA_GUIDE["calls"])
+check("补齐后工具放行", last_tool_receipt().get("ok") is True, last_tool_receipt())
+
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
 if bad:
