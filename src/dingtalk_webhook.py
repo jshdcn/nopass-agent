@@ -68,7 +68,12 @@ def verify_inbound(args, secret=None):
             if str(_k).lower() == "x-trace-id":
                 trace_id = str(_v or "").strip()
                 break
-    if args.get("method") != "POST":
+    method = str(args.get("method") or "POST").upper()
+    # 钉钉后台保存「机器人消息接收地址」时会先发 GET 探活，返回 200 才算地址合法；
+    # 真正的消息推送仍是 POST，GET/HEAD 只做可达性应答，不产生事件。
+    if method in ("GET", "HEAD"):
+        return {"status": 200, "body": "ok", "events": []}
+    if method != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     headers = args.get("headers") or {}
     endpoint_secret = _sign_secret() if secret is None else str(secret)

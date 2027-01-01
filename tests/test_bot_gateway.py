@@ -261,6 +261,19 @@ resp_dt_bad = DW.verify_inbound({
 })
 check("钉钉错误端点签名被拒", resp_dt_bad["status"] == 403, resp_dt_bad)
 
+resp_dt_probe = DW.verify_inbound({
+    "method": "GET", "path": "/dingtalk", "query": {}, "headers": {},
+    "body_b64": "",
+})
+check("钉钉 GET 探活返回 200 且不产生事件",
+      resp_dt_probe["status"] == 200 and resp_dt_probe["events"] == [],
+      resp_dt_probe)
+resp_dt_put = DW.verify_inbound({
+    "method": "PUT", "path": "/dingtalk", "query": {}, "headers": {},
+    "body_b64": "",
+})
+check("钉钉非 GET/POST 方法仍返回 405", resp_dt_put["status"] == 405, resp_dt_put)
+
 print("== 微信服务号端点 key 与 receive_id 取 app_id ==")
 wx_key = b64key("c")
 os.environ["WECHAT_SERVICE_TOKEN"] = "wx_tok"
