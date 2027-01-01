@@ -318,7 +318,13 @@ def build(job):
         ex_dst = os.path.join(root, "usr/share/doc", job["name"], "examples")
         os.makedirs(ex_dst, exist_ok=True)
         for name in sorted(os.listdir(EXAMPLES)):
-            shutil.copy2(os.path.join(EXAMPLES, name), os.path.join(ex_dst, name))
+            src = os.path.join(EXAMPLES, name)
+            dst = os.path.join(ex_dst, name)
+            if os.path.isdir(src):
+                # agents/<id>/AGENT.md 这类分层样例整目录搬，保留层级
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
 
     # maintainer script：随包 unit 在 postinst 里 enable + start，prerm 里 disable。
     # 这是 systemd 打包的标准做法（debhelper 的 dh_installsystemd 生成同样逻辑），
