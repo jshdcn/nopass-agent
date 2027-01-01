@@ -395,10 +395,10 @@ def make_webhook_server(host="127.0.0.1", port=9001, on_event=None):
 
 def _resolve_mode(raw):
     value = (raw or "").strip().lower()
-    if value in ("", "ws", "websocket", "long", "long-connection", "长连接"):
-        return "ws"
     if value in ("webhook", "callback", "http", "回调"):
         return "webhook"
+    if value in ("ws", "stream", "websocket", "long", "long-connection", "长连接"):
+        return "ws"
     if value in ("both", "dual", "双模式"):
         return "both"
     return ""
@@ -406,9 +406,11 @@ def _resolve_mode(raw):
 
 def _load_runtime():
     """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
-    mode = _resolve_mode(os.getenv("FEISHU_MODE", "ws"))
+    mode = _resolve_mode(os.getenv("FEISHU_MODE", ""))
     if not mode:
-        raise RuntimeError("FEISHU_MODE 只支持 ws / webhook / both")
+        raise RuntimeError(
+            "未设置或无法识别的 FEISHU_MODE：请在 /etc/nopass-agent/env "
+            "显式声明 webhook / ws / both")
     app_id = os.getenv("FEISHU_APP_ID", "").strip()
     app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
     if mode in ("ws", "both") and not (app_id and app_secret):
@@ -416,7 +418,9 @@ def _load_runtime():
             "飞书开启长连接但缺少 FEISHU_APP_ID / FEISHU_APP_SECRET")
     if mode in ("webhook", "both"):
         if not os.getenv("FEISHU_ENCRYPT_KEY", "").strip():
-            raise RuntimeError("飞书开启 Webhook 但缺少 FEISHU_ENCRYPT_KEY")
+            raise RuntimeError(
+                "飞书开启 Webhook 但缺少 FEISHU_ENCRYPT_KEY；"
+                "如需长连接请在 /etc/nopass-agent/env 显式设置 FEISHU_MODE=ws")
     return mode, app_id
 
 

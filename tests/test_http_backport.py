@@ -85,6 +85,16 @@ check("默认路由覆盖四渠道", R.parse_routes("") == {
 check("自定义路由可用等号分隔",
       R.parse_routes("lark=feishu, /dingtalk=dingtalk") == {
           "/lark": "feishu", "/dingtalk": "dingtalk"})
+_saved_feishu_mode = os.environ.pop("FEISHU_MODE", None)
+try:
+    check("未声明 FEISHU_MODE 不注册 /lark",
+          not R.connector_http_enabled("feishu"))
+    os.environ["FEISHU_MODE"] = "webhook"
+    check("显式声明 webhook 才注册 /lark", R.connector_http_enabled("feishu"))
+finally:
+    os.environ.pop("FEISHU_MODE", None)
+    if _saved_feishu_mode is not None:
+        os.environ["FEISHU_MODE"] = _saved_feishu_mode
 
 
 class _Names:

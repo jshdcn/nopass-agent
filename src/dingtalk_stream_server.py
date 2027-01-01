@@ -202,11 +202,11 @@ def make_webhook_server(host="127.0.0.1", port=9003, on_event=None):
 
 def _resolve_mode(raw):
     value = (raw or "").strip().lower()
-    if value in ("", "stream", "ws", "websocket", "long",
-                 "long-connection", "长连接"):
-        return "stream"
     if value in ("webhook", "callback", "http", "回调"):
         return "webhook"
+    if value in ("stream", "ws", "websocket", "long",
+                 "long-connection", "长连接"):
+        return "stream"
     if value in ("both", "dual", "双模式"):
         return "both"
     return ""
@@ -214,9 +214,11 @@ def _resolve_mode(raw):
 
 def _load_runtime():
     """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
-    mode = _resolve_mode(os.getenv("DINGTALK_MODE", "stream"))
+    mode = _resolve_mode(os.getenv("DINGTALK_MODE", ""))
     if not mode:
-        raise RuntimeError("DINGTALK_MODE 只支持 stream / webhook / both")
+        raise RuntimeError(
+            "未设置或无法识别的 DINGTALK_MODE：请在 /etc/nopass-agent/env "
+            "显式声明 webhook / stream / both")
     client_id = os.getenv("DINGTALK_CLIENT_ID", "").strip()
     client_secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
     if mode in ("stream", "both") and not (client_id and client_secret):
@@ -226,7 +228,7 @@ def _load_runtime():
         if not (os.getenv("DINGTALK_SIGN_SECRET", "").strip() or client_secret):
             raise RuntimeError(
                 "钉钉开启 Webhook 但缺少 DINGTALK_SIGN_SECRET / "
-                "DINGTALK_CLIENT_SECRET")
+                "DINGTALK_CLIENT_SECRET；如需 Stream 请显式设置 DINGTALK_MODE=stream")
     return mode, client_id
 
 

@@ -303,10 +303,10 @@ def _run_push_server_thread():
 
 def _resolve_mode(raw):
     value = (raw or "").strip().lower()
-    if value in ("", "ws", "websocket", "long", "long-connection", "长连接"):
-        return "ws"
     if value in ("webhook", "callback", "http", "回调"):
         return "webhook"
+    if value in ("ws", "stream", "websocket", "long", "long-connection", "长连接"):
+        return "ws"
     if value in ("both", "dual", "双模式"):
         return "both"
     return ""
@@ -504,9 +504,11 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
 
 def _load_runtime():
     """实例级模式和长连接凭据；不从 bot 文件读传输方式。"""
-    mode = _resolve_mode(os.getenv("WECOM_MODE", "ws"))
+    mode = _resolve_mode(os.getenv("WECOM_MODE", ""))
     if not mode:
-        raise RuntimeError("WECOM_MODE 只支持 ws / webhook / both")
+        raise RuntimeError(
+            "未设置或无法识别的 WECOM_MODE：请在 /etc/nopass-agent/env "
+            "显式声明 webhook / ws / both")
     ws_id = os.getenv("WECHAT_BOT_ID", "").strip()
     ws_secret = os.getenv("WECHAT_BOT_SECRET", "").strip()
     if mode in ("ws", "both") and not (ws_id and ws_secret):
@@ -518,7 +520,8 @@ def _load_runtime():
         if not (token and aes_key):
             raise RuntimeError(
                 "企业微信开启 Webhook 但缺少 "
-                "WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY")
+                "WECOM_BOT_TOKEN / WECOM_BOT_ENCODING_AES_KEY；"
+                "如需长连接请显式设置 WECOM_MODE=ws")
     return mode, ws_id or os.getenv("WECOM_BOT_ID", "").strip()
 
 
