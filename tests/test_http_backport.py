@@ -261,7 +261,7 @@ resp = DW.verify_inbound({
     "method": "GET", "path": "/dingtalk", "query": {},
     "headers": {}, "body_b64": "",
 })
-check("钉钉 GET 返回 405", resp["status"] == 405, resp)
+check("钉钉 GET 探活返回 200", resp["status"] == 200, resp)
 
 ding_events = []
 ding_server = DS.make_webhook_server("127.0.0.1", 0, ding_events.append)
