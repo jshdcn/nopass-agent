@@ -4,7 +4,8 @@
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-模式由实例级 FEISHU_MODE 选择：ws（默认长连接）/ webhook（HTTP 回调）/ both。
+模式必须由实例级 FEISHU_MODE 显式声明：webhook（HTTP 回调）/ ws（长连接）/ both。
+未声明或取值无法识别时拒绝启动，代码不替运维选传输方式。
 长连接出站 wss，无需公网入口，进程内最多一条；Webhook 模式监听本机 /lark，
 由 nginx 反代，用端点 Encrypt Key 验签解密，报文 header.app_id 就是 bot_id。
 bot 凭据文件只用于按 bot_id 取应用凭据，不保存传输绑定关系。
@@ -45,6 +46,8 @@ from receive import make_server
 import logx
 
 log = logging.getLogger("nopass.feishu")
+
+ENV_PATH = "/etc/nopass-agent/env"
 
 CHANNEL = "飞书"
 CHANNEL_KEY = "feishu"
@@ -397,7 +400,7 @@ def _resolve_mode(raw):
     value = (raw or "").strip().lower()
     if value in ("webhook", "callback", "http", "回调"):
         return "webhook"
-    if value in ("ws", "stream", "websocket", "long", "long-connection", "长连接"):
+    if value in ("ws", "websocket", "long", "long-connection", "长连接"):
         return "ws"
     if value in ("both", "dual", "双模式"):
         return "both"
@@ -405,7 +408,11 @@ def _resolve_mode(raw):
 
 
 def _load_runtime():
-    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
+    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。
+
+    自行加载 ENV_PATH，避免调用方漏掉 load_dotenv 时把"未声明"误判成默认值。
+    """
+    load_dotenv(ENV_PATH)
     mode = _resolve_mode(os.getenv("FEISHU_MODE", ""))
     if not mode:
         raise RuntimeError(
@@ -426,7 +433,7 @@ def _load_runtime():
 
 def main():
     global cfg, agent_name, bot_id, _lark_client
-    load_dotenv("/etc/nopass-agent/env")
+    load_dotenv(ENV_PATH)
     logx.setup()
 
     try:

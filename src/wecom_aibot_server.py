@@ -4,7 +4,8 @@
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-模式由 WECOM_MODE 选择：ws（默认长连接）/ webhook（HTTP 回调）/ both。
+模式必须由 WECOM_MODE 显式声明：webhook（HTTP 回调）/ ws（长连接）/ both。
+未声明或取值无法识别时拒绝启动，代码不替运维选传输方式。
 HTTP 回调由统一 receive 入口按 /wecom 收口，本进程只监听本机内部回调端口。
 
 主动推送端点：
@@ -47,6 +48,8 @@ import logx
 
 # 渠道标识由各 adapter 自己声明（以后飞书 adapter 传「飞书」，微信 adapter 传「微信」）
 log = logging.getLogger("nopass.wecom")
+
+ENV_PATH = "/etc/nopass-agent/env"
 
 CHANNEL = "企业微信"
 CHANNEL_KEY = "wecom"
@@ -305,7 +308,7 @@ def _resolve_mode(raw):
     value = (raw or "").strip().lower()
     if value in ("webhook", "callback", "http", "回调"):
         return "webhook"
-    if value in ("ws", "stream", "websocket", "long", "long-connection", "长连接"):
+    if value in ("ws", "websocket", "long", "long-connection", "长连接"):
         return "ws"
     if value in ("both", "dual", "双模式"):
         return "both"
@@ -503,7 +506,11 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
 
 
 def _load_runtime():
-    """实例级模式和长连接凭据；不从 bot 文件读传输方式。"""
+    """实例级模式和长连接凭据；不从 bot 文件读传输方式。
+
+    自行加载 ENV_PATH，避免调用方漏掉 load_dotenv 时把"未声明"误判成默认值。
+    """
+    load_dotenv(ENV_PATH)
     mode = _resolve_mode(os.getenv("WECOM_MODE", ""))
     if not mode:
         raise RuntimeError(
@@ -526,7 +533,7 @@ def _load_runtime():
 
 
 def main():
-    load_dotenv("/etc/nopass-agent/env")
+    load_dotenv(ENV_PATH)
     logx.setup()
     try:
         mode, ws_bot_id = _load_runtime()

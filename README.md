@@ -137,20 +137,20 @@ Hooks排在后续版本。
   分别转给对应连接器的本机内部端口；连接器未安装或未开启回调模式时该路径返回 404。
   nginx 只需把这四条路径反代到 `127.0.0.1:9000`。`CONNECTOR_ROUTES` 可覆盖路由表。
 - **飞书双模式**：全局 env 里 `FEISHU_MODE` 必填，取 `webhook`（HTTP 回调）/ `ws`（长连接）/
-  `both`（同时启动）；未设置时连接器拒绝启动，`receive` 不注册 `/lark`。
+  `both`（同时启动）；未设置或取值无法识别时连接器拒绝启动，`receive` 不注册 `/lark`。
   `webhook` 模式使用 `/lark` 路径，配置 `/etc/nopass-agent/env` 的
   `FEISHU_ENCRYPT_KEY`（必需，用于 `X-Lark-Signature` 验签与密文解密）和
   `FEISHU_VERIFICATION_TOKEN`（可选），内部监听 `FEISHU_WEBHOOK_HOST`（默认 `127.0.0.1`）:
   `FEISHU_WEBHOOK_PORT`（默认 `9001`），由统一 `receive` 转发；消息、引用与确认
   卡片复用与长连接相同的处理逻辑。
 - **钉钉双模式**：`DINGTALK_MODE` 必填，取 `webhook`（HTTP 回调）/ `stream`（长连接）/ `both`；
-  未设置时连接器拒绝启动，`receive` 不注册 `/dingtalk`。
+  未设置或取值无法识别时连接器拒绝启动，`receive` 不注册 `/dingtalk`。
   `webhook` 模式走 `/dingtalk`，用 `DINGTALK_SIGN_SECRET`（未配置时退回
   `DINGTALK_CLIENT_SECRET`）按钉钉官方 `HMAC-SHA256(timestamp + "\n" + appSecret)` 验签；
   内部监听 `DINGTALK_WEBHOOK_HOST`:`DINGTALK_WEBHOOK_PORT`（默认 `127.0.0.1:9003`）。
   HTTP 回复与进度走现有 `deliver` 单聊接口。
 - **企微双模式**：`WECOM_MODE` 必填，取 `webhook`（HTTP 回调）/ `ws`（长连接）/ `both`；
-  未设置时连接器拒绝启动，`receive` 不注册 `/wecom`。
+  未设置或取值无法识别时连接器拒绝启动，`receive` 不注册 `/wecom`。
   `webhook` 模式走 `/wecom`，配置实例级 `WECOM_BOT_TOKEN` 与 `WECOM_BOT_ENCODING_AES_KEY`
   验签解密，内部监听 `WECOM_WEBHOOK_HOST`:`WECOM_WEBHOOK_PORT`（默认 `127.0.0.1:9004`）。
   每条 HTTP 回调的 `response_url` 只用于本条消息的回复，不按会话缓存、不跨消息复用，
@@ -293,6 +293,12 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 - 快照号严格低于同基线的正式版：例如 `0.1.0-1 < 0.1.0-2~dev.<时间>.<哈希> < 0.1.0-2`。因此每次发完正式版后，要把 main 上的 `BASE_VER` 升到下一个计划发布的版本，否则下一轮 develop 快照会低于已安装的正式版
 
 ## 升级 / 回滚
+
+**升级前置检查**：传输方式没有默认值，`FEISHU_MODE`、`DINGTALK_MODE`、`WECOM_MODE`
+必须已经显式写在 `/etc/nopass-agent/env` 里（`webhook` / `ws` 或 `stream` / `both`）。
+缺值或取值无法识别时，对应连接器拒绝启动，`receive` 也不注册它的回调路径（返回 404）；
+systemd 按 `StartLimitBurst` 重试若干次后停在 failed，`journalctl -u <unit>` 里能看到
+`*_runtime_invalid` 事件。这属于配置缺失而非升级失败，补齐 env 后重启对应 unit 即可。
 
 `/update` 按公共 env `/etc/nopass-agent/env` 的 `UPDATE_CHANNEL` 选择通道，默认 `release`：
 

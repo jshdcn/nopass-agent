@@ -474,16 +474,32 @@ def _raises_runtime_error(fn):
     return False
 
 
+def _empty_env_file():
+    """屏蔽 /etc/nopass-agent/env，让断言只取决于本用例设置的取值。"""
+    handle = tempfile.NamedTemporaryFile("w", suffix=".env", delete=False)
+    handle.close()
+    return handle.name
+
+
 for _label, _mod, _key in (("飞书", FS, "FEISHU_MODE"),
                            ("企微", WC, "WECOM_MODE"),
                            ("钉钉", DT, "DINGTALK_MODE")):
     _saved_mode = os.environ.pop(_key, None)
+    _saved_env_path = _mod.ENV_PATH
+    _empty_env = _empty_env_file()
+    _mod.ENV_PATH = _empty_env
     try:
         check(f"{_label}未声明 MODE 拒绝启动",
               _raises_runtime_error(_mod._load_runtime), _key)
+        os.environ[_key] = "wbesocket"
+        check(f"{_label}取值无法识别也拒绝启动",
+              _raises_runtime_error(_mod._load_runtime), _key)
     finally:
+        os.environ.pop(_key, None)
         if _saved_mode is not None:
             os.environ[_key] = _saved_mode
+        _mod.ENV_PATH = _saved_env_path
+        os.unlink(_empty_env)
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")

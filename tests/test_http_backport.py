@@ -86,12 +86,22 @@ check("自定义路由可用等号分隔",
       R.parse_routes("lark=feishu, /dingtalk=dingtalk") == {
           "/lark": "feishu", "/dingtalk": "dingtalk"})
 _saved_feishu_mode = os.environ.pop("FEISHU_MODE", None)
+# receive 的 _env 在环境变量为空时会回退读 ENV_PATH，这里指到临时空文件，
+# 免得本机 /etc/nopass-agent/env 里已有的 FEISHU_MODE 让断言失真。
+_saved_env_path = R.ENV_PATH
+_empty_env = tempfile.NamedTemporaryFile("w", suffix=".env", delete=False)
+_empty_env.close()
+R.ENV_PATH = _empty_env.name
 try:
     check("未声明 FEISHU_MODE 不注册 /lark",
           not R.connector_http_enabled("feishu"))
     os.environ["FEISHU_MODE"] = "webhook"
     check("显式声明 webhook 才注册 /lark", R.connector_http_enabled("feishu"))
+    os.environ["FEISHU_MODE"] = "wbesocket"
+    check("取值无法识别也不注册 /lark", not R.connector_http_enabled("feishu"))
 finally:
+    R.ENV_PATH = _saved_env_path
+    os.unlink(_empty_env.name)
     os.environ.pop("FEISHU_MODE", None)
     if _saved_feishu_mode is not None:
         os.environ["FEISHU_MODE"] = _saved_feishu_mode

@@ -119,6 +119,10 @@ UNIT_TEMPLATE = """[Unit]
 Description=nopass-agent ({desc})
 After=network-online.target
 Wants=network-online.target
+# 配置缺失（例如未声明 *_MODE）时进程按 1 退出，靠 StartLimit 收口，
+# 避免 Restart=always 每 5 秒无限重拉刷日志。
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 User=ubuntu
