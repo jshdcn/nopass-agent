@@ -441,11 +441,6 @@ def main():
     _lark_client = _client_for(ws_app_id) if ws_app_id else None
 
     cfg = load_config()
-    try:
-        from plugin_runtime import start_plugin_runtime
-        start_plugin_runtime()
-    except Exception as exc:
-        logx.log_event("plugin_init_failed", level="warning", message=f"[插件] 初始化失败：{exc}")
     agent_name = os.getenv("AI_NAME", "").strip()
 
     need_webhook = mode in ("webhook", "both")
