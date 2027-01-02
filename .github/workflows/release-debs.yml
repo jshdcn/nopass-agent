@@ -114,6 +114,7 @@ jobs:
           python3 tests/test_plugin_deb.py
           python3 tests/test_wechat_auto_profile.py
           python3 tests/test_profile_memory.py
+          python3 tests/test_webhook_inline.py
 
       - name: 生成校验文件
         run: |

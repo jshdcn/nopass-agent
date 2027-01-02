@@ -39,9 +39,12 @@ jobs:
       - name: 打包 deb（只打包，不安装、不调用 pip）
         run: |
           mkdir -p dist
+          # 校验构建不打插件：插件产物由插件仓库自己的 CI 负责，宿主发布
+          # （release-debs.yml）仍按清单强制打包，取不到清单即中止。
           NOPASS_SRC="$GITHUB_WORKSPACE/src" \
           NOPASS_OUT="$GITHUB_WORKSPACE/dist" \
           NOPASS_WHEELS="$RUNNER_TEMP/wheels" \
+          NOPASS_PLUGINS=0 \
             python3 packaging/build_debs.py
 
       - name: 安装运行时依赖（apt）
@@ -75,31 +78,34 @@ jobs:
           assert nopass_agent.__file__.startswith("/opt/nopass-agent/"), "自有模块未从安装布局加载"
           import glob, json, os
           import agent_plugins as AP
-          with open("/opt/nopass-agent/plugins.manifest.json",
-                    encoding="utf-8") as fh:
-              manifest = json.load(fh)
-          assert manifest["plugins"], "插件实产清单为空"
-          expected = {item["name"] for item in manifest["plugins"]}
-          built = {item["name"]: item["version"]
-                   for item in manifest["plugins"]}
-          plugin_dirs = sorted(
-              p for p in glob.glob("/opt/nopass-agent/plugins/*")
-              if os.path.isdir(p))
-          assert plugin_dirs, "未安装插件包"
-          installed = set()
-          for path in plugin_dirs:
-              p = AP.load_plugin(path, data_root="/tmp/nopass-plugin-data")
-              assert p.name == os.path.basename(path), (p.name, path)
-              assert not p.issues, (p.name, p.issues)
-              installed.add(p.name)
-              print("插件自检通过:", p.name, list(p.skills),
-                    list(p.mcp_servers))
-          assert expected == installed, (expected, installed)
-          for name, ver in built.items():
-              with open(f"/opt/nopass-agent/plugins/{name}/plugin.json",
-                        encoding="utf-8") as fh:
-                  actual = json.load(fh)["version"]
-              assert actual == ver, (name, ver, actual)
+          manifest_path = "/opt/nopass-agent/plugins.manifest.json"
+          if not os.path.isfile(manifest_path):
+              print("本次校验构建未打包插件，跳过插件自检")
+          else:
+              with open(manifest_path, encoding="utf-8") as fh:
+                  manifest = json.load(fh)
+              assert manifest["plugins"], "插件实产清单为空"
+              expected = {item["name"] for item in manifest["plugins"]}
+              built = {item["name"]: item["version"]
+                       for item in manifest["plugins"]}
+              plugin_dirs = sorted(
+                  p for p in glob.glob("/opt/nopass-agent/plugins/*")
+                  if os.path.isdir(p))
+              assert plugin_dirs, "未安装插件包"
+              installed = set()
+              for path in plugin_dirs:
+                  p = AP.load_plugin(path, data_root="/tmp/nopass-plugin-data")
+                  assert p.name == os.path.basename(path), (p.name, path)
+                  assert not p.issues, (p.name, p.issues)
+                  installed.add(p.name)
+                  print("插件自检通过:", p.name, list(p.skills),
+                        list(p.mcp_servers))
+              assert expected == installed, (expected, installed)
+              for name, ver in built.items():
+                  with open(f"/opt/nopass-agent/plugins/{name}/plugin.json",
+                            encoding="utf-8") as fh:
+                      actual = json.load(fh)["version"]
+                  assert actual == ver, (name, ver, actual)
           print("import 自检通过")
           PY
           command -v nopass-run
@@ -126,6 +132,7 @@ jobs:
           python3 tests/test_wechat_auto_profile.py
           python3 tests/test_profile_memory.py
           python3 tests/test_http_backport.py
+          python3 tests/test_webhook_inline.py
 
       - name: 校验上游载荷已就位
         run: |

@@ -234,7 +234,7 @@ bd = importlib.util.module_from_spec(spec)
 try:
     spec.loader.exec_module(bd)
     names = [j["name"] for j in bd.JOBS]
-    check("BASE_VER 为 0.3.0", bd.BASE_VER == "0.3.0", bd.BASE_VER)
+    check("BASE_VER 为 0.3.1", bd.BASE_VER == "0.3.1", bd.BASE_VER)
     check("打包清单含 connector-wechat-service 及其 unit",
           "python3-nopass-agent-connector-wechat-service" in names
           and "nopass-agent-wechat-service.service" in
