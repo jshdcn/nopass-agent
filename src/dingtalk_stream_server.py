@@ -76,32 +76,51 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         # 机器人身份只从平台报文里的 robotCode 取；client_id 属于端点域。
         data = callback.data if isinstance(callback.data, dict) else {}
         bot_id = str(data.get("robotCode") or data.get("robot_code") or "").strip()
-        if not bot_id:
-            return AckMessage.STATUS_OK, "OK"
+        msg_id = getattr(incoming, "message_id", "") or ""
+        corp_id = (getattr(incoming, "sender_corp_id", "") or "").strip()
+        staff_id = (getattr(incoming, "sender_staff_id", "") or "").strip()
+        conv_id_raw = incoming.conversation_id or ""
 
         text = ""
         if getattr(incoming, "text", None) is not None:
             text = (incoming.text.content or "").strip()
-        if not text:
-            # 非文本消息（图片/文件等）暂不处理，直接确认，避免钉钉重推
+
+        def _drop(reason):
+            # 静默丢消息是排查盲区：每条未处理的消息都要留下 reason 可查。
+            logx.log_event(
+                "dingtalk_stream_dropped", level="info",
+                message=f"[钉钉] Stream 消息未处理: {reason}",
+                extra={"reason": reason, "bot_id": bot_id, "msg_id": msg_id,
+                       "chat_id": conv_id_raw, "has_text": bool(text)},
+            )
             return AckMessage.STATUS_OK, "OK"
 
-        msg_id = getattr(incoming, "message_id", "") or ""
+        # 入站即记录：Stream 通道此前只有启动/异常日志，正常消息无任何痕迹。
+        logx.log_event(
+            "dingtalk_stream_inbound", message="[钉钉] 收到 Stream 消息",
+            extra={"bot_id": bot_id, "msg_id": msg_id, "chat_id": conv_id_raw,
+                   "corp_id": corp_id, "staff_id": staff_id,
+                   "has_text": bool(text), "text_len": len(text)},
+        )
+
+        if not bot_id:
+            return _drop("no_bot_id")
+        if not text:
+            # 非文本消息（图片/文件等）暂不处理，直接确认，避免钉钉重推
+            return _drop("non_text")
         if not _seen.first_seen(f"{bot_id}:{msg_id}"):
-            return AckMessage.STATUS_OK, "OK"
+            return _drop("duplicate")
 
         # senderStaffId 只在一个企业内唯一：同一个机器人可被多个企业安装，
         # 所以映射 uid 用 <senderCorpId>:<senderStaffId> 组合，不能只用 staffId；
         # sender_id 是钉钉加密的机器人侧标识（$:LWCP_v1:$...），不是同一值域，
         # 也不拿来兜底。拿不到企业或员工身份（含平台测试/探活流量）不进任何 profile。
-        corp_id = (getattr(incoming, "sender_corp_id", "") or "").strip()
-        staff_id = (getattr(incoming, "sender_staff_id", "") or "").strip()
         if not (corp_id and staff_id):
-            return AckMessage.STATUS_OK, "OK"
+            return _drop("no_identity")
         sender = f"{corp_id}:{staff_id}"
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
-            return AckMessage.STATUS_OK, "OK"
+            return _drop("no_profile")
 
         conv_id = incoming.conversation_id or sender
 
@@ -131,6 +150,10 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
         if out:
             # 走 session_webhook 直接回复，无需 access_token，最省事
             self.reply_text(out, incoming)
+            logx.log_event(
+                "dingtalk_stream_replied", message="[钉钉] 已回复",
+                extra={"bot_id": bot_id, "chat_id": conv_id, "msg_id": msg_id},
+            )
         return AckMessage.STATUS_OK, "OK"
 
 
@@ -140,15 +163,32 @@ def _process_http_event_impl(event):
         text = (event.get("text") or "").strip()
         sender = (event.get("sender") or "").strip()
         chat_id = (event.get("chat_id") or "").strip()
-        if not (text and sender and chat_id):
-            return
         bot_id = (event.get("bot_id") or "").strip()
         msg_id = event.get("dedup_key") or ""
-        if not _seen.first_seen(f"{bot_id}:{msg_id}"):
+
+        def _drop(reason):
+            logx.log_event(
+                "dingtalk_http_dropped", level="info",
+                message=f"[钉钉] HTTP 消息未处理: {reason}",
+                extra={"reason": reason, "bot_id": bot_id, "msg_id": msg_id,
+                       "has_text": bool(text), "has_sender": bool(sender),
+                       "has_chat_id": bool(chat_id)},
+            )
             return
+
+        logx.log_event(
+            "dingtalk_http_inbound", message="[钉钉] 收到 HTTP 回调消息",
+            extra={"bot_id": bot_id, "msg_id": msg_id, "chat_id": chat_id,
+                   "sender": sender, "has_text": bool(text), "text_len": len(text)},
+        )
+
+        if not (text and sender and chat_id):
+            return _drop("missing_field")
+        if not _seen.first_seen(f"{bot_id}:{msg_id}"):
+            return _drop("duplicate")
         profile, pcfg = resolve_profile_config(CHANNEL_KEY, bot_id, sender)
         if not profile:
-            return
+            return _drop("no_profile")
         actions = respond(text, {
             "cfg": pcfg, "profile": profile, "bot_id": bot_id,
             "mock": False, "channel": CHANNEL, "chat_id": chat_id,
@@ -167,6 +207,10 @@ def _process_http_event_impl(event):
             logx.log_event("dingtalk_unsupported_action_skipped", level="info", message="[钉钉] 有未支持的动作，已跳过")
         if out:
             send_text(chat_id, out, bot_id)
+            logx.log_event(
+                "dingtalk_http_replied", message="[钉钉] 已回复(HTTP)",
+                extra={"bot_id": bot_id, "chat_id": chat_id, "msg_id": msg_id},
+            )
     except Exception as exc:
         logx.log_event("dingtalk_http_exception", level="warning", message=f"[钉钉 HTTP] 处理异常: {exc}")
 

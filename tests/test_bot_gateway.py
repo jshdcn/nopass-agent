@@ -503,6 +503,56 @@ for _label, _mod, _key in (("飞书", FS, "FEISHU_MODE"),
             os.environ[_key] = _saved_mode
 
 print()
+print("== 钉钉入站留有可查观测 ==")
+
+
+def _capture(fn):
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        fn()
+    return buf.getvalue()
+
+
+_http_ev = _capture(lambda: DT._process_http_event_impl(
+    {"bot_id": "b1", "dedup_key": "m1"}))
+check("HTTP 入站打印 dingtalk_http_inbound", "dingtalk_http_inbound" in _http_ev)
+check("HTTP 缺字段打印 dropped 与 reason",
+      "dingtalk_http_dropped" in _http_ev and "missing_field" in _http_ev)
+
+
+class _FakeMsg:
+    def __init__(self, d):
+        self.message_id = d.get("msgId", "")
+        self.text = None
+        self.sender_corp_id = ""
+        self.sender_staff_id = ""
+        self.conversation_id = ""
+        self.sender_id = ""
+
+
+class _FakeCb:
+    def __init__(self, d):
+        self.data = d
+
+
+_DT_ORIG_MSG = DT.dingtalk_stream.ChatbotMessage
+DT.dingtalk_stream.ChatbotMessage = types.SimpleNamespace(
+    TOPIC="topic", from_dict=lambda d: _FakeMsg(d))
+try:
+    import asyncio
+    _stream_ev = _capture(
+        lambda: asyncio.run(DT.BotHandler()._process(
+            _FakeCb({"robotCode": "b1", "msgId": "m2"}))))
+finally:
+    DT.dingtalk_stream.ChatbotMessage = _DT_ORIG_MSG
+check("Stream 入站打印 dingtalk_stream_inbound",
+      "dingtalk_stream_inbound" in _stream_ev)
+check("Stream 非文本打印 dropped 与 reason",
+      "dingtalk_stream_dropped" in _stream_ev and "non_text" in _stream_ev)
+
+print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")
 if bad:
     print("失败项：" + "、".join(bad))
