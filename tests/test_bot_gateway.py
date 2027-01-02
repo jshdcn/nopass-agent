@@ -261,6 +261,19 @@ resp_dt_bad = DW.verify_inbound({
 })
 check("钉钉错误端点签名被拒", resp_dt_bad["status"] == 403, resp_dt_bad)
 
+resp_dt_probe = DW.verify_inbound({
+    "method": "GET", "path": "/dingtalk", "query": {}, "headers": {},
+    "body_b64": "",
+})
+check("钉钉 GET 探活返回 200 且不产生事件",
+      resp_dt_probe["status"] == 200 and resp_dt_probe["events"] == [],
+      resp_dt_probe)
+resp_dt_put = DW.verify_inbound({
+    "method": "PUT", "path": "/dingtalk", "query": {}, "headers": {},
+    "body_b64": "",
+})
+check("钉钉非 GET/POST 方法仍返回 405", resp_dt_put["status"] == 405, resp_dt_put)
+
 print("== 微信服务号端点 key 与 receive_id 取 app_id ==")
 wx_key = b64key("c")
 os.environ["WECHAT_SERVICE_TOKEN"] = "wx_tok"
@@ -462,6 +475,32 @@ finally:
     FS.on_message = orig_on_message
 check("未知 bot_id 原样交给业务层",
       seen_events == ["cli_UNKNOWN"], seen_events)
+
+print("== 未声明 MODE 不预设传输方式 ==")
+
+
+def _raises_runtime_error(fn):
+    try:
+        fn()
+    except RuntimeError:
+        return True
+    return False
+
+
+for _label, _mod, _key in (("飞书", FS, "FEISHU_MODE"),
+                           ("企微", WC, "WECOM_MODE"),
+                           ("钉钉", DT, "DINGTALK_MODE")):
+    _saved_mode = os.environ.pop(_key, None)
+    try:
+        check(f"{_label}未声明 MODE 拒绝启动",
+              _raises_runtime_error(_mod._load_runtime), _key)
+        os.environ[_key] = "wbesocket"
+        check(f"{_label}取值无法识别也拒绝启动",
+              _raises_runtime_error(_mod._load_runtime), _key)
+    finally:
+        os.environ.pop(_key, None)
+        if _saved_mode is not None:
+            os.environ[_key] = _saved_mode
 
 print()
 print(f"通过 {ok} 项，失败 {len(bad)} 项")

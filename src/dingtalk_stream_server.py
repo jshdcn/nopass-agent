@@ -4,7 +4,8 @@
 接入层只做三件事：解报文、把输入交给编排层、把动作执行出去。
 决定说什么（命令路由、拼历史、调模型）全在编排层，本文件不知道业务。
 
-模式由实例级 DINGTALK_MODE 选择：stream（默认长连接）/ webhook / both。
+模式必须由实例级 DINGTALK_MODE 显式声明：webhook（HTTP 回调）/ stream（长连接）/ both。
+未声明或取值无法识别时拒绝启动，代码不替运维选传输方式。
 HTTP 回调由统一 receive 入口按 /dingtalk 收口，本进程只监听本机内部回调端口。
 进程内最多一条 Stream 连接；Webhook 用端点签名密钥验签，报文 robotCode 即 bot_id。
 bot 凭据文件只用于按 bot_id 取应用凭据，不保存传输绑定关系。
@@ -306,21 +307,25 @@ def make_webhook_server(host="127.0.0.1", port=9003, on_event=None):
 
 def _resolve_mode(raw):
     value = (raw or "").strip().lower()
-    if value in ("", "stream", "ws", "websocket", "long",
-                 "long-connection", "长连接"):
-        return "stream"
     if value in ("webhook", "callback", "http", "回调"):
         return "webhook"
+    if value in ("stream", "ws", "websocket", "long",
+                 "long-connection", "长连接"):
+        return "stream"
     if value in ("both", "dual", "双模式"):
         return "both"
     return ""
 
 
 def _load_runtime():
-    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。"""
-    mode = _resolve_mode(os.getenv("DINGTALK_MODE", "stream"))
+    """实例级模式和长连接凭据；不读 bot 文件里的 MODE。
+
+    """
+    mode = _resolve_mode(os.getenv("DINGTALK_MODE", ""))
     if not mode:
-        raise RuntimeError("DINGTALK_MODE 只支持 stream / webhook / both")
+        raise RuntimeError(
+            "未设置或无法识别的 DINGTALK_MODE：请在 /etc/nopass-agent/env "
+            "显式声明 webhook / stream / both")
     client_id = os.getenv("DINGTALK_CLIENT_ID", "").strip()
     client_secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
     if mode in ("stream", "both") and not (client_id and client_secret):
@@ -330,7 +335,7 @@ def _load_runtime():
         if not (os.getenv("DINGTALK_SIGN_SECRET", "").strip() or client_secret):
             raise RuntimeError(
                 "钉钉开启 Webhook 但缺少 DINGTALK_SIGN_SECRET / "
-                "DINGTALK_CLIENT_SECRET")
+                "DINGTALK_CLIENT_SECRET；如需 Stream 请显式设置 DINGTALK_MODE=stream")
     return mode, client_id
 
 

@@ -30,7 +30,6 @@ UPSTREAM_CONFIG = {
     "feishu": {
         "script": "feishu_ws_server.py",
         "mode_env": "FEISHU_MODE",
-        "default_mode": "ws",
         "host_env": "FEISHU_WEBHOOK_HOST",
         "port_env": "FEISHU_WEBHOOK_PORT",
         "default_port": 9001,
@@ -38,7 +37,6 @@ UPSTREAM_CONFIG = {
     "dingtalk": {
         "script": "dingtalk_stream_server.py",
         "mode_env": "DINGTALK_MODE",
-        "default_mode": "stream",
         "host_env": "DINGTALK_WEBHOOK_HOST",
         "port_env": "DINGTALK_WEBHOOK_PORT",
         "default_port": 9003,
@@ -46,7 +44,6 @@ UPSTREAM_CONFIG = {
     "wecom": {
         "script": "wecom_aibot_server.py",
         "mode_env": "WECOM_MODE",
-        "default_mode": "ws",
         "host_env": "WECOM_WEBHOOK_HOST",
         "port_env": "WECOM_WEBHOOK_PORT",
         "default_port": 9004,
@@ -54,7 +51,6 @@ UPSTREAM_CONFIG = {
     "wechat-service": {
         "script": "wechat_service_server.py",
         "mode_env": "",
-        "default_mode": "",
         "host_env": "WECHAT_SERVICE_LISTEN_HOST",
         "port_env": "WECHAT_SERVICE_LISTEN_PORT",
         "default_port": 9002,
@@ -308,8 +304,9 @@ def _env(key, default=""):
         return default
 
 
-def _mode_enabled(raw, default, http_values, both_values):
-    value = (raw or default or "").strip().lower()
+def _mode_enabled(raw, http_values, both_values):
+    """传输模式由运维在 env 显式声明；代码不预设默认值，未声明视为未启用回调。"""
+    value = (raw or "").strip().lower()
     return value in http_values or value in both_values
 
 
@@ -324,9 +321,9 @@ def connector_http_enabled(connector):
     mode_env = spec["mode_env"]
     if not mode_env:
         return True
-    raw = _env(mode_env, spec["default_mode"])
+    raw = _env(mode_env, "")
     return _mode_enabled(
-        raw, spec["default_mode"],
+        raw,
         {"webhook", "callback", "http", "回调"},
         {"both", "dual", "双模式"},
     )
