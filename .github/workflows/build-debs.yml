@@ -75,8 +75,13 @@ jobs:
           assert nopass_agent.__file__.startswith("/opt/nopass-agent/"), "自有模块未从安装布局加载"
           import glob, json, os
           import agent_plugins as AP
-          with open("packaging/plugins.json", encoding="utf-8") as fh:
-              expected = {item["name"] for item in json.load(fh)}
+          with open("/opt/nopass-agent/plugins.manifest.json",
+                    encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          assert manifest["plugins"], "插件实产清单为空"
+          expected = {item["name"] for item in manifest["plugins"]}
+          built = {item["name"]: item["version"]
+                   for item in manifest["plugins"]}
           plugin_dirs = sorted(
               p for p in glob.glob("/opt/nopass-agent/plugins/*")
               if os.path.isdir(p))
@@ -90,6 +95,11 @@ jobs:
               print("插件自检通过:", p.name, list(p.skills),
                     list(p.mcp_servers))
           assert expected == installed, (expected, installed)
+          for name, ver in built.items():
+              with open(f"/opt/nopass-agent/plugins/{name}/plugin.json",
+                        encoding="utf-8") as fh:
+                  actual = json.load(fh)["version"]
+              assert actual == ver, (name, ver, actual)
           print("import 自检通过")
           PY
           command -v nopass-run

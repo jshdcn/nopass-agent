@@ -64,8 +64,13 @@ jobs:
           assert nopass_agent.__file__.startswith("/opt/nopass-agent/"), "自有模块未从安装布局加载"
           import glob, json, os
           import agent_plugins as AP
-          with open("packaging/plugins.json", encoding="utf-8") as fh:
-              expected = {item["name"] for item in json.load(fh)}
+          with open("/opt/nopass-agent/plugins.manifest.json",
+                    encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          assert manifest["plugins"], "插件实产清单为空"
+          expected = {item["name"] for item in manifest["plugins"]}
+          built = {item["name"]: item["version"]
+                   for item in manifest["plugins"]}
           plugin_dirs = sorted(
               p for p in glob.glob("/opt/nopass-agent/plugins/*")
               if os.path.isdir(p))
@@ -79,6 +84,13 @@ jobs:
               print("插件自检通过:", p.name, list(p.skills),
                     list(p.mcp_servers))
           assert expected == installed, (expected, installed)
+          assert set(built) == installed, (built, installed)
+          for name, ver in built.items():
+              with open(f"/opt/nopass-agent/plugins/{name}/plugin.json",
+                        encoding="utf-8") as fh:
+                  actual = json.load(fh)["version"]
+              assert actual == ver, (name, ver, actual)
+              print("清单版本与实际安装一致:", name, ver)
           print("import 自检通过")
           PY
           command -v nopass-run
@@ -117,5 +129,6 @@ jobs:
           else
             gh release create "$tag" --title "$tag" --generate-notes
           fi
-          gh release upload "$tag" dist/*.deb dist/SHA256SUMS --clobber
+          gh release upload "$tag" dist/*.deb dist/SHA256SUMS \
+            dist/plugins.manifest.json --clobber
           echo "已发布：https://github.com/${{ github.repository }}/releases/tag/$tag"
