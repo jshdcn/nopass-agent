@@ -435,9 +435,22 @@ unit 是 `Restart=always`，会按 `RestartSec=5` 持续重拉，`journalctl -u 
 
 ## 日志与 trace_id
 
-现有业务日志由 `src/logx.py` 接管：原有业务日志调用改为
-`logx.log_event(event, level=..., message=...)`，保留原 `message` 文本；交互式 REPL
+业务日志由 `src/logx.py` 接管，统一使用 `logx.log_event(event, **fields)`；交互式 REPL
 的终端提示与回复仍直接写 stdout。
+
+事件命名只有一套规则：**事件名只表示阶段、动作或语义类型**，不带渠道名、结果或具体错误类型；
+渠道、组件、传输方式、结果、原因、错误类型、耗时和指纹全部放字段。例如发送失败写
+`outbound_result(channel="feishu", ok=False, error_type=...)`，不再写 `feishu_send_failed`。
+同一失败已有通用事件覆盖时不再重复打一条旧语义日志。
+
+当前共 27 个事件：`inbound_received`、`inbound_normalized`、`inbound_verify`、`inbound_enrich`、
+`inbound_event`、`dispatch_result`、`turn_start`、`turn_end`、`tool_call`、`llm_http`、`llm_config`、
+`outbound_result`、`outbound_action`、`cli_deliver`、`service_lifecycle`、`service_config`、
+`channel_auth`、`config_profile_auto_create`、`config_profile_delete`、`orchestrator_component`、
+`orchestrator_choice`、`orchestrator_result`、`plugin_lifecycle`、`mcp_transport`、`mcp_tool_registry`、
+`job_run`、`error`。常用字段：`channel`、`component`、`transport`、`stage`、`operation`、`result`、
+`reason`、`error_type`、`error`、`elapsed_ms`，以及 `chat_id_fp`/`bot_id_fp` 等指纹；
+事件清单与静态约束由 `tests/test_event_naming.py` 校验。
 
 - `log_event` 与标准 `logging` 输出统一为单行 JSON，自动带 `trace_id`。
 - HTTP 入站/出站使用 `X-Trace-Id`，跨线程用 `logx.spawn()`，微信服务号队列用
@@ -452,7 +465,9 @@ unit 是 `Restart=always`，会按 `RestartSec=5` 持续重拉，`journalctl -u 
 
 ```bash
 python3 tests/test_logx.py             # 23 项，trace_id 透传、旧日志接管、脱敏与限流
-python3 tests/test_orchestrator.py     # 134 项，离线，不碰任何真实渠道
+python3 tests/test_observability.py    # 9 项，业务观测事件纯 JSON 输出与字段脱敏
+python3 tests/test_event_naming.py     # 4 项，事件名统一清单与禁止渠道/结果入名
+python3 tests/test_orchestrator.py     # 138 项，离线，不碰任何真实渠道
 python3 tests/test_adapter_dedup.py   # 14 项，公共去重表 + 三端装配，SDK 打桩离线跑
 python3 tests/test_feishu_card.py     # 14 项，飞书确认卡片构造与回传解析
 python3 tests/test_wecom_card.py      # 33 项，企微确认卡片构造、回传与双入口分派

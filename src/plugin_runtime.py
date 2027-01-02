@@ -203,10 +203,10 @@ def start_plugin_runtime():
     """服务启动时调用：加载插件并把加载/组件问题打到启动日志。"""
     runtime = ensure_plugin_runtime()
     for path, error in runtime.failures:
-        logx.log_event("plugin_skipped", level="warning",
+        logx.log_event("plugin_lifecycle", phase="load", result="skipped", reason="load_failed", level="warning",
                        message=f"[插件] 跳过 {path}：{error}")
     for issue in runtime.issues:
-        logx.log_event("plugin_issue", level="warning", message=f"[插件] {issue}")
+        logx.log_event("plugin_lifecycle", phase="load", result="issue", level="warning", message=f"[插件] {issue}")
     return runtime
 
 

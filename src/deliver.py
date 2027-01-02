@@ -223,16 +223,42 @@ def deliver(channel, chat_id, text, bot_id=None):
         return False, "缺少会话 ID"
     if not text:
         return False, "内容为空"
+    transport = {
+        "feishu": "http",
+        "dingtalk": "http",
+        "wecom": "wecom_socket",
+        "wechat-service": "wechat_service",
+    }.get(key, "")
+    started = time.time()
+    ok = False
+    detail = ""
+    et = ""
     try:
         if key == "feishu":
-            return _send_feishu(chat_id, text, bot_id)
-        if key == "dingtalk":
-            return _send_dingtalk(chat_id, text, bot_id)
-        if key == "wechat-service":
-            return False, "微信服务号暂不支持主动推送（仅回调回复）"
-        return _send_wecom(chat_id, text, bot_id)
+            ok, detail = _send_feishu(chat_id, text, bot_id)
+        elif key == "dingtalk":
+            ok, detail = _send_dingtalk(chat_id, text, bot_id)
+        elif key == "wechat-service":
+            ok, detail = False, "微信服务号暂不支持主动推送（仅回调回复）"
+        else:
+            ok, detail = _send_wecom(chat_id, text, bot_id)
     except Exception as exc:
-        return False, f"{key} 推送异常：{exc}"
+        et = logx.error_type(exc)
+        ok, detail = False, f"{key} 推送异常：{exc}"
+    finally:
+        logx.log_event(
+            "outbound_result",
+            channel=key,
+            chat_id_fp=logx.fp(chat_id) if chat_id else "",
+            bot_id_fp=logx.fp(bot_id) if bot_id else "",
+            transport=transport,
+            ok=bool(ok),
+            fallback=False,
+            elapsed_ms=int((time.time() - started) * 1000),
+            error_type=et,
+            error=logx.safe_text(detail) if detail else "",
+        )
+    return ok, detail
 
 
 if __name__ == "__main__":
@@ -240,11 +266,11 @@ if __name__ == "__main__":
     if not logx.current_trace_id():
         logx.bind_trace(logx.new_trace_id())
     if len(sys.argv) < 4:
-        logx.log_event("deliver_usage", level="error",
+        logx.log_event("cli_deliver", result="usage_error", level="error",
                        message="用法: deliver.py <渠道> <会话ID> <文本>")
         raise SystemExit(2)
     bot_id = sys.argv[4] if len(sys.argv) > 4 else None
     ok, detail = deliver(sys.argv[1], sys.argv[2], sys.argv[3], bot_id)
-    logx.log_event("deliver_result", level="info" if ok else "error",
+    logx.log_event("cli_deliver", result=("ok" if ok else "failed"), channel=sys.argv[1], level="info" if ok else "error",
                    message=("成功" if ok else f"失败：{detail}"))
     raise SystemExit(0 if ok else 1)

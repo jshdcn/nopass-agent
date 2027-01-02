@@ -258,12 +258,12 @@ def ensure_profile(channel, bot_id, uid, map_path=None, profiles_dir=None,
         with open(template, "r", encoding="utf-8") as fh:
             body = fh.read()
     except OSError:
-        logx.log_event("config_profile_auto_create_template_unreadable",
+        logx.log_event("config_profile_auto_create", channel=channel, result="failed", reason="template_unreadable",
                        level="warning",
                        message=f"[配置] 自动创建 profile 跳过：模板不可读 {template}")
         return ""
     if not body.strip():
-        logx.log_event("config_profile_auto_create_template_empty",
+        logx.log_event("config_profile_auto_create", channel=channel, result="failed", reason="template_empty",
                        level="warning",
                        message=f"[配置] 自动创建 profile 跳过：模板为空 {template}")
         return ""
@@ -289,10 +289,10 @@ def ensure_profile(channel, bot_id, uid, map_path=None, profiles_dir=None,
                 fh.flush()
                 os.fsync(fh.fileno())
     except OSError as exc:
-        logx.log_event("config_profile_auto_create_failed", level="error",
+        logx.log_event("config_profile_auto_create", channel=channel, result="failed", reason="write_failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error",
                        message=f"[配置] 自动创建 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}")
         return ""
-    logx.log_event("config_profile_auto_created",
+    logx.log_event("config_profile_auto_create", channel=channel, result="created", profile=pid,
                    message=f"[配置] 已自动创建 profile={pid} channel={channel}")
     return pid
 
@@ -349,7 +349,7 @@ def delete_profile(channel, bot_id, uid, map_path=None, profiles_dir=None):
                         fh.flush()
                         os.fsync(fh.fileno())
     except OSError as exc:
-        logx.log_event("config_profile_delete_failed", level="error",
+        logx.log_event("config_profile_delete", channel=channel, stage="map", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error",
                        message=f"[配置] 删除 profile 失败（profiles 目录 / profiles.map 不可写？）: {exc}")
         return []
     env_path = os.path.join(profiles_dir, f"{auto_profile_id(channel, bot_id, uid)}.env")
@@ -357,6 +357,6 @@ def delete_profile(channel, bot_id, uid, map_path=None, profiles_dir=None):
         try:
             os.remove(env_path)
         except OSError as exc:
-            logx.log_event("config_profile_file_delete_failed", level="error",
+            logx.log_event("config_profile_delete", channel=channel, stage="file", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error",
                            message=f"[配置] 删除 profile 文件失败: {exc}")
     return removed

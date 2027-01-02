@@ -29,6 +29,7 @@
 
 执行原语（调模型、跑 shell、读写 home）在 nopass_agent 里，本层只管决策。
 """
+import functools
 import glob
 import hashlib
 import json
@@ -195,10 +196,10 @@ def _open_store():
         for method in ("append", "history"):
             if not callable(getattr(impl, method, None)):
                 raise TypeError(f"缺少方法 {method}()")
-        logx.log_event("orchestrator_store_mounted", message=f"[编排层] 已挂载存储：{name}")
+        logx.log_event("orchestrator_component", component="store", result="mounted", store=name, message=f"[编排层] 已挂载存储：{name}")
         return impl
     except Exception as exc:
-        logx.log_event("orchestrator_store_fallback", level="warning", message=f"[编排层] 存储 {name} 不可用，回退内存：{exc}")
+        logx.log_event("orchestrator_component", component="store", result="fallback", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[编排层] 存储 {name} 不可用，回退内存：{exc}")
         return MemoryStore()
 
 
@@ -216,9 +217,9 @@ def extension():
         if name:
             try:
                 _EXT = __import__(name, fromlist=["handle"])
-                logx.log_event("orchestrator_extension_mounted", message=f"[编排层] 已挂载扩展：{name}")
+                logx.log_event("orchestrator_component", component="extension", result="mounted", extension=name, message=f"[编排层] 已挂载扩展：{name}")
             except Exception as exc:
-                logx.log_event("orchestrator_extension_fallback", level="warning", message=f"[编排层] 扩展 {name} 不可用，按无扩展运行：{exc}")
+                logx.log_event("orchestrator_component", component="extension", result="fallback", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[编排层] 扩展 {name} 不可用，按无扩展运行：{exc}")
     return _EXT
 
 
@@ -286,7 +287,7 @@ def _ensure_plugin_runtime():
         from plugin_runtime import ensure_plugin_runtime
         return ensure_plugin_runtime()
     except Exception as exc:
-        logx.log_event("orchestrator_plugin_runtime_unavailable", level="error", message=f"[编排层] 插件运行态不可用：{exc}")
+        logx.log_event("orchestrator_result", operation="plugin_runtime", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 插件运行态不可用：{exc}")
         return None
 
 
@@ -308,7 +309,7 @@ def _system_prompt(key, ctx):
         try:
             extra = hook(key, ctx)
         except Exception as exc:
-            logx.log_event("orchestrator_extension_context_failed", level="error", message=f"[编排层] 扩展 context() 异常：{exc}")
+            logx.log_event("orchestrator_result", operation="extension_context", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 扩展 context() 异常：{exc}")
             extra = ""
         if extra:
             prompt = prompt + "\n\n" + str(extra)
@@ -394,6 +395,90 @@ def _allowed_tools(ctx):
     return {t["function"]["name"] for t in configured_tools(ctx.get("cfg") or {})}
 
 
+def _log_tool_call(ctx, name, started, ok, error_type="", error="", **extra):
+    logx.log_event(
+        "tool_call",
+        channel=(ctx or {}).get("channel", ""),
+        profile=(ctx or {}).get("profile", ""),
+        tool=name,
+        ok=bool(ok),
+        elapsed_ms=int((time.time() - started) * 1000),
+        error_type=error_type,
+        error=logx.safe_text(error) if error else "",
+        **extra,
+    )
+
+
+def _probe_extra(command):
+    """probe 命令只记形状与指纹，不落原始 argv。"""
+    raw = str(command or "")
+    try:
+        argv = shlex.split(raw, posix=True)
+    except ValueError:
+        argv = raw.split()
+    return {
+        "argv0": os.path.basename(argv[0]) if argv else "",
+        "argc": len(argv),
+        "argv_fp": logx.fp(" ".join(argv)) if argv else "",
+        "has_pipe": "|" in raw,
+    }
+
+
+def _observed_turn(kind, ctx_index):
+    """编排层公共边界：统一 trace_scope，并成对记录 turn_start / turn_end。"""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            ctx = kwargs.get("ctx")
+            if ctx is None and len(args) > ctx_index:
+                ctx = args[ctx_index]
+            if not isinstance(ctx, dict):
+                ctx = {}
+            tid = str(ctx.get("trace_id") or "").strip() or logx.ensure_trace_id()
+            ctx["trace_id"] = tid
+            ctx["_obs_rounds"] = 0
+            started = time.time()
+            result = "ok"
+            et = ""
+            actions = None
+            with logx.trace_scope(tid):
+                logx.log_event(
+                    "turn_start",
+                    channel=ctx.get("channel", ""),
+                    profile=ctx.get("profile", ""),
+                    event_kind=kind,
+                    confirm_supported=bool(ctx.get("confirm_supported")),
+                )
+                try:
+                    actions = fn(*args, **kwargs)
+                    return actions
+                except Exception as exc:
+                    result = "error"
+                    et = logx.error_type(exc)
+                    logx.log_event(
+                        "error",
+                        channel=ctx.get("channel", ""),
+                        profile=ctx.get("profile", ""),
+                        stage=kind,
+                        error_type=et,
+                        error=logx.safe_error(exc),
+                    )
+                    raise
+                finally:
+                    logx.log_event(
+                        "turn_end",
+                        channel=ctx.get("channel", ""),
+                        profile=ctx.get("profile", ""),
+                        result=result,
+                        rounds=int(ctx.get("_obs_rounds") or 0),
+                        action_count=len(actions) if isinstance(actions, list) else 0,
+                        elapsed_ms=int((time.time() - started) * 1000),
+                        error_type=et,
+                    )
+        return wrapper
+    return deco
+
+
 def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     """执行工具回环；respond 与 push 共用。
 
@@ -408,6 +493,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     allowed_tools = _allowed_tools(ctx)
     tools_ok = bool(allowed_tools)
     for rnd in range(MAX_TOOL_ROUNDS):
+        ctx["_obs_rounds"] = rnd + 1
         allow_tools = tools_ok and rnd < MAX_TOOL_ROUNDS - 1
         raw = _as_message(chat_message(
             messages, ctx["cfg"], ctx.get("mock", False), allow_tools=allow_tools))
@@ -434,6 +520,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
         # 本地兜底：只执行首个 call，其余补 tool 回执（兼容端点可能忽略 parallel_tool_calls:false）
         for idx, call in enumerate(calls):
             name, args, call_id = _tool_call_args(call)
+            tool_started = time.time()
             if idx > 0:
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": "本轮不支持并行调用"}
@@ -445,6 +532,10 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
             if tool is None or name not in allowed_tools:
                 receipt = (f"未知工具：{name}" if tool is None
                            else f"工具 {name} 未在当前 profile 开放")
+                _log_tool_call(
+                    ctx, name, tool_started, False,
+                    "UnknownTool" if tool is None else "ToolNotAllowed", receipt,
+                )
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": receipt}
                 messages.append(tool_msg)
@@ -453,7 +544,16 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                 continue
             if name == "probe":
                 # 结果只回喂模型并落 history；不推 IM，不进 undelivered.jsonl
-                result = _exec_probe(args.get("command") or "", ctx)
+                extra = _probe_extra(args.get("command") or "")
+                try:
+                    result = _exec_probe(args.get("command") or "", ctx)
+                except Exception as exc:
+                    _log_tool_call(
+                        ctx, name, tool_started, False,
+                        logx.error_type(exc), logx.safe_error(exc), **extra,
+                    )
+                    raise
+                _log_tool_call(ctx, name, tool_started, True, **extra)
                 tool_msg = {"role": "tool", "tool_call_id": call_id, "content": result}
                 messages.append(tool_msg)
                 if persist:
@@ -462,6 +562,8 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                 cmd = _normalize_propose(args.get("command") or "")
                 if not cmd:
                     receipt = "空命令，未渲染确认卡片"
+                    _log_tool_call(ctx, name, tool_started, False,
+                                   "EmptyCommand", receipt)
                     tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
                     messages.append(tool_msg)
                     if persist:
@@ -469,11 +571,14 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                     continue
                 if not allow_confirm:
                     receipt = "当前渠道不支持确认卡片，未执行运维提议"
+                    _log_tool_call(ctx, name, tool_started, False,
+                                   "ConfirmUnsupported", receipt)
                     tool_msg = {"role": "tool", "tool_call_id": call_id, "content": receipt}
                     messages.append(tool_msg)
                     if persist:
                         _append_message(key, tool_msg)
                     continue
+                _log_tool_call(ctx, name, tool_started, True)
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": "已渲染确认卡片，等待用户确认"}
                 messages.append(tool_msg)
@@ -489,7 +594,18 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
                         _append_message(key, tail)
                 return [confirm(_pend(cmd, ctx), cmd)]
             else:
-                _, receipt = default_registry().call(name, args, ctx)
+                try:
+                    ok, receipt = default_registry().call(name, args, ctx)
+                except Exception as exc:
+                    _log_tool_call(
+                        ctx, name, tool_started, False,
+                        logx.error_type(exc), logx.safe_error(exc),
+                    )
+                    raise
+                _log_tool_call(
+                    ctx, name, tool_started, ok,
+                    "" if ok else "ToolExecutionError", "" if ok else receipt,
+                )
                 tool_msg = {"role": "tool", "tool_call_id": call_id,
                             "content": receipt}
                 messages.append(tool_msg)
@@ -501,6 +617,7 @@ def _run_tool_loop(messages, ctx, allow_confirm=True, persist=True):
     return [text(final)]
 
 
+@_observed_turn("message", 1)
 def respond(content, ctx):
     """被动回复。返回动作列表；空列表表示本层决定什么都不发。"""
     content = (content or "").strip()
@@ -521,7 +638,7 @@ def respond(content, ctx):
             from profile_memory import clear_profile_memory
             ok = clear_profile_memory(profile)
         except Exception as exc:
-            logx.log_event("orchestrator_memory_clear_failed", level="error", message=f"[编排层] 清除长期记忆异常：{exc}")
+            logx.log_event("orchestrator_result", operation="memory_clear", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 清除长期记忆异常：{exc}")
             ok = False
         return [text("已清除你的长期记忆。" if ok
                      else "清除长期记忆失败，请稍后再试。")]
@@ -532,7 +649,7 @@ def respond(content, ctx):
         try:
             acted = handler(content, ctx)
         except Exception as exc:
-            logx.log_event("orchestrator_extension_handle_failed", level="error", message=f"[编排层] 扩展 handle() 异常：{exc}")
+            logx.log_event("orchestrator_result", operation="extension_handle", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 扩展 handle() 异常：{exc}")
             acted = None
         if acted:
             return list(acted)
@@ -545,25 +662,53 @@ def respond(content, ctx):
     return _run_tool_loop(messages, ctx, allow_confirm=_confirm_supported(ctx), persist=True)
 
 
-def push(prompt, cfg, agent_name=""):
+def push(prompt, cfg, agent_name="", profile=""):
     """主动推送：复用工具回环但不读写历史、不渲染卡片。"""
     home = _load_home() or {}
     channel = home.get("name") or "定时任务"
     chat_id = home.get("chat_id") or ""
+    tid = logx.current_trace_id() or logx.new_trace_id()
     ctx = {"cfg": cfg, "mock": False, "channel": channel, "chat_id": chat_id,
-           "allow_shell": profile_allows_shell(cfg),
-           "trace_id": logx.current_trace_id()}
-    runtime = _ensure_plugin_runtime()
-    messages = [
-        {"role": "system", "content": build_system_prompt(
-            agent_name=agent_name, channel=channel,
-            has_tools=bool(configured_tools(cfg)),
-            has_shell=profile_allows_shell(cfg),
-            max_tool_rounds=MAX_TOOL_ROUNDS,
-            skills_prompt=runtime.skill_prompt(cfg) if runtime is not None else None)},
-        {"role": "user", "content": prompt},
-    ]
-    return _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
+           "profile": profile, "allow_shell": profile_allows_shell(cfg),
+           "trace_id": tid, "_obs_rounds": 0}
+    started = time.time()
+    result = "ok"
+    et = ""
+    actions = None
+    with logx.trace_scope(tid):
+        logx.log_event(
+            "turn_start", channel=channel, profile=profile,
+            event_kind="push", confirm_supported=False,
+        )
+        try:
+            runtime = _ensure_plugin_runtime()
+            messages = [
+                {"role": "system", "content": build_system_prompt(
+                    agent_name=agent_name, channel=channel,
+                    has_tools=bool(configured_tools(cfg)),
+                    has_shell=profile_allows_shell(cfg),
+                    max_tool_rounds=MAX_TOOL_ROUNDS,
+                    skills_prompt=runtime.skill_prompt(cfg) if runtime is not None else None)},
+                {"role": "user", "content": prompt},
+            ]
+            actions = _run_tool_loop(messages, ctx, allow_confirm=False, persist=False)
+            return actions
+        except Exception as exc:
+            result = "error"
+            et = logx.error_type(exc)
+            logx.log_event(
+                "error", channel=channel, profile=profile, stage="push",
+                error_type=et, error=logx.safe_error(exc),
+            )
+            raise
+        finally:
+            logx.log_event(
+                "turn_end", channel=channel, profile=profile,
+                result=result, rounds=int(ctx.get("_obs_rounds") or 0),
+                action_count=len(actions) if isinstance(actions, list) else 0,
+                elapsed_ms=int((time.time() - started) * 1000),
+                error_type=et,
+            )
 
 
 # ---------------------------------------------------------------- 确认
@@ -606,7 +751,7 @@ def _append_history(key, role, content):
     try:
         store().append(key, role, content)
     except Exception as exc:
-        logx.log_event("orchestrator_history_write_failed", level="error", message=f"[编排层] 会话历史回写失败: {exc}")
+        logx.log_event("orchestrator_result", operation="history_write", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 会话历史回写失败: {exc}")
 
 
 def _append_message(key, msg):
@@ -617,10 +762,10 @@ def _append_message(key, msg):
     except TypeError:
         # 外部存储若仍是 append(key, role, content) 老签名，降级保留文本
         if extra:
-            logx.log_event("orchestrator_store_tool_fields_unsupported", level="warning", message="[编排层] 存储不支持 tool 扩展字段，工具回环可能不完整")
+            logx.log_event("orchestrator_result", operation="store_tool_fields", result="degraded", reason="unsupported", level="warning", message="[编排层] 存储不支持 tool 扩展字段，工具回环可能不完整")
         _append_history(key, msg.get("role", "assistant"), msg.get("content"))
     except Exception as exc:
-        logx.log_event("orchestrator_history_write_failed", level="error", message=f"[编排层] 会话历史回写失败: {exc}")
+        logx.log_event("orchestrator_result", operation="history_write", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 会话历史回写失败: {exc}")
 
 
 def purge_session(profile, channel, chat_id, bot_id="", corp_id="", user_id=""):
@@ -641,7 +786,7 @@ def purge_session(profile, channel, chat_id, bot_id="", corp_id="", user_id=""):
                 fn(key)
                 cleared = True
             except Exception as exc:
-                logx.log_event("orchestrator_history_clear_failed", level="error", message=f"[编排层] 清除会话历史失败: {exc}")
+                logx.log_event("orchestrator_result", operation="history_clear", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 清除会话历史失败: {exc}")
     with _PENDING_LOCK:
         for pid, item in list(_PENDING.items()):
             if (len(item) >= 6 and item[5] == profile
@@ -650,6 +795,7 @@ def purge_session(profile, channel, chat_id, bot_id="", corp_id="", user_id=""):
     return cleared
 
 
+@_observed_turn("card_action", 0)
 def on_choice(ctx, choice_id, accept=True):
     """按钮回传。只执行本会话登记过的那条动作，不接受任何渠道回传的命令正文。"""
     with _PENDING_LOCK:
@@ -661,13 +807,13 @@ def on_choice(ctx, choice_id, accept=True):
     if time.time() - ts > PENDING_TTL:
         return []
     if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
-        logx.log_event("orchestrator_choice_cross_session_dropped", level="warning", message="[编排层] 丢弃跨会话的确认请求")
+        logx.log_event("orchestrator_choice", result="dropped", reason="cross_session", level="warning", message="[编排层] 丢弃跨会话的确认请求")
         return []
     if (sender or "") != (ctx.get("sender") or ""):
-        logx.log_event("orchestrator_choice_other_sender_dropped", level="warning", message="[编排层] 丢弃他人代点的确认请求")
+        logx.log_event("orchestrator_choice", result="dropped", reason="other_sender", level="warning", message="[编排层] 丢弃他人代点的确认请求")
         return []
     if (profile or "") != (ctx.get("profile") or ""):
-        logx.log_event("orchestrator_choice_cross_profile_dropped", level="warning", message="[编排层] 丢弃跨profile的确认请求")
+        logx.log_event("orchestrator_choice", result="dropped", reason="cross_profile", level="warning", message="[编排层] 丢弃跨profile的确认请求")
         return []
     # 走 match_command 而不是直接跑 shell：确认件不能绕过授权与渠道开关，
     # /sys 与 /sethome、/update、/status 共用一套入口
@@ -735,7 +881,7 @@ def _pending_undelivered(ctx):
     except FileNotFoundError:
         return 0
     except Exception as exc:
-        logx.log_event("orchestrator_undelivered_read_failed", level="error", message=f"[编排层] 读取未送达记录失败：{exc}")
+        logx.log_event("orchestrator_result", operation="undelivered_read", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 读取未送达记录失败：{exc}")
     return count
 
 
@@ -750,7 +896,7 @@ def _compact_undelivered():
             f.writelines(lines[-UNDELIVERED_KEEP:])
         os.chmod(UNDELIVERED_FILE, 0o600)   # 重写会把权限按 umask 重置，收紧回来
     except Exception as exc:
-        logx.log_event("orchestrator_undelivered_compact_failed", level="error", message=f"[编排层] 压缩未送达记录失败：{exc}")
+        logx.log_event("orchestrator_result", operation="undelivered_compact", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 压缩未送达记录失败：{exc}")
 
 
 def _record_undelivered(ctx, text):
@@ -778,7 +924,7 @@ def _record_undelivered(ctx, text):
             if _undelivered_writes % 500 == 0:
                 _compact_undelivered()
     except Exception as exc:
-        logx.log_event("orchestrator_undelivered_write_failed", level="error", message=f"[编排层] 未送达内容落盘失败：{exc}")
+        logx.log_event("orchestrator_result", operation="undelivered_write", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 未送达内容落盘失败：{exc}")
 
 
 # ---------------------------------------------------------------- 执行
@@ -855,7 +1001,7 @@ def _exec_shell(cmd, ctx):
                         if time.time() > deadline:
                             with lock:
                                 put_dropped += 1
-                            logx.log_event("orchestrator_push_queue_congested", level="error", message=f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节")
+                            logx.log_event("orchestrator_result", operation="push_queue", result="degraded", reason="congested", dropped_bytes=len(piece), level="error", message=f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节")
                             _record_undelivered(ctx, piece)
                             break
 
@@ -873,13 +1019,13 @@ def _exec_shell(cmd, ctx):
                 if attempt < PUSH_RETRY:
                     time.sleep(PUSH_RETRY_GAP)
                     continue
-                logx.log_event("orchestrator_progress_report_failed", level="error", message=f"[编排层] 进度回报失败（已重试）：{exc}")
+                logx.log_event("orchestrator_result", operation="progress_report", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 进度回报失败（已重试）：{exc}")
                 return False
             if res is not False:
                 return True
             if attempt < PUSH_RETRY:
                 time.sleep(PUSH_RETRY_GAP)
-        logx.log_event("orchestrator_progress_report_undelivered", level="error", message="[编排层] 进度回报失败（渠道返回未送达，已重试）")
+        logx.log_event("orchestrator_result", operation="progress_report", result="failed", reason="undelivered", level="error", message="[编排层] 进度回报失败（渠道返回未送达，已重试）")
         return False
 
     def pump():
@@ -974,10 +1120,10 @@ def _exec_shell(cmd, ctx):
         try:
             outq.put(None, timeout=1)
         except queue.Full:
-            logx.log_event("orchestrator_sender_sentinel_enqueue_failed", level="warning", message="[编排层] 结束哨兵未能入队，发送线程由进程退出回收")
+            logx.log_event("orchestrator_result", operation="sender_sentinel_enqueue", result="failed", reason="queue_full", level="warning", message="[编排层] 结束哨兵未能入队，发送线程由进程退出回收")
         sender.join(timeout=5)
         if sender.is_alive():
-            logx.log_event("orchestrator_sender_not_finished", level="warning", message="[编排层] 发送线程仍在收尾，后续消息可能与本轮交错")
+            logx.log_event("orchestrator_result", operation="sender_join", result="incomplete", reason="timeout", level="warning", message="[编排层] 发送线程仍在收尾，后续消息可能与本轮交错")
     return ""
 
 
