@@ -1,4 +1,5 @@
 """R8插件deb构建回归：目录校验、包元数据、安装路径与运行数据隔离。"""
+import glob
 import hashlib
 import json
 import os
@@ -127,18 +128,19 @@ if PACKAGING not in sys.path:
     sys.path.insert(0, PACKAGING)
 import upstream_plugin as UP
 
-plugin_list_path = os.path.join(PACKAGING, "plugins.json")
-entries = UP.load_plugins(plugin_list_path)
-ac = next((entry for entry in entries
-           if entry["name"] == "anti-cheating-assistant"), None)
-check("清单锁定anti-cheating-assistant上游Release与摘要",
-      ac is not None
-      and ac["repo"] == "jshdcn/anti-cheating-assistant"
-      and ac["tag"] == "v1.0.0"
-      and ac["asset"] == "anti-cheating-assistant-agent-plugins-1.0.0.zip"
-      and ac["sha256"] ==
-      "0fbfc539c06f042cc247922b4b2b5c0db940c21f1c7aa60ee547e40636b49785",
-      ac)
+source_path = os.path.join(PACKAGING, "plugins-source.json")
+with open(source_path, encoding="utf-8") as fh:
+    source_raw = json.load(fh)
+check("来源指针只指仓库与Release，不写死插件版本",
+      set(source_raw) == {"repo", "release"}
+      and source_raw["repo"] == "jshdcn/nopass-agent-plugins"
+      and source_raw["release"] == "plugins-latest", source_raw)
+source = UP.load_source(source_path)
+check("由来源指针推导插件清单与资产地址",
+      source["marketplace_url"] ==
+      "https://github.com/jshdcn/nopass-agent-plugins/releases/download/"
+      "plugins-latest/nopass-marketplace.json"
+      and source["asset_base"].endswith("/plugins-latest/"), source)
 
 upstream_zip = os.path.join(tmp, "upstream.zip")
 with zipfile.ZipFile(upstream_zip, "w") as zf:
@@ -224,16 +226,45 @@ cache_dir = os.path.join(tmp, "cache")
 os.makedirs(cache_dir, exist_ok=True)
 shutil.copyfile(demo_zip, os.path.join(
     cache_dir, "demo-agent-plugins-1.0.0.zip"))
-fake_list = os.path.join(tmp, "plugins.json")
-write(fake_list, json.dumps([{
-    "name": "demo",
-    "repo": "example/demo",
-    "tag": "v1.0.0",
-    "asset": "demo-agent-plugins-1.0.0.zip",
-    "sha256": demo_sha,
-}]))
+
+
+def marketplace(name, version, asset=None, sha=None):
+    return {
+        "schema": UP.MARKETPLACE_SCHEMA,
+        "name": "jshdcn-plugins",
+        "owner": {"name": "韩冬"},
+        "generated_at": "2027-01-02T09:00:00Z",
+        "source": {"repo": "jshdcn/nopass-agent-plugins",
+                   "commit": "abcdef1234567890"},
+        "plugins": [{
+            "name": name,
+            "version": version,
+            "asset": asset or f"{name}-agent-plugins-{version}.zip",
+            "sha256": sha or demo_sha,
+        }],
+    }
+
+
+manifest_dir = os.path.join(tmp, "manifest")
+demo_market = os.path.join(manifest_dir, "marketplace.json")
+write(demo_market, json.dumps(marketplace("demo", "1.0.0")))
+
+no_sha_market = os.path.join(manifest_dir, "marketplace-nosha.json")
+no_sha = marketplace("demo", "1.0.0")
+del no_sha["plugins"][0]["sha256"]
+write(no_sha_market, json.dumps(no_sha))
+
+wrongver_market = os.path.join(manifest_dir, "marketplace-wrongver.json")
+write(wrongver_market, json.dumps(marketplace("demo", "2.0.0")))
+shutil.copyfile(demo_zip, os.path.join(
+    cache_dir, "demo-agent-plugins-2.0.0.zip"))
+
+broken_market = os.path.join(manifest_dir, "marketplace-broken.json")
+write(broken_market, json.dumps(marketplace("demo", "1.0.0", sha="0" * 64)))
+
 recipe_out2 = os.path.join(tmp, "orchestrated-out")
-env = dict(os.environ, NOPASS_PLUGIN_LIST=fake_list,
+env = dict(os.environ,
+           NOPASS_PLUGIN_MARKETPLACE=demo_market,
            NOPASS_PLUGIN_CACHE_DIR=cache_dir,
            NOPASS_OUT=recipe_out2, NOPASS_VER="9.9.9-2")
 code = (
@@ -249,9 +280,83 @@ r6 = subprocess.run([sys.executable, "-c", code], env=env,
                     capture_output=True, text=True)
 demo_deb = os.path.join(
     recipe_out2, "nopass-agent-plugin-demo_9.9.9-2_all.deb")
-check("build_debs按清单构建并传入主包版本",
+check("build_debs按插件清单构建并传入主包版本",
       r6.returncode == 0 and os.path.isfile(demo_deb)
       and demo_deb in r6.stdout, r6.stdout + r6.stderr)
+
+manifest_path = os.path.join(recipe_out2, "plugins.manifest.json")
+manifest_data = {}
+if os.path.isfile(manifest_path):
+    with open(manifest_path, encoding="utf-8") as fh:
+        manifest_data = json.load(fh)
+demo_record = next((item for item in manifest_data.get("plugins", [])
+                    if item.get("name") == "demo"), None)
+check("实产清单记录上游实际版本与产物摘要",
+      demo_record is not None
+      and demo_record.get("version") == "1.0.0"
+      and demo_record.get("deb") == os.path.basename(demo_deb)
+      and len(demo_record.get("deb_sha256") or "") == 64
+      and demo_record.get("upstream_sha256") == demo_sha
+      and manifest_data.get("marketplace", {}).get("name") == "jshdcn-plugins",
+      manifest_data)
+
+
+def run_build(extra_env, out_dir):
+    env_local = dict(env, NOPASS_OUT=out_dir, **extra_env)
+    proc = subprocess.run(
+        [sys.executable, os.path.join(PACKAGING, "build_debs.py")],
+        env=env_local, capture_output=True, text=True)
+    pkgs = sorted(glob.glob(os.path.join(out_dir, "*.deb")))
+    return proc, pkgs
+
+
+# 插件先于主体构建：插件失败即中止，主体与连接器包都不产出
+proc, pkgs = run_build(
+    {"NOPASS_PLUGIN_MARKETPLACE": broken_market},
+    os.path.join(tmp, "broken-out"))
+check("摘要不符时中止且不产出任何包",
+      proc.returncode != 0 and not pkgs
+      and "已中止，未构建主体与连接器包" in (proc.stdout + proc.stderr),
+      proc.stdout[-400:] + proc.stderr[-400:] + str(pkgs))
+
+proc, pkgs = run_build(
+    {"NOPASS_PLUGIN_MARKETPLACE": wrongver_market},
+    os.path.join(tmp, "mismatch-out"))
+check("清单版本与zip内版本不一致即中止",
+      proc.returncode != 0 and not pkgs
+      and "版本与市场清单不符" in (proc.stdout + proc.stderr),
+      proc.stdout[-400:] + proc.stderr[-400:])
+
+proc, pkgs = run_build(
+    {"NOPASS_PLUGIN_MARKETPLACE": no_sha_market},
+    os.path.join(tmp, "nosha-out"))
+check("清单条目缺sha256时中止",
+      proc.returncode != 0 and not pkgs
+      and "缺少sha256" in (proc.stdout + proc.stderr),
+      proc.stdout[-400:] + proc.stderr[-400:])
+
+# 主体包内嵌本次实产插件清单
+main_env = dict(env, NOPASS_SRC=os.path.join(ROOT, "src"))
+code_main = (
+    "import shutil, sys\n"
+    f"sys.path.insert(0, {PACKAGING!r})\n"
+    "import build_debs\n"
+    "try:\n"
+    "    build_debs.build_plugins()\n"
+    "    build_debs.build(build_debs.JOBS[0])\n"
+    "finally:\n"
+    "    shutil.rmtree(build_debs.WORK, ignore_errors=True)\n"
+)
+r8 = subprocess.run([sys.executable, "-c", code_main], env=main_env,
+                    capture_output=True, text=True)
+main_deb = os.path.join(
+    recipe_out2, "python3-nopass-agent_9.9.9-2_all.deb")
+listing = subprocess.run(["dpkg-deb", "-c", main_deb],
+                         capture_output=True, text=True).stdout \
+    if os.path.isfile(main_deb) else ""
+check("主体包内嵌插件实产清单",
+      r8.returncode == 0 and "plugins.manifest.json" in listing,
+      r8.stdout[-400:] + r8.stderr[-400:])
 
 print(f"\n通过 {ok} 项，失败 {len(bad)} 项")
 if bad:
