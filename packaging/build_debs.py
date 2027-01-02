@@ -177,7 +177,7 @@ JOBS = [
         "deps": ("python3-nopass-agent (= {ver}), python3-aiohttp, "
                  "python3-websockets, python3-requests, python3-dotenv"),
         "desc": "DingTalk Stream / HTTP callback adapter (vendored dingtalk_stream)",
-        "files": ["dingtalk_stream_server.py", "dingtalk_webhook.py"],
+        "files": ["dingtalk_stream_server.py", "dingtalk_webhook.py", "dingtalk_crypto.py"],
         "units": {"nopass-agent-dingtalk.service": UNIT_TEMPLATE.format(
             desc="DingTalk Stream bot", opt=OPT, script="dingtalk_stream_server.py")},
         "vendor": ["dingtalk_stream"],

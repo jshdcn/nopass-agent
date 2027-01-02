@@ -148,6 +148,10 @@ Hooks排在后续版本。
   `webhook` 模式走 `/dingtalk`，用 `DINGTALK_SIGN_SECRET`（未配置时退回
   `DINGTALK_CLIENT_SECRET`）按钉钉官方 `HMAC-SHA256(timestamp + "\n" + appSecret)` 验签；
   内部监听 `DINGTALK_WEBHOOK_HOST`:`DINGTALK_WEBHOOK_PORT`（默认 `127.0.0.1:9003`）。
+  同一路径还接收钉钉**事件订阅**回调：请求体为 `{"encrypt": ...}` 时按
+  `msg_signature` + `DINGTALK_TOKEN` + `DINGTALK_AES_KEY` 验签解密，并回加密的
+  `success`；`owner_key` 默认用 `DINGTALK_CLIENT_ID`（应用级事件），企业级事件可用
+  `DINGTALK_EVENT_OWNER` 覆盖。两类回调协议不同，按请求体是否含 `encrypt` 分流。
   HTTP 回复与进度走现有 `deliver` 单聊接口。
 - **企微双模式**：`WECOM_MODE` 必填，取 `webhook`（HTTP 回调）/ `ws`（长连接）/ `both`；
   未设置或取值无法识别时连接器拒绝启动，`receive` 不注册 `/wecom`。
