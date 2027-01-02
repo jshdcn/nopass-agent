@@ -91,6 +91,71 @@ jobs:
                   actual = json.load(fh)["version"]
               assert actual == ver, (name, ver, actual)
               print("清单版本与实际安装一致:", name, ver)
+          import importlib
+          import importlib.machinery
+
+          def _ext_files(site_dir):
+              """收集 site-packages 下属于 Python 扩展的 .so，映射为模块名。"""
+              found = []
+              for dirpath, _dirs, files in os.walk(site_dir):
+                  if "__pycache__" in dirpath:
+                      continue
+                  for fname in sorted(files):
+                      if not fname.endswith(".so"):
+                          continue
+                      stem = fname.split(".")[0]
+                      if not stem.isidentifier():
+                          continue
+                      rel_dir = os.path.relpath(dirpath, site_dir)
+                      parts = [] if rel_dir == "." else rel_dir.split(os.sep)
+                      mod = ".".join(parts + [stem])
+                      found.append((mod, os.path.join(dirpath, fname)))
+              return sorted(found)
+
+          ext_suffixes = tuple(importlib.machinery.EXTENSION_SUFFIXES)
+          for path in plugin_dirs:
+              pname = os.path.basename(path)
+              sp = os.path.join(path, "site-packages")
+              if not os.path.isdir(sp):
+                  print("无二进制依赖目录，跳过依赖导入自检:", pname)
+                  continue
+              exts = _ext_files(sp)
+              if not exts:
+                  print("site-packages 内无二进制扩展，跳过导入自检:", pname)
+                  continue
+              saved_modules = dict(sys.modules)
+              top_names = {mod.split(".")[0] for mod, _so in exts}
+              try:
+                  sys.path.insert(0, sp)
+                  for key in list(sys.modules):
+                      if key.split(".")[0] in top_names:
+                          del sys.modules[key]
+                  importlib.invalidate_caches()
+                  for mod, so_file in exts:
+                      fname = os.path.basename(so_file)
+                      suffix_part = fname[len(mod.rsplit(".", 1)[-1]):]
+                      if suffix_part not in ext_suffixes:
+                          raise AssertionError(
+                              f"插件扩展 ABI/平台后缀不匹配 plugin={pname} "
+                              f"so={fname} 当前解释器支持 {list(ext_suffixes)}")
+                      try:
+                          imported = importlib.import_module(mod)
+                      except Exception as exc:
+                          raise AssertionError(
+                              f"插件依赖导入失败 plugin={pname} module={mod} "
+                              f"so={fname}: {exc!r}") from exc
+                      got_file = os.path.realpath(getattr(imported, "__file__", "") or "")
+                      if got_file != os.path.realpath(so_file):
+                          raise AssertionError(
+                              f"插件扩展未从包内加载 plugin={pname} module={mod} "
+                              f"期望={so_file} 实际={got_file}")
+              finally:
+                  if sp in sys.path:
+                      sys.path.remove(sp)
+                  sys.modules.clear()
+                  sys.modules.update(saved_modules)
+                  importlib.invalidate_caches()
+              print(f"插件二进制依赖导入自检通过: {pname} ({len(exts)} 个 .so)")
           print("import 自检通过")
           PY
           command -v nopass-run
