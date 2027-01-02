@@ -64,6 +64,12 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
   `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`，省略`cwd`时默认插件根目录。
 - 运行态：插件工具与技能按profile的`AGENT_PLUGINS`过滤；单个插件、技能、MCP服务或
   工具故障只跳过该项，不影响其它组件；`/status`显示加载状态与问题计数。
+- 工具回执 prompt 续跑（按 profile 的`AGENT_PROMPT_LOOP`开启，默认关）：无模型的
+  MCP 服务只做材料校验、拼下一轮节点 prompt，宿主替它跑模型——工具回执是
+  `{"ok":false,"missing":[关卡…],"prompt":"下一关节点 prompt"}`时，宿主把 prompt
+  （拼上最近 6 条对话上下文）交给模型产出 JSON，以`missing[0]`为键回填进入参
+  `materials` 再调同一工具，直到放行或轮数上限。节点 prompt 不落会话历史，只留一条
+  最终回执（含`prompt_loop`：轮数、最后一关产出、攒到的材料、停在哪一步）。
 - 打包：系统级插件打成独立deb放`/opt/nopass-agent/plugins/<name>/`，管理员可选安装，
   也可由`/update`只升级本机已安装的插件。
 
@@ -71,7 +77,8 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
 
 - Hooks：只解析和校验`hooks.json`，不执行其中handler；`SessionStart`、`UserPromptSubmit`、
   `PreToolUse`、`PostToolUse`、`Stop`事件尚未对插件开放。
-- MCP resources/prompts：只接入MCP tools，不接入resources与prompts。
+- MCP resources/prompts：仍不接入 MCP 的`resources`与`prompts/get`协议，只接入 tools；
+  服务端想给下一轮指令时走工具回执里的`prompt`字段（见上一节）。
 
 因此本版本支持“Agent Skills+MCP Server”类插件，不宣称完整实现Agent Plugins 1.1；
 Hooks排在后续版本。
@@ -113,6 +120,20 @@ Hooks排在后续版本。
 - `AGENT_PLUGINS` 按 profile 控制插件可见性（逗号或空格分隔，如
   `anti-cheating-assistant`），默认空=不启用任何插件；写 `*` 表示全部已安装插件。
   配置后只注入列表内插件的技能索引和MCP工具，`use_skill` 也不能激活未启用插件的技能。
+- `AGENT_PROMPT_LOOP` 按 profile 开启工具回执 prompt 续跑（`1`/`true`/`yes`/`on`），
+  默认空=关。开启后，工具回执只要是`{"ok":false,"missing":[…],"prompt":"…"}`这一形态，
+  宿主就替无模型的 MCP 服务跑节点：节点 prompt 拼上最近 6 条对话（`prompt_loop`不读
+  system/tool 消息）、单条截断 4000 字，交模型产出 JSON；模型回复先按整体、再按
+  去代码块、最后按首尾括号顺序解析，对象和数组都认。产出的 JSON 以`missing[0]`为键
+  回填进入参`materials`（沿用模型这次给的其他入参），再调同一工具，直到工具放行、
+  轮数用尽或失败。材料形状按工具`inputSchema`对齐：该关声明`string`或`array`、模型
+  却多包了一层单键对象时取内层（如 solution 关的`{"output":"…"}`只交字符串），schema
+  没声明就原样交，不替工具猜。`AGENT_PROMPT_LOOP_MAX` 改单次续跑轮数（默认 4，最多 6）；
+  它与工具回环的 6 轮分开计。模型输出不是合法 JSON（同一关重问 1 次仍不行）、工具报错、
+  模型自报`is_ai_complete=0`并给了`follow_up_question`时立刻停：回执如实标
+  `prompt_loop.stopped`（`json_invalid` / `tool_error` / `follow_up` / `round_limit` /
+  `llm_error`），把现状与`prompt_loop.materials`交回外层模型，不替工具改`ok`、也不
+  假装跑通。节点 prompt 与中间产出不进会话历史，只落一条最终回执。
 - 系统提示词分段自动生成：基础人设为通用聊天助手；只有配置了 `AGENT_TOOLS` 或启用了
   插件工具才追加工具说明，只有 `AGENT_ALLOW_SHELL=true` 才追加 `/sys` 通道说明，
   没有对应权限就不出现。
@@ -394,6 +415,8 @@ unit 是 `Restart=always`，会按 `RestartSec=5` 持续重拉，`journalctl -u 
 - 工具回环统一由 `_run_tool_loop` 驱动，`respond` 与 `push` 共用：最多 6 轮（前 5 轮
   允许工具、最后 1 轮关闭 `tools` 保证产摘要）；请求体带 `parallel_tool_calls:false`，本地仍只执行首个 call、其余补
   `role="tool"` 回执；回灌前全局清理悬空 `tool_calls` 与孤儿 `tool`，只保留标准字段。
+  工具回执命中向导契约时，宿主在这一次 call 内另跑`AGENT_PROMPT_LOOP`续跑（默认 4 轮、
+  最多 6 轮），这几次节点调用不计入上面的 6 轮。
 - 定时任务交给系统 cron，不自造调度器。一个任务 = 两个文件：
   `/etc/cron.d/nopass-agent-<名>`（一行调度，比用户 crontab 多一个 user 字段）
   和 `/var/lib/nopass-agent/jobs/<名>.txt`（提示词）。执行器
