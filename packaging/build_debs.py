@@ -44,7 +44,7 @@ import urllib.request
 import zipfile
 
 # 当前上游基线版本；同一个上游重打（打包修复、上游未变）时只增修订号。
-BASE_VER = "0.3.0"
+BASE_VER = "0.3.1"
 
 
 def _git_shortsha():
@@ -132,13 +132,23 @@ Wants=network-online.target
 [Service]
 User=ubuntu
 WorkingDirectory={opt}
-ExecStart=/usr/bin/python3 {script}
+{condition}ExecStart=/usr/bin/python3 {script}
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 """
+
+
+def _gate(channel):
+    """MODE=webhook 时让 systemd 跳过常驻连接器进程。
+
+    ExecCondition 需要 systemd 243+（1-254 视为条件不满足，unit 记为
+    conditioned 而非 failed，不会触发 Restart）。
+    """
+    return (f"ExecCondition=/usr/bin/python3 {OPT}/connector_gate.py "
+            f"{channel}\n")
 
 JOBS = [
     {
@@ -149,9 +159,10 @@ JOBS = [
                   "endpoints.py", "receive.py", "logx.py",
                   "orchestrator.py", "dedup.py", "agent_plugins.py", "tool_registry.py",
                   "mcp_client.py", "agent_skills.py", "plugin_runtime.py",
-                  "profile_memory.py"],
+                  "profile_memory.py", "webhook_adapter.py", "connector_gate.py"],
         "units": {"nopass-agent-receive.service": UNIT_TEMPLATE.format(
-            desc="Unified HTTP ingress", opt=OPT, script="receive.py")},
+            desc="Unified HTTP ingress", opt=OPT, script="receive.py",
+            condition="")},
         "examples": True,
         "bins": {"/usr/bin/nopass-run": (
             "#!/usr/bin/python3\n"
@@ -169,7 +180,8 @@ JOBS = [
         "desc": "WeCom AIBot long-connection / HTTP callback adapter (vendored aibot)",
         "files": ["wecom_aibot_server.py", "wecom_card.py", "wecom_webhook.py"],
         "units": {"nopass-agent.service": UNIT_TEMPLATE.format(
-            desc="WeCom aibot long connection", opt=OPT, script="wecom_aibot_server.py")},
+            desc="WeCom aibot long connection", opt=OPT, script="wecom_aibot_server.py",
+            condition=_gate("wecom"))},
         "vendor": ["wecom_aibot"],
     },
     {
@@ -179,7 +191,8 @@ JOBS = [
         "desc": "DingTalk Stream / HTTP callback adapter (vendored dingtalk_stream)",
         "files": ["dingtalk_stream_server.py", "dingtalk_webhook.py"],
         "units": {"nopass-agent-dingtalk.service": UNIT_TEMPLATE.format(
-            desc="DingTalk Stream bot", opt=OPT, script="dingtalk_stream_server.py")},
+            desc="DingTalk Stream bot", opt=OPT, script="dingtalk_stream_server.py",
+            condition=_gate("dingtalk"))},
         "vendor": ["dingtalk_stream"],
     },
     {
@@ -191,7 +204,8 @@ JOBS = [
         "desc": "Feishu connector (WebSocket / Webhook, vendored lark_oapi)",
         "files": ["feishu_ws_server.py", "feishu_card.py", "feishu_webhook.py"],
         "units": {"nopass-agent-feishu.service": UNIT_TEMPLATE.format(
-            desc="Feishu long connection", opt=OPT, script="feishu_ws_server.py")},
+            desc="Feishu long connection", opt=OPT, script="feishu_ws_server.py",
+            condition=_gate("feishu"))},
         "vendor": ["lark_oapi"],
         # lark_oapi/core/utils/decryptor.py 硬写 from Crypto.Cipher import AES，
         # 而 Debian/Ubuntu 的 python3-pycryptodome 只提供 Cryptodome 命名空间。
@@ -206,7 +220,7 @@ JOBS = [
         "files": ["wechat_service_server.py", "wxcrypto.py"],
         "units": {"nopass-agent-wechat-service.service": UNIT_TEMPLATE.format(
             desc="WeChat service account webhook", opt=OPT,
-            script="wechat_service_server.py")},
+            script="wechat_service_server.py", condition="")},
     },
 ]
 

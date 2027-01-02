@@ -14,7 +14,9 @@ Ubuntu 驻机管家。目标是服务好一台固定的 Ubuntu 服务器（EC2 t
    聊天通道本身不直接执行，模型也不输出斜杠命令文本。
 3. **传输方式由运维显式声明**：飞书 `/lark`、钉钉 `/dingtalk`、企微 `/wecom` 三条回调统一经主体
    `receive` 入口收口（默认监听
-   `127.0.0.1:9000`，`NOPASS_RECEIVE_HOST` / `NOPASS_RECEIVE_PORT`），按路径转发到各连接器本机端口。
+   `127.0.0.1:9000`，`NOPASS_RECEIVE_HOST` / `NOPASS_RECEIVE_PORT`），按渠道 MODE 分流：
+   声明 `webhook` 时由 `receive` 进程内直接调用该渠道的验签模块并派发事件，连接器不常驻、不占本机端口；
+   声明 `ws` / `stream` / `both` 才启动连接器进程，`both` 时 `receive` 把请求转发到连接器本机端口。
    代码不内置默认模式：连接器未声明对应的 `*_MODE` 时拒绝启动，`receive` 也不注册该路径（返回 404），
    避免静默替运维选一种传输方式。
    微信服务号固定走 `/wechat`（安全模式验签 + 加解密），秒回 `success`，回复走客服消息接口；
@@ -312,6 +314,13 @@ git tag v0.1.0-2 && git push origin v0.1.0-2
 缺值或取值无法识别时，对应连接器拒绝启动，`receive` 也不注册它的回调路径（返回 404）；
 unit 是 `Restart=always`，会按 `RestartSec=5` 持续重拉，`journalctl -u <unit>` 里能看到
 `*_runtime_invalid` 事件。这属于配置缺失而非升级失败，补齐 env 后重启对应 unit 即可。
+
+**0.3.1 起的行为变化**：声明 `webhook` 的渠道，其连接器 unit 加了
+`ExecCondition=/usr/bin/python3 /opt/nopass-agent/connector_gate.py <channel>`，条件不满足时
+systemd 直接跳过启动，`systemctl status <unit>` 显示 `condition failed` 且没有进程，这不是故障。
+回调由主体 `receive` 进程内验签并派发，四个连接器端口（9001–9004）里，`webhook` 渠道不再监听。
+`both` 与 `ws` / `stream` 不受影响。切换成 `ws` / `stream` / `both` 后 `systemctl restart <unit>` 即可恢复常驻。
+该条件需要 systemd 243 及以上（Ubuntu 20.04 / Debian 11 起满足）。
 
 `/update` 按公共 env `/etc/nopass-agent/env` 的 `UPDATE_CHANNEL` 选择通道，默认 `release`：
 

@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import logx
+import webhook_adapter
 
 MAX_BODY = 2 * 1024 * 1024
 ENV_PATH = "/etc/nopass-agent/env"
@@ -348,6 +349,30 @@ def build_upstreams():
     return upstreams
 
 
+def build_targets():
+    """按渠道 MODE 决定接手方式，返回 (本机转发地址, 进程内接手渠道集合)。
+
+    - MODE=webhook 且验签模块已安装：进程内接手，不占用本机端口；
+    - MODE=both 或长连接：仍转发给常驻连接器进程；
+    - 没有 MODE 语义的渠道（微信服务号）：保持转发，行为不变。
+    """
+    upstreams = {}
+    inline = set()
+    for connector, spec in UPSTREAM_CONFIG.items():
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              spec["script"])
+        if not os.path.isfile(script):
+            continue
+        if webhook_adapter.inline_enabled(connector):
+            inline.add(connector)
+            continue
+        if not connector_http_enabled(connector):
+            continue
+        host = _env(spec["host_env"], "127.0.0.1") or "127.0.0.1"
+        upstreams[connector] = (host, _upstream_port(spec))
+    return upstreams, inline
+
+
 class LocalConnectorManager:
     """把统一入口收到的原始请求原样转给本机连接器进程。"""
 
@@ -403,6 +428,33 @@ class LocalConnectorManager:
             conn.close()
 
 
+class HybridManager:
+    """按渠道分流：MODE=webhook 走宿主进程内适配，其余仍转发给常驻连接器进程。
+
+    inline 渠道的验签与事件处理都在本进程完成，连接器不需要常驻；
+    转发渠道保持 0.3.0 行为，把原始请求原样交给本机连接器端口。
+    """
+
+    def __init__(self, upstreams, inline=None):
+        self.forwarder = LocalConnectorManager(upstreams)
+        self.inline = set(inline or ())
+
+    def names(self):
+        return sorted(set(self.forwarder.names()) | self.inline)
+
+    def target_of(self, connector):
+        return "inline" if connector in self.inline else "forward"
+
+    def verify_inbound(self, connector, request):
+        if connector in self.inline:
+            return webhook_adapter.verify(connector, request)
+        return self.forwarder.verify_inbound(connector, request)
+
+    def dispatch(self, connector, event):
+        if connector in self.inline:
+            webhook_adapter.dispatch(connector, event)
+
+
 def main():
     try:
         from dotenv import load_dotenv
@@ -421,16 +473,17 @@ def main():
                        message="NOPASS_RECEIVE_PORT 不是合法端口。")
         return 1
     try:
-        upstreams = build_upstreams()
+        upstreams, inline = build_targets()
     except ValueError as exc:
         logx.log_event("service_config", component="receive", result="invalid", reason="upstream_config_invalid", level="error",
                        message=str(exc))
         return 1
-    manager = LocalConnectorManager(upstreams)
+    manager = HybridManager(upstreams, inline)
     routes = filter_routes(parse_routes(), manager)
-    server = make_server((host, port), manager, lambda *_: None, routes)
+    server = make_server((host, port), manager, manager.dispatch, routes)
     logx.log_event("service_lifecycle", component="receive", transport="http", state="started",
-                   message=f"统一 HTTP 入站启动 {host}:{port} routes={routes}")
+                   message=f"统一 HTTP 入站启动 {host}:{port} routes={routes} "
+                           f"inline={sorted(inline)}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -126,6 +126,7 @@ jobs:
           python3 tests/test_wechat_auto_profile.py
           python3 tests/test_profile_memory.py
           python3 tests/test_http_backport.py
+          python3 tests/test_webhook_inline.py
 
       - name: 校验上游载荷已就位
         run: |
