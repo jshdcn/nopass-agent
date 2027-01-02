@@ -414,10 +414,11 @@ check("主包含 receive.py 与 receive unit，且不含已删除的 response_ur
       "receive.py" in core["files"]
       and "wecom_response_urls.py" not in core["files"]
       and "nopass-agent-receive.service" in core["units"], core)
-check("钉钉包含 webhook 模块；企微包含 webhook 与卡片模块",
-      "dingtalk_webhook.py" in next(
+check("钉钉包含 webhook 与 crypto 模块；企微包含 webhook 与卡片模块",
+      all(f in next(
           j for j in bd.JOBS
           if j["name"] == "python3-nopass-agent-connector-dingtalk")["files"]
+          for f in ("dingtalk_webhook.py", "dingtalk_crypto.py"))
       and next(
           j for j in bd.JOBS
           if j["name"] == "python3-nopass-agent-connector-wecom")["files"]

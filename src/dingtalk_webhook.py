@@ -10,6 +10,8 @@ import json
 import os
 import time
 
+import dingtalk_crypto
+
 CHANNEL = "钉钉"
 CHANNEL_KEY = "dingtalk"
 
@@ -20,6 +22,14 @@ def _env(key, default=""):
 
 def _sign_secret():
     return _env("DINGTALK_SIGN_SECRET") or _env("DINGTALK_CLIENT_SECRET")
+
+
+def _query_one(query, key):
+    """parse_qs 的值是列表，取第一个非空项。"""
+    val = (query or {}).get(key)
+    if isinstance(val, (list, tuple)):
+        val = val[0] if val else ""
+    return str(val or "").strip()
 
 
 def sign(timestamp, secret):
@@ -61,6 +71,53 @@ def _sender(data):
     return f"{corp_id}:{staff_id}", staff_id
 
 
+def _event_crypto():
+    """事件订阅的三件套：签名 token、加密 aes_key、owner_key。"""
+    token = _env("DINGTALK_TOKEN")
+    aes_key = _env("DINGTALK_AES_KEY")
+    # 应用级事件推送的 owner_key 是应用 AppKey；企业级才是 CorpId，可显式覆盖。
+    owner_key = _env("DINGTALK_EVENT_OWNER") or _env("DINGTALK_CLIENT_ID")
+    return token, aes_key, owner_key
+
+
+def _verify_event_callback(args, data):
+    """事件订阅回调：query 带 msg_signature/timestamp/nonce，体是 {"encrypt": ...}。
+
+    与机器人消息回调不是一套协议，所以必须在 timestamp+sign 验签之前分流。
+    URL 校验（EventType=check_url）和普通事件都要回加密的 success。
+    """
+    token, aes_key, owner_key = _event_crypto()
+    if not (token and aes_key):
+        return {"status": 500, "body": "event crypto not configured", "events": []}
+    query = args.get("query") or {}
+    msg_signature = _query_one(query, "msg_signature") or _query_one(query, "signature")
+    timestamp = _query_one(query, "timestamp")
+    nonce = _query_one(query, "nonce")
+    encrypt_text = str(data.get("encrypt") or "").strip()
+    if not (msg_signature and timestamp and nonce and encrypt_text):
+        return {"status": 400, "body": "missing event signature", "events": []}
+    if not dingtalk_crypto.verify_signature(
+            token, timestamp, nonce, encrypt_text, msg_signature):
+        return {"status": 403, "body": "forbidden", "events": []}
+    try:
+        plain = dingtalk_crypto.decrypt(aes_key, encrypt_text, owner_key)
+    except ValueError as exc:
+        return {"status": 400, "body": f"decrypt failed: {exc}", "events": []}
+    try:
+        payload = json.loads(plain)
+    except Exception:
+        payload = {}
+    event_type = str((payload if isinstance(payload, dict) else {}).get("EventType") or "")
+    reply = dingtalk_crypto.encrypted_reply(token, aes_key, owner_key)
+    return {
+        "status": 200,
+        "headers": {"Content-Type": "application/json; charset=utf-8"},
+        "body": json.dumps(reply, ensure_ascii=False),
+        "events": [],
+        "event_type": event_type,
+    }
+
+
 def verify_inbound(args, secret=None):
     trace_id = str(args.get("trace_id") or "").strip()
     if not trace_id:
@@ -76,9 +133,6 @@ def verify_inbound(args, secret=None):
     if method != "POST":
         return {"status": 405, "body": "method not allowed", "events": []}
     headers = args.get("headers") or {}
-    endpoint_secret = _sign_secret() if secret is None else str(secret)
-    if not verify_signature(headers, endpoint_secret):
-        return {"status": 403, "body": "forbidden", "events": []}
     try:
         raw = base64.b64decode(args.get("body_b64") or "")
         data = json.loads(raw.decode("utf-8"))
@@ -86,9 +140,12 @@ def verify_inbound(args, secret=None):
         return {"status": 400, "body": "bad json", "events": []}
     if not isinstance(data, dict):
         return {"status": 400, "body": "bad json", "events": []}
+    # 事件订阅是加密体，签名在 query 里；机器人消息是明文体，签名在 header 里。
     if "encrypt" in data:
-        return {"status": 400, "body": "encrypted callback not supported",
-                "events": []}
+        return _verify_event_callback(args, data)
+    endpoint_secret = _sign_secret() if secret is None else str(secret)
+    if not verify_signature(headers, endpoint_secret):
+        return {"status": 403, "body": "forbidden", "events": []}
 
     bot_id = str(data.get("robotCode") or "").strip()
     msg_type = str(data.get("msgtype") or data.get("msgType") or "")
