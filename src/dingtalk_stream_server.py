@@ -245,12 +245,6 @@ def main():
         return 1
 
     cfg = load_config()
-    try:
-        from plugin_runtime import start_plugin_runtime
-        start_plugin_runtime()
-    except Exception as exc:
-        logx.log_event("plugin_init_failed", level="warning", message=f"[插件] 初始化失败：{exc}")
-
     need_stream = mode in ("stream", "both")
     need_webhook = mode in ("webhook", "both")
 
