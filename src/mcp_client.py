@@ -344,7 +344,7 @@ class StdioTransport:
                 try:
                     message = json.loads(line)
                 except ValueError:
-                    logx.log_event("mcp_stdio_invalid_json", level="warning",
+                    logx.log_event("mcp_transport", transport="stdio", stage="parse", result="ignored", reason="invalid_json", level="warning",
                                    message=f"忽略MCP stdio服务输出的非法JSON行：{str(line)[:200]}")
                     continue
                 if not isinstance(message, dict):
@@ -359,7 +359,7 @@ class StdioTransport:
                             pass
                 # 通知和被禁止的server->client请求在此忽略
         except Exception as exc:
-            logx.log_event("mcp_stdio_reader_exception", level="debug",
+            logx.log_event("mcp_transport", transport="stdio", stage="reader", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="debug",
                            message=f"MCP stdio读取线程异常：{exc}")
             error = f"MCP stdio服务读取失败：{exc}"
         else:
@@ -426,7 +426,7 @@ class StdioTransport:
         try:
             self._write(message)
         except MCPTransportError:
-            logx.log_event("mcp_stdio_notify_failed", level="debug",
+            logx.log_event("mcp_transport", transport="stdio", stage="notify", result="failed", level="debug",
                            message="MCP stdio通知发送失败")
 
     def restart(self):
@@ -530,7 +530,7 @@ class StreamableHTTPTransport:
             try:
                 message = json.loads(raw)
             except ValueError:
-                logx.log_event("mcp_sse_invalid_json", level="warning",
+                logx.log_event("mcp_transport", transport="sse", stage="parse", result="ignored", reason="invalid_json", level="warning",
                                message=f"忽略MCP SSE里的非法JSON事件：{str(raw)[:200]}")
                 return
             if not isinstance(message, dict):
@@ -766,12 +766,12 @@ class MCPClient:
                 if isinstance(raw, dict):
                     name = str(raw.get("name") or "")
                 msg = f"{self.server_name}跳过无效工具{name or '<未知>'}：{exc}"
-                logx.log_event("mcp_tool_invalid_skipped", level="warning", message=msg)
+                logx.log_event("mcp_tool_registry", result="skipped", reason="invalid", level="warning", message=msg)
                 self.issues.append(msg)
                 continue
             if tool.name in tools:
                 msg = f"{self.server_name}跳过重复工具名：{tool.name}"
-                logx.log_event("mcp_tool_duplicate_skipped", level="warning", message=msg)
+                logx.log_event("mcp_tool_registry", result="skipped", reason="duplicate", level="warning", message=msg)
                 self.issues.append(msg)
                 continue
             tools[tool.name] = tool

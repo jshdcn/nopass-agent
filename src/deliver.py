@@ -266,11 +266,11 @@ if __name__ == "__main__":
     if not logx.current_trace_id():
         logx.bind_trace(logx.new_trace_id())
     if len(sys.argv) < 4:
-        logx.log_event("deliver_usage", level="error",
+        logx.log_event("cli_deliver", result="usage_error", level="error",
                        message="用法: deliver.py <渠道> <会话ID> <文本>")
         raise SystemExit(2)
     bot_id = sys.argv[4] if len(sys.argv) > 4 else None
     ok, detail = deliver(sys.argv[1], sys.argv[2], sys.argv[3], bot_id)
-    logx.log_event("deliver_result", level="info" if ok else "error",
+    logx.log_event("cli_deliver", result=("ok" if ok else "failed"), channel=sys.argv[1], level="info" if ok else "error",
                    message=("成功" if ok else f"失败：{detail}"))
     raise SystemExit(0 if ok else 1)

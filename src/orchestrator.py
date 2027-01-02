@@ -196,10 +196,10 @@ def _open_store():
         for method in ("append", "history"):
             if not callable(getattr(impl, method, None)):
                 raise TypeError(f"缺少方法 {method}()")
-        logx.log_event("orchestrator_store_mounted", message=f"[编排层] 已挂载存储：{name}")
+        logx.log_event("orchestrator_component", component="store", result="mounted", store=name, message=f"[编排层] 已挂载存储：{name}")
         return impl
     except Exception as exc:
-        logx.log_event("orchestrator_store_fallback", level="warning", message=f"[编排层] 存储 {name} 不可用，回退内存：{exc}")
+        logx.log_event("orchestrator_component", component="store", result="fallback", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[编排层] 存储 {name} 不可用，回退内存：{exc}")
         return MemoryStore()
 
 
@@ -217,9 +217,9 @@ def extension():
         if name:
             try:
                 _EXT = __import__(name, fromlist=["handle"])
-                logx.log_event("orchestrator_extension_mounted", message=f"[编排层] 已挂载扩展：{name}")
+                logx.log_event("orchestrator_component", component="extension", result="mounted", extension=name, message=f"[编排层] 已挂载扩展：{name}")
             except Exception as exc:
-                logx.log_event("orchestrator_extension_fallback", level="warning", message=f"[编排层] 扩展 {name} 不可用，按无扩展运行：{exc}")
+                logx.log_event("orchestrator_component", component="extension", result="fallback", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[编排层] 扩展 {name} 不可用，按无扩展运行：{exc}")
     return _EXT
 
 
@@ -287,7 +287,7 @@ def _ensure_plugin_runtime():
         from plugin_runtime import ensure_plugin_runtime
         return ensure_plugin_runtime()
     except Exception as exc:
-        logx.log_event("orchestrator_plugin_runtime_unavailable", level="error", message=f"[编排层] 插件运行态不可用：{exc}")
+        logx.log_event("orchestrator_result", operation="plugin_runtime", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 插件运行态不可用：{exc}")
         return None
 
 
@@ -309,7 +309,7 @@ def _system_prompt(key, ctx):
         try:
             extra = hook(key, ctx)
         except Exception as exc:
-            logx.log_event("orchestrator_extension_context_failed", level="error", message=f"[编排层] 扩展 context() 异常：{exc}")
+            logx.log_event("orchestrator_result", operation="extension_context", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 扩展 context() 异常：{exc}")
             extra = ""
         if extra:
             prompt = prompt + "\n\n" + str(extra)
@@ -638,7 +638,7 @@ def respond(content, ctx):
             from profile_memory import clear_profile_memory
             ok = clear_profile_memory(profile)
         except Exception as exc:
-            logx.log_event("orchestrator_memory_clear_failed", level="error", message=f"[编排层] 清除长期记忆异常：{exc}")
+            logx.log_event("orchestrator_result", operation="memory_clear", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 清除长期记忆异常：{exc}")
             ok = False
         return [text("已清除你的长期记忆。" if ok
                      else "清除长期记忆失败，请稍后再试。")]
@@ -649,7 +649,7 @@ def respond(content, ctx):
         try:
             acted = handler(content, ctx)
         except Exception as exc:
-            logx.log_event("orchestrator_extension_handle_failed", level="error", message=f"[编排层] 扩展 handle() 异常：{exc}")
+            logx.log_event("orchestrator_result", operation="extension_handle", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 扩展 handle() 异常：{exc}")
             acted = None
         if acted:
             return list(acted)
@@ -751,7 +751,7 @@ def _append_history(key, role, content):
     try:
         store().append(key, role, content)
     except Exception as exc:
-        logx.log_event("orchestrator_history_write_failed", level="error", message=f"[编排层] 会话历史回写失败: {exc}")
+        logx.log_event("orchestrator_result", operation="history_write", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 会话历史回写失败: {exc}")
 
 
 def _append_message(key, msg):
@@ -762,10 +762,10 @@ def _append_message(key, msg):
     except TypeError:
         # 外部存储若仍是 append(key, role, content) 老签名，降级保留文本
         if extra:
-            logx.log_event("orchestrator_store_tool_fields_unsupported", level="warning", message="[编排层] 存储不支持 tool 扩展字段，工具回环可能不完整")
+            logx.log_event("orchestrator_result", operation="store_tool_fields", result="degraded", reason="unsupported", level="warning", message="[编排层] 存储不支持 tool 扩展字段，工具回环可能不完整")
         _append_history(key, msg.get("role", "assistant"), msg.get("content"))
     except Exception as exc:
-        logx.log_event("orchestrator_history_write_failed", level="error", message=f"[编排层] 会话历史回写失败: {exc}")
+        logx.log_event("orchestrator_result", operation="history_write", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 会话历史回写失败: {exc}")
 
 
 def purge_session(profile, channel, chat_id, bot_id="", corp_id="", user_id=""):
@@ -786,7 +786,7 @@ def purge_session(profile, channel, chat_id, bot_id="", corp_id="", user_id=""):
                 fn(key)
                 cleared = True
             except Exception as exc:
-                logx.log_event("orchestrator_history_clear_failed", level="error", message=f"[编排层] 清除会话历史失败: {exc}")
+                logx.log_event("orchestrator_result", operation="history_clear", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 清除会话历史失败: {exc}")
     with _PENDING_LOCK:
         for pid, item in list(_PENDING.items()):
             if (len(item) >= 6 and item[5] == profile
@@ -807,13 +807,13 @@ def on_choice(ctx, choice_id, accept=True):
     if time.time() - ts > PENDING_TTL:
         return []
     if (channel, chat_id) != (ctx.get("channel", ""), ctx.get("chat_id", "")):
-        logx.log_event("orchestrator_choice_cross_session_dropped", level="warning", message="[编排层] 丢弃跨会话的确认请求")
+        logx.log_event("orchestrator_choice", result="dropped", reason="cross_session", level="warning", message="[编排层] 丢弃跨会话的确认请求")
         return []
     if (sender or "") != (ctx.get("sender") or ""):
-        logx.log_event("orchestrator_choice_other_sender_dropped", level="warning", message="[编排层] 丢弃他人代点的确认请求")
+        logx.log_event("orchestrator_choice", result="dropped", reason="other_sender", level="warning", message="[编排层] 丢弃他人代点的确认请求")
         return []
     if (profile or "") != (ctx.get("profile") or ""):
-        logx.log_event("orchestrator_choice_cross_profile_dropped", level="warning", message="[编排层] 丢弃跨profile的确认请求")
+        logx.log_event("orchestrator_choice", result="dropped", reason="cross_profile", level="warning", message="[编排层] 丢弃跨profile的确认请求")
         return []
     # 走 match_command 而不是直接跑 shell：确认件不能绕过授权与渠道开关，
     # /sys 与 /sethome、/update、/status 共用一套入口
@@ -881,7 +881,7 @@ def _pending_undelivered(ctx):
     except FileNotFoundError:
         return 0
     except Exception as exc:
-        logx.log_event("orchestrator_undelivered_read_failed", level="error", message=f"[编排层] 读取未送达记录失败：{exc}")
+        logx.log_event("orchestrator_result", operation="undelivered_read", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 读取未送达记录失败：{exc}")
     return count
 
 
@@ -896,7 +896,7 @@ def _compact_undelivered():
             f.writelines(lines[-UNDELIVERED_KEEP:])
         os.chmod(UNDELIVERED_FILE, 0o600)   # 重写会把权限按 umask 重置，收紧回来
     except Exception as exc:
-        logx.log_event("orchestrator_undelivered_compact_failed", level="error", message=f"[编排层] 压缩未送达记录失败：{exc}")
+        logx.log_event("orchestrator_result", operation="undelivered_compact", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 压缩未送达记录失败：{exc}")
 
 
 def _record_undelivered(ctx, text):
@@ -924,7 +924,7 @@ def _record_undelivered(ctx, text):
             if _undelivered_writes % 500 == 0:
                 _compact_undelivered()
     except Exception as exc:
-        logx.log_event("orchestrator_undelivered_write_failed", level="error", message=f"[编排层] 未送达内容落盘失败：{exc}")
+        logx.log_event("orchestrator_result", operation="undelivered_write", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 未送达内容落盘失败：{exc}")
 
 
 # ---------------------------------------------------------------- 执行
@@ -1001,7 +1001,7 @@ def _exec_shell(cmd, ctx):
                         if time.time() > deadline:
                             with lock:
                                 put_dropped += 1
-                            logx.log_event("orchestrator_push_queue_congested", level="error", message=f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节")
+                            logx.log_event("orchestrator_result", operation="push_queue", result="degraded", reason="congested", dropped_bytes=len(piece), level="error", message=f"[编排层] 推送队列持续拥塞，丢弃 {len(piece)} 字节")
                             _record_undelivered(ctx, piece)
                             break
 
@@ -1019,13 +1019,13 @@ def _exec_shell(cmd, ctx):
                 if attempt < PUSH_RETRY:
                     time.sleep(PUSH_RETRY_GAP)
                     continue
-                logx.log_event("orchestrator_progress_report_failed", level="error", message=f"[编排层] 进度回报失败（已重试）：{exc}")
+                logx.log_event("orchestrator_result", operation="progress_report", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error", message=f"[编排层] 进度回报失败（已重试）：{exc}")
                 return False
             if res is not False:
                 return True
             if attempt < PUSH_RETRY:
                 time.sleep(PUSH_RETRY_GAP)
-        logx.log_event("orchestrator_progress_report_undelivered", level="error", message="[编排层] 进度回报失败（渠道返回未送达，已重试）")
+        logx.log_event("orchestrator_result", operation="progress_report", result="failed", reason="undelivered", level="error", message="[编排层] 进度回报失败（渠道返回未送达，已重试）")
         return False
 
     def pump():
@@ -1120,10 +1120,10 @@ def _exec_shell(cmd, ctx):
         try:
             outq.put(None, timeout=1)
         except queue.Full:
-            logx.log_event("orchestrator_sender_sentinel_enqueue_failed", level="warning", message="[编排层] 结束哨兵未能入队，发送线程由进程退出回收")
+            logx.log_event("orchestrator_result", operation="sender_sentinel_enqueue", result="failed", reason="queue_full", level="warning", message="[编排层] 结束哨兵未能入队，发送线程由进程退出回收")
         sender.join(timeout=5)
         if sender.is_alive():
-            logx.log_event("orchestrator_sender_not_finished", level="warning", message="[编排层] 发送线程仍在收尾，后续消息可能与本轮交错")
+            logx.log_event("orchestrator_result", operation="sender_join", result="incomplete", reason="timeout", level="warning", message="[编排层] 发送线程仍在收尾，后续消息可能与本轮交错")
     return ""
 
 

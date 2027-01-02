@@ -380,7 +380,7 @@ def clear_profile_memory(profile, db_path=None):
         get_store(db_path).clear_profile(profile)
         return True
     except Exception as exc:
-        logx.log_event("profile_memory_clear_failed", level="error",
+        logx.log_event("error", stage="profile_memory_clear", profile=profile, error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error",
                        message=f"[长期记忆] 清除失败 profile={profile}: {exc}")
         return False
 

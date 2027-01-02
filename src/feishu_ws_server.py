@@ -96,8 +96,6 @@ def send_text(chat_id, text, bot_id=None):
     """用指定机器人身份往会话发一条文本。返回是否送达。"""
     bid = bot_id or _default_bot_id()
     ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid)
-    if not ok:
-        logx.log_event("feishu_send_failed", level="warning", message=f"[飞书] 发送失败({bid}): {detail}")
     return ok
 
 
@@ -113,7 +111,6 @@ def _send_card(chat_id, card_json, bot_id=None):
         if client is None:
             et = "ClientUnavailable"
             detail = "客户端未初始化"
-            logx.log_event("feishu_card_client_uninitialized", level="warning", message=f"[飞书] 发卡片失败：客户端未初始化({bid})")
             return
         try:
             body = (
@@ -133,15 +130,11 @@ def _send_card(chat_id, card_json, bot_id=None):
             if not resp.success():
                 et = "FeishuCardError"
                 detail = f"code={resp.code} msg={resp.msg}"
-                logx.log_event(
-                    "feishu_card_send_failed", level="warning",
-                    message=f"[飞书] 发卡片失败({bid}): code={resp.code} msg={resp.msg}")
             else:
                 ok = True
         except Exception as exc:
             et = logx.error_type(exc)
             detail = logx.safe_error(exc)
-            logx.log_event("feishu_card_send_exception", level="warning", message=f"[飞书] 发卡片异常({bid}): {exc}")
     finally:
         logx.log_event(
             "outbound_result", channel=CHANNEL_KEY,
@@ -164,7 +157,7 @@ def run_actions(chat_id, actions, sender="", bot_id=None):
         elif kind == "confirm":
             _send_card(chat_id, build_confirm_card(action), bid)
         else:
-            logx.log_event("feishu_unsupported_action", level="info", message=f"[飞书] 暂不支持的动作：{kind}")
+            logx.log_event("outbound_action", channel=CHANNEL_KEY, result="skipped", reason="unsupported_action", level="info", message=f"[飞书] 暂不支持的动作：{kind}")
 
 
 def _text_from_content(msg_type, content_raw):
@@ -218,7 +211,7 @@ def _fetch_message_text(message_id, bot_id=None):
         m = items[0]
         return _text_from_content(getattr(m, "msg_type", ""), getattr(m, "content", ""))
     except Exception as exc:
-        logx.log_event("feishu_quote_fetch_failed", level="warning", message=f"[飞书] 取引用原消息失败({bid}): {exc}")
+        logx.log_event("inbound_enrich", channel=CHANNEL_KEY, stage="quote_fetch", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[飞书] 取引用原消息失败({bid}): {exc}")
         return ""
 
 
@@ -357,7 +350,6 @@ def _handle_message_impl(data, bot_id=None):
             "error", channel=CHANNEL_KEY, profile=profile, stage="feishu_message",
             error_type=logx.error_type(exc), error=logx.safe_error(exc),
         )
-        logx.log_event("feishu_message_handle_exception", level="warning", message=f"[飞书] 处理异常({bid}): {exc}")
 
 
 def handle_message(data, bot_id=None, trace_id=None):
@@ -459,7 +451,6 @@ def _handle_card_action_impl(data, bot_id=None):
             "error", channel=CHANNEL_KEY, profile=profile, stage="feishu_card_action",
             error_type=logx.error_type(exc), error=logx.safe_error(exc),
         )
-        logx.log_event("feishu_card_action_exception", level="warning", message=f"[飞书] 卡片回传处理异常({bid}): {exc}")
 
 
 def _handle_card_action(data, bot_id=None, trace_id=None):
@@ -512,7 +503,6 @@ def _process_http_event_impl(event):
             "error", channel=CHANNEL_KEY, stage="feishu_webhook",
             error_type=logx.error_type(exc), error=logx.safe_error(exc),
         )
-        logx.log_event("feishu_http_event_exception", level="warning", message=f"[飞书 webhook] 处理异常: {exc}")
 
 
 def _process_http_event(event):
@@ -578,7 +568,7 @@ def main():
     try:
         mode, ws_app_id = _load_runtime()
     except RuntimeError as exc:
-        logx.log_event("feishu_runtime_invalid", level="warning", message=f"{exc}，无法启动飞书连接器。")
+        logx.log_event("service_config", channel=CHANNEL_KEY, result="invalid", reason="runtime", error_type=logx.error_type(exc), level="warning", message=f"{exc}，无法启动飞书连接器。")
         return 1
     bot_id = ws_app_id
     _lark_client = _client_for(ws_app_id) if ws_app_id else None
@@ -588,7 +578,7 @@ def main():
         from plugin_runtime import start_plugin_runtime
         start_plugin_runtime()
     except Exception as exc:
-        logx.log_event("plugin_init_failed", level="warning", message=f"[插件] 初始化失败：{exc}")
+        logx.log_event("plugin_lifecycle", phase="init", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[插件] 初始化失败：{exc}")
     agent_name = os.getenv("AI_NAME", "").strip()
 
     need_webhook = mode in ("webhook", "both")
@@ -602,7 +592,7 @@ def main():
         try:
             webhook_port = int(os.getenv("FEISHU_WEBHOOK_PORT", "9001") or "9001")
         except ValueError:
-            logx.log_event("feishu_webhook_port_invalid", level="warning", message="FEISHU_WEBHOOK_PORT 不是合法端口。")
+            logx.log_event("service_config", channel=CHANNEL_KEY, result="invalid", reason="port_invalid", level="warning", message="FEISHU_WEBHOOK_PORT 不是合法端口。")
             return 1
 
     if need_ws:
@@ -623,11 +613,11 @@ def main():
         )
 
         def _run_ws():
-            logx.log_event("feishu_ws_starting", message=f"飞书长连接启动中… app_id={ws_app_id}")
+            logx.log_event("service_lifecycle", channel=CHANNEL_KEY, transport="ws", state="starting", message=f"飞书长连接启动中… app_id={ws_app_id}")
             try:
                 ws_client.start()
             except Exception as exc:
-                logx.log_event("feishu_ws_thread_exception", level="warning", message=f"[飞书] 长连接线程异常({ws_app_id}): {exc}")
+                logx.log_event("error", channel=CHANNEL_KEY, stage="feishu_ws_thread", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[飞书] 长连接线程异常({ws_app_id}): {exc}")
 
         logx.spawn(_run_ws, name=f"feishu-ws-{ws_app_id}").start()
 
@@ -641,7 +631,7 @@ def main():
 
     server = make_webhook_server(webhook_host, webhook_port, _process_http_event)
     logx.log_event(
-        "feishu_webhook_started",
+        "service_lifecycle", channel=CHANNEL_KEY, transport="webhook", state="started", mode=mode,
         message=f"飞书 Webhook 启动中 {webhook_host}:{webhook_port} path=/lark "
                 f"mode={mode}")
     try:

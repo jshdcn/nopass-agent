@@ -146,8 +146,6 @@ def send_text(chat_id, text, bot_id=None, response_url=None, profile=""):
         )[0]
     bid = bot_id or _default_bot_id()
     ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid or None)
-    if not ok:
-        logx.log_event("wecom_send_failed", level="warning", message=f"[企业微信] 发送失败: {detail}")
     return ok
 
 
@@ -171,7 +169,6 @@ def _dispatch_http_actions(chat_id, actions, bot_id="", response_url="", ctx=Non
             chat_id=chat_id, bot_id=bot_id, profile=profile,
         )
         if not sent[0]:
-            logx.log_event("wecom_text_reply_undelivered", level="warning", message=f"[企业微信] 文本回复未送达({bot_id}): {sent[1]}")
             if ctx is not None:
                 orchestrator._record_undelivered(ctx, out)
     for action in actions:
@@ -187,17 +184,14 @@ def _dispatch_http_actions(chat_id, actions, bot_id="", response_url="", ctx=Non
                     stage="wecom_card_build", error_type=logx.error_type(exc),
                     error=logx.safe_error(exc),
                 )
-                logx.log_event("wecom_confirm_card_build_failed", level="warning", message=f"[企业微信] 构造确认卡片失败: {exc}")
                 continue
             sent = _send_card(
                 chat_id, body, bot_id, response_url=response_url, profile=profile,
             )
             if sent is None:
-                logx.log_event("wecom_response_url_missing", level="warning", message=f"[企业微信] 缺少 response_url({bot_id})，无法发送确认卡片")
-            elif not sent[0]:
-                logx.log_event("wecom_confirm_card_undelivered", level="warning", message=f"[企业微信] 确认卡片未送达({bot_id}): {sent[1]}")
+                logx.log_event("outbound_result", channel=CHANNEL_KEY, chat_id_fp=logx.fp(chat_id), bot_id_fp=logx.fp(bot_id), profile=profile, transport="response_url", ok=False, fallback=False, elapsed_ms=0, error_type="MissingResponseUrl", error="缺少本条消息的 response_url", level="warning", message=f"[企业微信] 缺少 response_url({bot_id})，无法发送确认卡片")
             continue
-        logx.log_event("wecom_unsupported_action_skipped", level="info", message="[企业微信] 有未支持的动作，已跳过")
+        logx.log_event("outbound_action", channel=CHANNEL_KEY, result="skipped", reason="unsupported_action", level="info", message="[企业微信] 有未支持的动作，已跳过")
 
 
 def _http_ctx(event, profile, pcfg, bot_id, sender, chat_id):
@@ -301,7 +295,6 @@ def _process_http_event_impl(event):
             "error", channel=CHANNEL_KEY, profile=profile, stage="wecom_http",
             error_type=logx.error_type(exc), error=logx.safe_error(exc),
         )
-        logx.log_event("wecom_http_handle_exception", level="warning", message=f"[企业微信 HTTP] 处理异常: {exc}")
 
 
 def _process_http_event(event):
@@ -420,7 +413,7 @@ async def start_push_server(client=None):
         lambda r, w: _handle_push(r, w), path=PUSH_SOCK
     )
     os.chmod(PUSH_SOCK, 0o600)
-    logx.log_event("wecom_push_endpoint_ready", message=f"主动推送端点就绪：{PUSH_SOCK}")
+    logx.log_event("service_lifecycle", channel=CHANNEL_KEY, component="push", transport="unix", state="ready", message=f"主动推送端点就绪：{PUSH_SOCK}")
     return server
 
 
@@ -435,7 +428,7 @@ def _run_push_server_thread():
     try:
         loop.run_until_complete(_serve_push())
     except Exception as exc:
-        logx.log_event("wecom_push_thread_exception", level="warning", message=f"[企业微信] 主动推送端点异常: {exc}")
+        logx.log_event("error", channel=CHANNEL_KEY, stage="wecom_push_thread", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[企业微信] 主动推送端点异常: {exc}")
 
 
 def _resolve_mode(raw):
@@ -483,7 +476,6 @@ def _ws_notify(ws_client, chat_id, loop, bot_id="", profile=""):
                 ok=False, elapsed_ms=int((time.time() - started) * 1000),
                 error_type=logx.error_type(exc), error=logx.safe_error(exc),
             )
-            logx.log_event("wecom_send_failed", level="warning", message=f"[企业微信] 发送失败: {exc}")
             return False
     return notify
 
@@ -506,9 +498,8 @@ async def _send_ws_actions(ws_client, frame, chat_id, actions, bot_id="",
                     stage="wecom_card_build", error_type=logx.error_type(exc),
                     error=logx.safe_error(exc),
                 )
-                logx.log_event("wecom_confirm_card_build_failed", level="warning", message=f"[企业微信] 构造确认卡片失败: {exc}")
             continue
-        logx.log_event("wecom_unsupported_action_skipped", level="info", message="[企业微信] 有未支持的动作，已跳过")
+        logx.log_event("outbound_action", channel=CHANNEL_KEY, result="skipped", reason="unsupported_action", level="info", message="[企业微信] 有未支持的动作，已跳过")
     if out:
         started = time.time()
         try:
@@ -577,11 +568,11 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
 
     @ws_client.on("authenticated")
     def on_authenticated():
-        logx.log_event("wecom_ws_connected", message=f"已连接企业微信（长连接认证成功） bot_id={bot_id}。")
+        logx.log_event("service_lifecycle", channel=CHANNEL_KEY, transport="ws", state="connected", message=f"已连接企业微信（长连接认证成功） bot_id={bot_id}。")
 
     @ws_client.on("disconnected")
     def on_disconnected(reason):
-        logx.log_event("wecom_ws_disconnected", message=f"连接断开({bot_id})：{reason}（将自动重连）")
+        logx.log_event("service_lifecycle", channel=CHANNEL_KEY, transport="ws", state="disconnected", reason=str(reason), message=f"连接断开({bot_id})：{reason}（将自动重连）")
 
     @ws_client.on("event.enter_chat")
     @_trace_async
@@ -765,7 +756,7 @@ def _run_ws_client(bot_id, secret, agent_name, ws_bot_id=None):
     except KeyboardInterrupt:
         ws_client.disconnect()
     except Exception as exc:
-        logx.log_event("wecom_ws_thread_exception", level="warning", message=f"[企业微信] 长连接线程异常({bot_id}): {exc}")
+        logx.log_event("error", channel=CHANNEL_KEY, stage="wecom_ws_thread", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[企业微信] 长连接线程异常({bot_id}): {exc}")
     finally:
         cur = _WS_CLIENTS.get(bot_id)
         if cur and cur[0] is loop:
@@ -804,7 +795,7 @@ def main():
     try:
         mode, ws_bot_id = _load_runtime()
     except RuntimeError as exc:
-        logx.log_event("wecom_runtime_invalid", level="warning", message=f"{exc}，无法启动企业微信连接器。")
+        logx.log_event("service_config", channel=CHANNEL_KEY, result="invalid", reason="runtime", error_type=logx.error_type(exc), level="warning", message=f"{exc}，无法启动企业微信连接器。")
         return 1
 
     cfg = load_config()
@@ -812,7 +803,7 @@ def main():
         from plugin_runtime import start_plugin_runtime
         start_plugin_runtime()
     except Exception as exc:
-        logx.log_event("plugin_init_failed", level="warning", message=f"[插件] 初始化失败：{exc}")
+        logx.log_event("plugin_lifecycle", phase="init", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[插件] 初始化失败：{exc}")
 
     agent_name = os.getenv("AI_NAME", "").strip()
     need_ws = mode in ("ws", "both")
@@ -838,14 +829,14 @@ def main():
     try:
         port = int(os.getenv("WECOM_WEBHOOK_PORT", "9004") or "9004")
     except ValueError:
-        logx.log_event("wecom_webhook_port_invalid", level="warning", message="WECOM_WEBHOOK_PORT 不是合法端口。")
+        logx.log_event("service_config", channel=CHANNEL_KEY, result="invalid", reason="port_invalid", level="warning", message="WECOM_WEBHOOK_PORT 不是合法端口。")
         return 1
 
     def _on_event(event):
         logx.spawn(_process_http_event, event, name="wecom-http").start()
 
     server = make_webhook_server(host, port, _on_event)
-    logx.log_event("wecom_webhook_started", message=f"企业微信 HTTP 回调启动中 {host}:{port} path=/wecom mode={mode}")
+    logx.log_event("service_lifecycle", channel=CHANNEL_KEY, transport="webhook", state="started", mode=mode, message=f"企业微信 HTTP 回调启动中 {host}:{port} path=/wecom mode={mode}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

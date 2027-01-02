@@ -260,7 +260,7 @@ def _sys_shell_stream(cmd, ctx, sink):
                 if text:
                     sink(text)
         except Exception as exc:
-            logx.log_event("exec_layer_stream_read_failed", level="error",
+            logx.log_event("error", stage="exec_layer_stream_read", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error",
                            message=f"[执行层] 读取输出异常：{exc}")
         finally:
             tail = assembler.flush()
@@ -396,7 +396,7 @@ def _sandbox_shell(argv, ctx):
                     break
                 buf.extend(chunk)
         except Exception as exc:
-            logx.log_event("exec_layer_probe_read_failed", level="error",
+            logx.log_event("error", stage="exec_layer_probe_read", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="error",
                            message=f"[执行层] 读取探测输出异常：{exc}")
         finally:
             try:
@@ -447,11 +447,11 @@ def _fallback_entries(cfg):
     try:
         items = json.loads(raw)
     except (TypeError, ValueError):
-        logx.log_event("model_fallbacks_invalid_json", level="warning",
+        logx.log_event("llm_config", component="fallbacks", result="invalid", reason="invalid_json", level="warning",
                        message="[模型] AI_FALLBACKS 不是合法 JSON，已忽略备选模型")
         return []
     if not isinstance(items, list):
-        logx.log_event("model_fallbacks_not_array", level="warning",
+        logx.log_event("llm_config", component="fallbacks", result="invalid", reason="not_array", level="warning",
                        message="[模型] AI_FALLBACKS 应为 JSON 数组，已忽略备选模型")
         return []
     return items[:AI_FALLBACKS_MAX]
@@ -469,7 +469,7 @@ def _targets(cfg):
     chain = [(base, model, key)]
     for item in _fallback_entries(cfg):
         if not isinstance(item, dict):
-            logx.log_event("model_fallbacks_item_not_object", level="warning",
+            logx.log_event("llm_config", component="fallbacks", result="invalid", reason="item_not_object", level="warning",
                            message="[模型] AI_FALLBACKS 存在非对象项，已跳过")
             continue
         bmodel = str(item.get("model") or "").strip()
@@ -480,7 +480,7 @@ def _targets(cfg):
         if not bkey:
             if bbase != base:
                 logx.log_event(
-                    "model_fallbacks_item_missing_api_key", level="warning",
+                    "llm_config", component="fallbacks", result="invalid", reason="missing_api_key", level="warning",
                     message="[模型] AI_FALLBACKS 某项 base_url 与主模型不同但缺少 api_key，已跳过")
                 continue
             bkey = key
@@ -514,7 +514,7 @@ def _call_llm_impl(base, key, model, history, cfg, tools=None):
         data = resp.json()
     # 少量兼容端点不认 tools：显式降级为无工具，并打日志，不静默吞掉工具能力
     if resp.status_code == 400 and tools is not None and "tool" in str(data).lower():
-        logx.log_event("model_function_calling_unsupported", level="warning",
+        logx.log_event("llm_config", component="function_calling", result="unsupported", reason="function_calling_unsupported", model=model, level="warning",
                        message=f"[执行层] {model} 不支持 Function calling，降级为无工具调用")
         payload.pop("tools", None)
         payload.pop("parallel_tool_calls", None)

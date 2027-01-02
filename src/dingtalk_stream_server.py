@@ -58,8 +58,6 @@ def send_text(chat_id, text, bot_id=None):
     """
     bid = str(bot_id or "").strip()
     ok, detail = deliver(CHANNEL, chat_id, text, bot_id=bid)
-    if not ok:
-        logx.log_event("dingtalk_send_failed", level="warning", message=f"[钉钉] 发送失败({bid}): {detail}")
     return ok
 
 
@@ -178,7 +176,7 @@ class BotHandler(dingtalk_stream.ChatbotHandler):
 
         out = texts(actions)
         if sum(1 for a in actions if a.get("type") == "text") != len(actions):
-            logx.log_event("dingtalk_unsupported_action_skipped", level="info", message="[钉钉] 有未支持的动作，已跳过")
+            logx.log_event("outbound_action", channel=CHANNEL_KEY, result="skipped", reason="unsupported_action", level="info", message="[钉钉] 有未支持的动作，已跳过")
         if out:
             # 走 session_webhook 直接回复，无需 access_token，最省事
             started = time.time()
@@ -264,7 +262,7 @@ def _process_http_event_impl(event):
         })
         out = texts(actions)
         if sum(1 for a in actions if a.get("type") == "text") != len(actions):
-            logx.log_event("dingtalk_unsupported_action_skipped", level="info", message="[钉钉] 有未支持的动作，已跳过")
+            logx.log_event("outbound_action", channel=CHANNEL_KEY, result="skipped", reason="unsupported_action", level="info", message="[钉钉] 有未支持的动作，已跳过")
         if out:
             send_text(chat_id, out, bot_id)
     except Exception as exc:
@@ -272,7 +270,6 @@ def _process_http_event_impl(event):
             "error", channel=CHANNEL_KEY, stage="dingtalk_http",
             error_type=logx.error_type(exc), error=logx.safe_error(exc),
         )
-        logx.log_event("dingtalk_http_exception", level="warning", message=f"[钉钉 HTTP] 处理异常: {exc}")
 
 
 def _process_http_event(event):
@@ -345,7 +342,7 @@ def main():
     try:
         mode, stream_client_id = _load_runtime()
     except RuntimeError as exc:
-        logx.log_event("dingtalk_runtime_invalid", level="warning", message=f"{exc}，无法启动钉钉连接器。")
+        logx.log_event("service_config", channel=CHANNEL_KEY, result="invalid", reason="runtime", error_type=logx.error_type(exc), level="warning", message=f"{exc}，无法启动钉钉连接器。")
         return 1
 
     cfg = load_config()
@@ -353,13 +350,13 @@ def main():
         from plugin_runtime import start_plugin_runtime
         start_plugin_runtime()
     except Exception as exc:
-        logx.log_event("plugin_init_failed", level="warning", message=f"[插件] 初始化失败：{exc}")
+        logx.log_event("plugin_lifecycle", phase="init", result="failed", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[插件] 初始化失败：{exc}")
 
     need_stream = mode in ("stream", "both")
     need_webhook = mode in ("webhook", "both")
 
     def _run_stream(client_id, client_secret):
-        logx.log_event("dingtalk_stream_starting", message=f"钉钉 Stream 客户端启动中… client_id={client_id}")
+        logx.log_event("service_lifecycle", channel=CHANNEL_KEY, transport="stream", state="starting", message=f"钉钉 Stream 客户端启动中… client_id={client_id}")
         try:
             credential = dingtalk_stream.Credential(client_id, client_secret)
             client = dingtalk_stream.DingTalkStreamClient(credential)
@@ -368,7 +365,7 @@ def main():
             )
             client.start_forever()
         except Exception as exc:
-            logx.log_event("dingtalk_stream_thread_exception", level="warning", message=f"[钉钉] 长连接线程异常({client_id}): {exc}")
+            logx.log_event("error", channel=CHANNEL_KEY, stage="dingtalk_stream_thread", error_type=logx.error_type(exc), error=logx.safe_error(exc), level="warning", message=f"[钉钉] 长连接线程异常({client_id}): {exc}")
 
     if need_stream:
         secret = os.getenv("DINGTALK_CLIENT_SECRET", "").strip()
@@ -389,14 +386,14 @@ def main():
     try:
         port = int(os.getenv("DINGTALK_WEBHOOK_PORT", "9003") or "9003")
     except ValueError:
-        logx.log_event("dingtalk_webhook_port_invalid", level="warning", message="DINGTALK_WEBHOOK_PORT 不是合法端口。")
+        logx.log_event("service_config", channel=CHANNEL_KEY, result="invalid", reason="port_invalid", level="warning", message="DINGTALK_WEBHOOK_PORT 不是合法端口。")
         return 1
 
     def _on_event(event):
         logx.spawn(_process_http_event, event, name="dingtalk-http").start()
 
     server = make_webhook_server(host, port, _on_event)
-    logx.log_event("dingtalk_webhook_started", message=f"钉钉 HTTP 回调启动中 {host}:{port} path=/dingtalk mode={mode}")
+    logx.log_event("service_lifecycle", channel=CHANNEL_KEY, transport="webhook", state="started", mode=mode, message=f"钉钉 HTTP 回调启动中 {host}:{port} path=/dingtalk mode={mode}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
