@@ -38,7 +38,7 @@ import urllib.request
 import zipfile
 
 # 当前上游基线版本；同一个上游重打（打包修复、上游未变）时只增修订号。
-BASE_VER = "0.3.0"
+BASE_VER = "0.3.1"
 
 
 def _git_shortsha():
