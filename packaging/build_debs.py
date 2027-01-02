@@ -17,10 +17,16 @@
   NOPASS_VER     显式指定正式版本号（如 0.1.0-2）；缺省走开发快照号
                  BASE_VER~dev.UTC时间(YYYYMMDDHHMMSS).短哈希，低于即将发布的 BASE_VER 且高于
                  上一个正式版，保证后打的快照号更大、可回溯提交
-  NOPASS_PLUGIN_LIST 可选插件打包清单，默认 packaging/plugins.json；
-                 每项记录插件名、上游Release仓库/tag/资产/sha256，
-                 逐项校验摘要并产出 nopass-agent-plugin-*.deb
+  NOPASS_PLUGIN_SOURCE 插件来源指针，默认 packaging/plugins-source.json；
+                 只写插件仓库owner/name与Release tag，不记录插件版本与摘要
+  NOPASS_PLUGIN_MARKETPLACE 直指插件清单（URL或本地文件），优先于来源指针，
+                 离线或复现某次构建时用
+  NOPASS_PLUGINS 置0表示本轮不打插件包（仅在明确不要插件时使用）
   NOPASS_PLUGIN_CACHE_DIR 可选上游插件zip缓存目录，存在与asset同名的文件时直接使用
+
+插件包打哪些插件、打哪个版本，由插件仓库build-plugins产出的
+.nopass-plugin/marketplace.json（插件集合、版本、zip与sha256）决定，
+本仓库不写死；清单取不到或任一项打不出来即整轮中止。
 
 已知取舍：lark-oapi 1.7.1 的元数据声明 websockets<16，而 Ubuntu 26.10 只有
 16.0。实测（websockets 16.0 + lark-oapi 1.7.1）import lark_oapi.ws.client 正常，
@@ -71,6 +77,9 @@ OPT = "/opt/nopass-agent"
 SYS = "/usr/lib/systemd/system"
 DIST = "/usr/lib/python3/dist-packages"
 OUT = os.environ.get("NOPASS_OUT", "/tmp")
+# 本次实产插件清单：由插件构建阶段写出，主体包原样内嵌，
+# 主干引用的插件版本以这里记录的实产版本为准，不手抄上游源码里的声明版本。
+PLUGIN_MANIFEST = os.path.join(OUT, "plugins.manifest.json")
 WHEELS = os.path.abspath(os.environ.get(
     "NOPASS_WHEELS",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "third_party"),
@@ -280,6 +289,15 @@ def copyright_text(job):
     return "\n".join(lines) + "\n" + "\n".join(body)
 
 
+def embed_plugin_manifest(root):
+    """把本次实产插件清单铺进主体包，供主干引用插件的实际版本。"""
+    if not os.path.isfile(PLUGIN_MANIFEST):
+        return
+    dst = os.path.join(root + OPT, "plugins.manifest.json")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(PLUGIN_MANIFEST, dst)
+
+
 def build(job):
     job = dict(job)
     job["ver"] = VERSION
@@ -296,6 +314,10 @@ def build(job):
         dst = os.path.join(root + OPT, f)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(src, dst)
+
+    # 主体包内嵌本次实产插件清单（插件先构建，清单已就位）
+    if job["name"] == "python3-nopass-agent":
+        embed_plugin_manifest(root)
 
     for dest, content in job.get("bins", {}).items():
         full = root + dest
@@ -401,17 +423,30 @@ def build(job):
 
 
 def build_plugins():
-    """按 packaging/plugins.json 清单构建插件deb，版本与本次主包一致。"""
-    here = os.path.dirname(os.path.abspath(__file__))
-    plugin_list = os.environ.get(
-        "NOPASS_PLUGIN_LIST", os.path.join(here, "plugins.json")
-    )
-    if not os.path.isfile(plugin_list):
+    """按插件仓库的市场清单构建插件deb，版本与本次主包一致。
+
+    插件先于主体构建：清单取不到、或任一插件打不出来就中止，主体与
+    连接器包都不产出，由调用方（人工或流水线）先把插件问题处理掉。
+    同时把本次实产清单写到 OUT/plugins.manifest.json，主体包原样内嵌。
+    """
+    if os.environ.get("NOPASS_PLUGINS", "").strip() in ("0", "false", "no"):
+        print("跳过插件打包（NOPASS_PLUGINS=0）")
         return []
-    from upstream_plugin import build_plugins_from_list
-    built = build_plugins_from_list(
-        plugin_list, OUT, VERSION,
+    from upstream_plugin import (
+        build_plugins_from_marketplace, load_source)
+    here = os.path.dirname(os.path.abspath(__file__))
+    source = None
+    marketplace_target = os.environ.get("NOPASS_PLUGIN_MARKETPLACE", "").strip()
+    if not marketplace_target:
+        source_path = os.environ.get("NOPASS_PLUGIN_SOURCE") or os.path.join(
+            here, "plugins-source.json")
+        source = load_source(source_path)
+        marketplace_target = source["marketplace_url"]
+    built = build_plugins_from_marketplace(
+        marketplace_target, OUT, VERSION,
         cache_dir=os.environ.get("NOPASS_PLUGIN_CACHE_DIR") or None,
+        manifest_path=PLUGIN_MANIFEST,
+        source=source,
     )
     for path in built:
         print(f"built: {path}")
@@ -420,14 +455,14 @@ def build_plugins():
 
 if __name__ == "__main__":
     try:
+        plugins = build_plugins()
         for item in JOBS:
             build(item)
-        plugins = build_plugins()
     finally:
         # 无论成功失败都清掉临时目录，避免每次打包在磁盘上遗留约 100M
         shutil.rmtree(WORK, ignore_errors=True)
     if plugins:
-        print(f"五包 + {len(plugins)} 个插件包全部完成")
+        print(f"{len(plugins)} 个插件包 + 五包全部完成")
     else:
         print("五包全部完成")
     sys.exit(0)
